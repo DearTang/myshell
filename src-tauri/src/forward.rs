@@ -30,11 +30,11 @@
 //! request a channel belongs to. Two rules may therefore not share the same
 //! bind pair while both are active — `start` refuses the duplicate.
 
+use russh::ChannelStream;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use russh::ChannelStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// One stored forwarding rule. Mirrors the `port_forwards` table; plaintext
@@ -190,7 +190,10 @@ impl ForwardManager {
     /// from the session teardown path so a dead connection can't leave a
     /// listener bound to a port forever.
     pub fn stop_for_session(&self, session_id: &str) -> Vec<String> {
-        let owners = self.session_owners.lock().unwrap_or_else(|e| e.into_inner());
+        let owners = self
+            .session_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ids: Vec<String> = owners
             .iter()
             .filter(|(_, sid)| sid.as_str() == session_id)
@@ -304,10 +307,21 @@ impl ForwardManager {
                     }
                 };
                 let _ = socket.set_nodelay(true);
-                log::info!("[fwd:{}] accepted {} → {}:{}", rule_id, peer, target_host, target_port);
+                log::info!(
+                    "[fwd:{}] accepted {} → {}:{}",
+                    rule_id,
+                    peer,
+                    target_host,
+                    target_port
+                );
 
                 let channel = match handle
-                    .channel_open_direct_tcpip(target_host.clone(), target_port as u32, "127.0.0.1", 0)
+                    .channel_open_direct_tcpip(
+                        target_host.clone(),
+                        target_port as u32,
+                        "127.0.0.1",
+                        0,
+                    )
                     .await
                 {
                     Ok(ch) => ch,
@@ -366,9 +380,7 @@ impl ForwardManager {
             if let Some(other) = idx.get(&(rule.bind_host.clone(), rule.bind_port)) {
                 return Err(format!(
                     "服务器上 {}:{} 已被规则 {} 占用",
-                    rule.bind_host,
-                    rule.bind_port,
-                    other
+                    rule.bind_host, rule.bind_port, other
                 ));
             }
         }
@@ -468,7 +480,11 @@ impl ForwardManager {
             return;
         };
         let Some(target) = target else {
-            log::warn!("[fwd] tunnel for {}:{} has no recorded target", connected_host, connected_port);
+            log::warn!(
+                "[fwd] tunnel for {}:{} has no recorded target",
+                connected_host,
+                connected_port
+            );
             tokio::spawn(async move {
                 let _ = channel.close().await;
             });
@@ -493,13 +509,13 @@ impl ForwardManager {
             let _ = socket.set_nodelay(true);
             // rule_id is read from the status before the pump takes ownership
             // of it; the pump only needs the counters afterwards.
-            let rule_id = {
-                status
-                    .lock()
-                    .map(|s| s.rule_id.clone())
-                    .unwrap_or_default()
-            };
-            let task = tokio::spawn(pump_local(socket, channel.into_stream(), rule_id, Arc::clone(&status)));
+            let rule_id = { status.lock().map(|s| s.rule_id.clone()).unwrap_or_default() };
+            let task = tokio::spawn(pump_local(
+                socket,
+                channel.into_stream(),
+                rule_id,
+                Arc::clone(&status),
+            ));
             let live = {
                 let mut guard = conns.lock().unwrap_or_else(|e| e.into_inner());
                 guard.retain(|h| !h.abort.is_finished());
@@ -633,7 +649,10 @@ mod tests {
         let snap = status.lock().unwrap().clone();
         assert_eq!(snap.bytes_in, 350, "second connection overwrote the first");
         assert_eq!(snap.bytes_out, 30, "second connection overwrote the first");
-        assert_eq!(snap.connections, 2, "publishing must not touch the live count");
+        assert_eq!(
+            snap.connections, 2,
+            "publishing must not touch the live count"
+        );
     }
 
     /// `connections` must be decremented when a connection ends, and never

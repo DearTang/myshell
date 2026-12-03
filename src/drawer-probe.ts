@@ -1,17 +1,28 @@
-// 探针：挂载真实的 settings/SettingsDrawer，检查右上角关闭钮的 DOM 是否
-// 真的渲染出了 myui 的图标字形（此前 MyIconButton 漏 import，Vue 把它当
-// 未知原生元素 <myiconbutton> 渲染，class 生效成空盒子、字形却是空的）。
-import "element-plus/dist/index.css";
-import "element-plus/theme-chalk/dark/css-vars.css";
-import "myui/styles";
-import "myui/element-theme";
-import "./styles/app.css";
+// 探针：挂载真实的 settings/SettingsDrawer，检查导航 / 内容卡 / 字段布局的
+// 实际几何，供纯浏览器截图验收（配套 /drawer-probe.html，IPC 已 stub）。
+// 与 main.ts 同款装配：myui 组件内部调 useI18n，缺 setup/install 会在 setup
+// 阶段抛 "Need to install with `app.use` function"，整页白屏。
+import "./styles/index";
 
 import { createApp, defineComponent, h, nextTick, onMounted, ref } from "vue";
-import { applyTheme } from "./store/ui";
+import { setupMyUII18n } from "myui";
+import { i18n } from "./i18n";
+import { applyTheme, ui } from "./store/ui";
 import SettingsDrawer from "./components/SettingsDrawer.vue";
 
+setupMyUII18n(i18n);
+// ?theme=light：探针默认暗色，便于逐主题截图
+if (new URLSearchParams(location.search).get("theme") === "light") {
+  ui.themeChoice = "light";
+}
 applyTheme();
+
+// TS 5.6 + lib ES2021：Promise.withResolvers 不在 lib 里，用 executor 形式。
+async function sleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 const Probe = defineComponent({
   setup() {
@@ -25,52 +36,43 @@ const Probe = defineComponent({
 
     onMounted(async () => {
       await nextTick();
-      await new Promise((res) => setTimeout(res, 600));
-      const btn = document.querySelector(".close-btn");
-      if (!btn) {
-        log("❌ 没找到 .close-btn");
-        return;
+      await sleep(600);
+
+      // ?section=<id>：切到指定类目，便于逐页截图
+      const section = new URLSearchParams(location.search).get("section");
+      if (section) {
+        const navItem = document.querySelector<HTMLElement>(`.settings-nav-item[data-section="${section}"]`);
+        navItem?.click();
+        await nextTick();
+        await sleep(300);
       }
-      log(`tagName        = ${btn.tagName}`);
-      log(`className      = ${btn.className}`);
-      log(`is myui button = ${btn.classList.contains("my-icon-button")}`);
-      log(`aria-label     = ${btn.getAttribute("aria-label")}`);
-      const icon = btn.querySelector(".my-icon");
-      log(`.my-icon found = ${!!icon}`);
-      if (icon) {
-        const cs = getComputedStyle(icon);
-        const r = icon.getBoundingClientRect();
-        log(
-          `  my-icon rect   = ${r.width.toFixed(1)} x ${r.height.toFixed(1)} @ ${r.left.toFixed(1)},${r.top.toFixed(1)}`,
-        );
-        log(
-          `  my-icon color  = ${cs.color}  size=${cs.width}  --my-icon-size=${cs.getPropertyValue("--my-icon-size").trim()}`,
-        );
-        const svg = icon.querySelector("svg");
-        log(`  svg found      = ${!!svg}`);
-        const svgRect = svg ? svg.getBoundingClientRect() : null;
-        if (svg) {
-          const scs = getComputedStyle(svg);
-          log(`  svg rect       = ${svgRect!.width.toFixed(1)} x ${svgRect!.height.toFixed(1)}`);
-          log(`  svg fill       = ${scs.fill}`);
-          log(`  svg path count = ${svg.querySelectorAll("path").length}`);
-        }
-        const btnRect = btn.getBoundingClientRect();
-        log(`button rect     = ${btnRect.width.toFixed(1)} x ${btnRect.height.toFixed(1)}`);
-        const ok =
-          btn.tagName === "BUTTON" &&
-          btn.classList.contains("my-icon-button") &&
-          !!svg &&
-          r.width > 4 &&
-          !!svgRect &&
-          svgRect.width > 4;
-        log(ok ? "\n✅ 关闭钮字形已正常渲染" : "\n❌ 关闭钮字形仍未渲染");
-      }
+
+      const topbar = document.querySelector<HTMLElement>(".settings-topbar");
+      const nav = document.querySelector<HTMLElement>(".settings-nav");
+      const content = document.querySelector<HTMLElement>(".settings-content");
+      const title = document.querySelector<HTMLElement>(".settings-content-title");
+      const block = document.querySelector<HTMLElement>(".settings-block");
+      const fieldRow = document.querySelector<HTMLElement>(".field-row");
+
+      const rect = (el: HTMLElement | null) =>
+        el ? `${el.getBoundingClientRect().width.toFixed(1)} x ${el.getBoundingClientRect().height.toFixed(1)}` : "缺失";
+
+      log(`nav items      = ${document.querySelectorAll(".settings-nav-item").length}`);
+      log(`nav groups     = ${document.querySelectorAll(".settings-nav-group").length}`);
+      log(`active item    = ${document.querySelector(".settings-nav-item.active")?.textContent?.trim()}`);
+      log(`topbar         = ${rect(topbar)}`);
+      log(`nav            = ${rect(nav)}`);
+      log(`content card   = ${rect(content)}`);
+      log(`content title  = ${title?.textContent?.trim()} (${rect(title)})`);
+      log(`first block    = ${rect(block)}`);
+      log(`field rows     = ${document.querySelectorAll(".field-row").length}`);
+      log(`first row      = ${rect(fieldRow)}`);
+      log(`label width    = ${document.querySelector<HTMLElement>(".field-row > .field-label")?.getBoundingClientRect().width.toFixed(1)}`);
+      log(document.querySelector(".settings-nav-item") ? "\n✅ 设置面板已渲染" : "\n❌ 设置面板未渲染");
     });
 
-    return () => h("div", null, [h(SettingsDrawer as never, { connectionCount: 0 })]);
+    return () => h("div", null, [h(SettingsDrawer as never, { connectionCount: 3 })]);
   },
 });
 
-document.documentElement.classList.add("dark");
-createApp(Probe).mount("#app");
+createApp(Probe).use(i18n).mount("#app");

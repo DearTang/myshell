@@ -7,10 +7,24 @@
       // 宽口径 IPC stub：设置页各分区初始化会打一批命令，这里一律回空，
       // 只为让 SettingsDrawer 能挂载出来、检查右上角关闭钮的真实 DOM。
       let __cb = 0;
+      const __stub = {
+        get_app_version: "0.0.0",
+        get_previous_version: null,
+        list_backups: [],
+        get_app_settings: { disable_command_history: false },
+        is_elevated: false,
+        forward_list_rules: [],
+        list_ai_models: [],
+        get_ai_settings: null,
+        get_active_ai_model_id: null,
+        mcp_detect_tools: [],
+        get_attachment_dir: null,
+        get_command_rules: { whitelist: [], blacklist: [], confirm_unknown: false, show_in_gui: true },
+      };
       window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
         plugins: {},
-        invoke: () => null,
+        invoke: (cmd) => (cmd in __stub ? __stub[cmd] : null),
         transformCallback: () => ++__cb,
       };
     </script>

@@ -6,6 +6,7 @@
 import { computed, onUnmounted, ref, watch } from "vue";
 import { MyButton, MyIcon, MyProgress } from "myui";
 import type { ZmodemStatus } from "@/zmodem-bridge";
+import { formatBytes, formatDuration, formatPercent, formatRate } from "@/utils/format";
 
 defineOptions({ name: "ZmodemProgressOverlay" });
 
@@ -57,18 +58,6 @@ onUnmounted(() => {
   }
 });
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function formatSpeed(bps: number): string {
-  if (bps < 1) return "—";
-  return `${formatBytes(bps)}/s`;
-}
-
 /** 格式化为 HH:MM:SS */
 function formatTime(epochMs: number): string {
   if (!epochMs) return "—";
@@ -77,20 +66,6 @@ function formatTime(epochMs: number): string {
   const mm = String(d.getMinutes()).padStart(2, "0");
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
-}
-
-/** 格式化时长 → "X分Y秒" 或 "X小时Y分" */
-function formatDuration(seconds: number): string {
-  if (!isFinite(seconds) || seconds <= 0) return "—";
-  if (seconds < 60) return `${Math.ceil(seconds)}秒`;
-  if (seconds < 3600) {
-    const m = Math.floor(seconds / 60);
-    const s = Math.round(seconds % 60);
-    return `${m}分${s}秒`;
-  }
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
-  return `${h}小时${m}分`;
 }
 
 const percent = computed(() =>
@@ -137,9 +112,9 @@ const etaSeconds = computed(() => {
     <div class="row-bytes">
       <span>
         {{ formatBytes(st.bytesTransferred) }} / {{ formatBytes(st.bytesTotal) }}<template v-if="st.bytesTotal > 0">
-          ({{ percent.toFixed(1) }}%)</template>
+          ({{ formatPercent(percent, 1) }})</template>
       </span>
-      <span>{{ formatSpeed(st.speedBps) }}</span>
+      <span class="zm-num">{{ st.speedBps >= 1 ? formatRate(st.speedBps) : "—" }}</span>
     </div>
 
     <!-- 第四行：开始时间 / 已用时间 / 预计剩余 -->
@@ -154,11 +129,15 @@ const etaSeconds = computed(() => {
 <style scoped>
 .zm-overlay {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: var(--glass-bg);
-  border-top: 1px solid var(--border-emphasis);
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   padding: 8px 16px 10px;
   display: flex;
   flex-direction: column;
@@ -222,13 +201,35 @@ const etaSeconds = computed(() => {
 .row-bytes {
   display: flex;
   justify-content: space-between;
+  gap: 12px;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.row-bytes > span {
+  text-align: right;
+}
+
+.zm-num {
+  margin-left: auto;
 }
 
 .row-times {
   display: flex;
   justify-content: space-between;
+  gap: 12px;
   color: var(--text-tertiary);
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zm-progress :deep(.el-progress-bar__inner) {
+    transition: none !important;
+  }
+}
+
+html.motion-off .zm-progress :deep(.el-progress-bar__inner) {
+  transition: none !important;
 }
 </style>

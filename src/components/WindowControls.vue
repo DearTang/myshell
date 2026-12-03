@@ -18,7 +18,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 
 defineOptions({ name: "WindowControls" });
 
-/** 门禁页背景是深色渐变，按钮默认色需比顶栏更亮一档才看得清。 */
+/** 门禁页叠在全局壁纸上，按钮使用比顶栏更醒目的覆盖层配色。 */
 withDefaults(defineProps<{ tone?: "topbar" | "overlay" }>(), { tone: "topbar" });
 
 /** 惰性取窗口句柄：`getCurrentWindow()` 在非 Tauri 环境（裸浏览器预览、
@@ -104,7 +104,7 @@ onUnmounted(() => {
       都是 44px，按钮需 `height: 100%` 才与栏等高。**注意这条只对顶栏成立**
       —— 浮层的父容器是全屏的 `position: fixed; inset: 0`，绝对定位元素的
       `height: 100%` 会解析成整窗高，故 `.is-overlay` 必须显式把根高度钉回
-      `--ui-topbar-h`（见下）。
+      `--chrome-top-height`（见下）。
    2) 关闭钮悬停用系统红 `#e81123` 而非库默认的 `var(--danger)`——
       用户对 ─ □ ✕ 的红有肌肉记忆，主题色会认不出。这是早于 myui
       接入就存在的刻意选择，保留。
@@ -138,29 +138,37 @@ onUnmounted(() => {
   color: var(--danger-fg, #fff);
 }
 
-/* 浮层（门禁页 / 启动页）形态：按钮贴在覆盖层右上角，底色是深色渐变而非
-   顶栏毛玻璃，因此默认色提亮一档，并给一层极淡的底以便与渐变背景分离。 */
+/* 门禁页顶边通铺一条中性灰条：只有右缘三枚窗口键，其余区域保持拖动。
+   不用壁纸玻璃或深色浮层，避免登录页出现一块发黑的悬浮按钮盒。 */
 .window-controls.is-overlay {
   position: absolute;
   top: 0;
+  left: 0;
   right: 0;
   z-index: 1;
-
-  /* height 必须在这里钉死，不能继承上面 .window-controls 的 100%。
-     顶栏那条 height:100% 是对的——父容器 .topbar 就 44px 高。但两处浮层的
-     父容器（MasterPasswordGate 的 .gate、App.vue 的 .vault-splash）都是
-     `position: fixed; inset: 0` 的全屏覆盖层，绝对定位元素的 height:100%
-     会相对它解析成**整窗高**；按钮再 `height:100%` 继承，三个字形就被
-     各自居中到按钮的垂直中点，于是 ─ □ ✕ 浮在窗口正中而不是右上角。 */
-  height: var(--ui-topbar-h);
+  height: var(--chrome-top-height);
+  justify-content: flex-end;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .window-controls.is-overlay :deep(.my-window-controls__btn) {
-  color: var(--text-tertiary);
+  color: var(--text-primary);
 }
 
 .window-controls.is-overlay :deep(.my-window-controls__btn:hover) {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-primary);
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary-hover);
+}
+
+/* 关闭钮的系统红必须排在通用浮层 hover 之后，否则同权重规则会盖掉红底。 */
+.window-controls.is-overlay :deep(.my-window-controls__btn.is-close:hover) {
+  background: #e81123;
+  color: var(--danger-fg, #fff);
+}
+
+.window-controls.is-overlay :deep(.my-window-controls__btn.is-close:active) {
+  background: #f1707a;
+  color: var(--danger-fg, #fff);
 }
 </style>

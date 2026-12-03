@@ -26,6 +26,7 @@ import {
 } from "@/api";
 import type { FileEntry, SftpTransferProgressPayload, Tab } from "@/api";
 import { getSftpDownloadConcurrency } from "@/utils/transfer-settings";
+import { formatBytes, formatDuration, formatPercent, formatRate } from "@/utils/format";
 import {
   MyBadge,
   MyButton,
@@ -442,29 +443,8 @@ function formatClock(epochMs: number): string {
     .join(":");
 }
 
-function formatDuration(seconds: number): string {
-  if (!isFinite(seconds) || seconds <= 0) return "—";
-  if (seconds < 60) return `${Math.ceil(seconds)}秒`;
-  if (seconds < 3600) {
-    const m = Math.floor(seconds / 60);
-    const s = Math.ceil(seconds % 60);
-    return `${m}分${s}秒`;
-  }
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  return `${h}小时${m}分`;
-}
-
 function formatSize(bytes: number): string {
-  if (bytes === 0) return "-";
-  const units = ["B", "KB", "MB", "GB"];
-  let i = 0;
-  let size = bytes;
-  while (size >= 1024 && i < units.length - 1) {
-    size /= 1024;
-    i++;
-  }
-  return `${size.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  return bytes === 0 ? "—" : formatBytes(bytes);
 }
 
 /** Derive a short type label from the file name extension. */
@@ -699,12 +679,12 @@ const remaining = computed(() => {
           <span class="col-perm">{{ entry.permissions ? truncatePerm(entry.permissions) : "—" }}</span>
           <!-- Actions -->
           <span class="col-actions">
-            <span class="row-action rename" title="重命名" @click.stop="openRenameDialog(entry)">
+            <button type="button" class="row-action rename" title="重命名" aria-label="重命名" @click.stop="openRenameDialog(entry)">
               <MyIcon :size="12" name="Edit" />
-            </span>
-            <span class="row-action delete" title="删除" @click.stop="handleDelete(entry)">
+            </button>
+            <button type="button" class="row-action delete" title="删除" aria-label="删除" @click.stop="handleDelete(entry)">
               <MyIcon :size="13" name="Close" />
-            </span>
+            </button>
           </span>
         </div>
         <div v-if="entries.length === 0" class="list-note">空目录</div>
@@ -735,9 +715,9 @@ const remaining = computed(() => {
       <!-- Row 3: bytes + percent + speed -->
       <div class="tx-row3">
         <span>
-          {{ formatSize(transfer.bytesDone) }} / {{ formatSize(transfer.bytesTotal) }}<template v-if="transfer.bytesTotal > 0"> ({{ pctDone }}%)</template>
+          {{ formatSize(transfer.bytesDone) }} / {{ formatSize(transfer.bytesTotal) }}<template v-if="transfer.bytesTotal > 0"> ({{ formatPercent(pctDone) }})</template>
         </span>
-        <span>{{ speed >= 1 ? formatSize(speed) + "/s" : "—" }}</span>
+        <span class="tx-num">{{ speed >= 1 ? formatRate(speed) : "—" }}</span>
       </div>
 
       <!-- Row 4: timing -->
@@ -768,7 +748,9 @@ const remaining = computed(() => {
   position: relative;
   width: 360px;
   min-width: 360px;
-  background: var(--bg-elevated);
+  /* 会话框内不再叠第二层玻璃：默认透明，让 .shell-work 的
+     --surface-translucent 透出（与终端同一表面）。 */
+  background: transparent;
   border-left: 1px solid var(--border-default);
   display: flex;
   flex-direction: column;
@@ -916,7 +898,7 @@ const remaining = computed(() => {
 }
 
 .hdr-actions {
-  width: 36px;
+  width: 52px;
   flex-shrink: 0;
 }
 
@@ -1051,7 +1033,7 @@ const remaining = computed(() => {
 }
 
 .col-actions {
-  width: 36px;
+  width: 52px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1060,30 +1042,52 @@ const remaining = computed(() => {
 }
 
 .row-action {
-  color: var(--text-muted);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
   cursor: pointer;
   line-height: 1;
-  opacity: 0.6;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    color var(--duration-fast) var(--ease-in-out),
+    background var(--duration-fast) var(--ease-in-out);
 }
 
-.row-action:hover {
-  opacity: 1;
+.row-action:hover,
+.row-action:focus-visible {
   color: var(--text-primary);
+  background: var(--bg-surface-hover);
 }
 
-.row-action.delete:hover {
+.row-action.delete:hover,
+.row-action.delete:focus-visible {
   color: var(--error);
+  background: var(--error-muted);
+}
+
+.row-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* ─── 传输浮层 ─── */
 .transfer-overlay {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: var(--glass-bg);
-  border-top: 1px solid var(--border-emphasis);
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   padding: 8px 16px 10px;
   font-size: var(--fs-xs);
   font-family: "Cascadia Code", Consolas, monospace;
@@ -1136,17 +1140,40 @@ const remaining = computed(() => {
   border-radius: 4px;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .tx-bar :deep(.el-progress-bar__inner) {
+    transition: none !important;
+  }
+}
+
+html.motion-off .tx-bar :deep(.el-progress-bar__inner) {
+  transition: none !important;
+}
+
 .tx-row3 {
   display: flex;
   justify-content: space-between;
+  gap: 12px;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-row3 > span,
+.tx-row4 > span {
+  text-align: right;
 }
 
 .tx-row4 {
   display: flex;
   justify-content: space-between;
+  gap: 12px;
   color: var(--text-tertiary);
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-num {
+  text-align: right;
 }
 
 .tx-errors {
@@ -1160,7 +1187,7 @@ const remaining = computed(() => {
 .dead-overlay {
   position: absolute;
   inset: 0;
-  background: var(--bg-overlay);
+  background: var(--scrim);
   display: flex;
   flex-direction: column;
   align-items: center;

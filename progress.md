@@ -10647,3 +10647,406 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 我要去哪里？ | 真机确认壁纸重启存留与 myui 控件观感；发布前跑完整 `cargo test`。 |
 | 什么可能导致偏离？ | myui 跨 39 个次版本的行为修复只在类型层验证过，交互细节可能变化。 |
 | 下一步最小可验证动作？ | 装包 → 设置壁纸 → 关闭 → 重启 → 壁纸仍在；设置 → 外观 → 各控件逐个操作一遍。 |
+
+### 阶段 258 — 壳层/会话玻璃配方对齐 ompDesktop
+
+**需求（用户原话）**：「界面优化，将左侧菜单栏，顶部横向菜单栏的背景全部修改为 ompDesktop 这个项目的新建任务输入窗口的背景样式，连接会话的背景样式全部修改为 ompdesktop 的会话窗口的背景样式」。
+
+**结论**：两边本来就是同一套玻璃令牌（tint / blur 24px / saturate 180% 同源），差别只在用哪一档 alpha。ompDesktop 的「新建任务输入窗口」`.welcome-composer` 用 `--glass-bg-strong`，「会话窗口」（`.composer-bar` 与顶部 `.status-bar`）用 `--glass-bg-float`；MyShell 缺 float 档（app.css 原注释明确写「去掉 MyShell 没有的 float 档」）。
+
+**改动**：
+1. `src/styles/app.css`
+   - 新增 `--glass-alpha-float` 四档：暗 0.55 / 亮 0.68 / 透出暗 0.46 / 透出亮 0.60（omp 实测值）；令牌桥新增 `--glass-bg-float`。
+   - `--glass-alpha-strong` 透出暗色 0.26 → 0.42（对齐 omp strong；亮色 0.66 原本已对齐）。设壁纸时监控面板与顶栏/侧栏一起变实一档。
+   - `.shell-work` 背景 `--glass-bg` → `--glass-bg-float`；`.shell-bottom` 注释同步（底栏仍 base 档）。
+2. `AppTopBar.vue` `.app-topbar`、`AppSidebar.vue` `.side`：`--surface-translucent` → `--glass-bg-strong`（omp 输入卡配方）。
+3. 会话面 `--glass-bg` / `--bg-elevated` → `--glass-bg-float`：`TerminalPanel.vue` 透出模式 `.terminal-wrap`、`MultiWindowGrid.vue` `.cell` / `.cell-titlebar`、`SftpPanel.vue` `.sftp-panel`。
+
+**取舍**：
+- 亮色常规 strong 保持 0.72，未降到 omp 的 0.62：本仓注释记录过 0.60 时「无壁纸下壳层发灰蓝」的实报，不在本次需求内回归该风险；暗色常规 0.70 与 omp 一致。
+- 只搬背景玻璃档，不搬 omp 浮卡的 `0 10px 28px` 投影：侧栏/顶栏/工作区是通栏壳层，加大投影会在内容上压一条阴影带。
+- AI 右栏（`.shell-ai`）保持 `--surface-translucent`（不在需求内）。
+- SFTP 文件面板由 `--bg-elevated` 实底改为 float 玻璃：按「会话背景全部修改」执行，叠在工作区同档上约 0.80，仍压得住文件列表。
+- 新增 float 档不引入第四套 tint：继续复用 `--glass-tint`（暗 0.17 / 亮 0.985），与 omp 的 `--glass-bg-float` 色值差异在 oklch 一个千分位内。
+
+**验证**：
+- `npm run build` 通过（CSS 684.38 kB / JS 1737.40 kB）。
+- Edge headless 实测：把 `/debug-shell.html` 的脚手架复制成展开态 + 模拟壁纸（临时文件，验证后已删），截图确认顶栏/侧栏（strong 0.70）明显比工作区（float 0.55）实一档、终端文字可读；常规与透出两版静态快照（引入 dist CSS + 真实组件 DOM）均渲染正常。
+- 限制：浏览器无 Tauri 后端，验证的是玻璃令牌与组件接线，未做真机（含 backdrop blur GPU 路径）逐项比对。
+
+**五问重启检查（阶段 258）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 顶栏/侧栏换用 omp 新建任务输入卡的 strong 档玻璃，连接会话换用 omp 会话窗口的 float 档玻璃。 |
+| 我想去哪里？ | 界面层级与 ompDesktop 一致：菜单最实、会话次之、底栏再次。 |
+| 我要去哪里？ | 真机装包看同一张壁纸下的三层观感；如需进一步对齐可把亮色 strong 降到 0.62。 |
+| 什么可能导致偏离？ | 用户壁纸明暗分布不同时 strong 0.70 可能显得偏实；SFTP 面板由实底改玻璃后，密集文件列表的对比度需真机确认。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 打开一个 SSH 会话与一个 SFTP 会话 → 对照 ompDesktop 同屏比较三块背景。 |
+
+### 阶段 259 — 按 ompDesktop 真实源码重做菜单栏/会话窗口背景
+
+**需求（用户原话，第二轮修正）**：「上一个版本会话背景是模糊玻璃，跟会话输入窗口一样，但是我要的是会话窗口的背景，有弧度透明的那个背景样式」。
+
+**根因**：阶段 258 把 omp 的「输入卡」（`.welcome-composer` / `.composer-bar`，strong/float 档玻璃 + 24px 模糊的浮卡）当成了会话窗口。omp 真正的会话窗口是 `.workbench-content-frame`：`--surface-translucent` + `border-radius: var(--radius-lg)` + `--glass-border` 描边 + `--glass-highlight, --shadow-sm` 投影，源码注释明确「只留半透明底、不加 backdrop-filter」。菜单栏对应 omp 的 `.wb-sidebar`（`--glass-bg`、不叠模糊，注释记录了从 strong + 24px 模糊改回来的同款修正）与 `.project-bar`（`--glass-bg` + `--border-subtle`）。
+
+**改动**：
+- `AppTopBar.vue` `.app-topbar`、`AppSidebar.vue` `.side`：`--glass-bg-strong` → `--glass-bg`，删 backdrop-filter 两行与 `--glass-highlight`，描边改 `--border-subtle`（与 omp 侧栏/顶栏一致）。
+- `app.css` `.shell-work`：`--surface-translucent` + 1px `--glass-border` + `border-radius: --radius-lg` + `--glass-highlight, --shadow-sm`，删 blur，加 `margin: 8px`；删除透出模式下「工作区完全透明」的覆盖（omp 的框在透出档仍铺 0.30 薄纱）。
+- `TerminalPanel.vue`：删掉透出模式自铺玻璃的 `:global(html[data-translucent="1"] .terminal-wrap)` 规则（终端恒透明，由会话框铺底）；`.terminal-wrap` padding 4→10px 防圆角裁字。
+- `SftpPanel.vue` `.sftp-panel`：float 玻璃 → transparent（会话框内不叠第二层）。
+- `MultiWindowGrid.vue` `.cell` / `.cell-titlebar`：float 玻璃 + blur → `--surface-translucent`、无 blur。
+- 删除阶段 258 新增且已无使用点的 `--glass-alpha-float` 四档与 `--glass-bg-float`；`--glass-alpha-strong` 透出档保持 0.42（与 omp 一致）。
+
+**取舍**：
+- 这两处全局去掉 backdrop 模糊（omp 同款）：可读性交给界面实心度滑杆与壁纸本身；底栏与 AI 栏不在需求内，仍保留模糊。
+- 会话框四周留 8px：omp 会话态靠 70% 宽居中产生留白，MyShell 终端需要满宽，用 margin 显式留缝，否则圆角贴边看不见。
+- 终端内边距 4→10px：圆角 14px 会裁掉四角字符，代价是每行少约 1 个字符宽度（FitAddon 按新宽度重算列数）。
+
+**验证**：
+- `npm run test:ts` 零错误；`npm run build` 通过（CSS 682.92 kB，比阶段 258 少 1.46 kB——删掉 blur 与 float 档）。
+- 无头 Edge 三态截图（真实组件 + 用户壁纸）：常规暗色下菜单栏无磨砂、会话框圆角 + 8px 留缝 + 壁纸透出；透出模式菜单 0.20 / 框 0.30 薄纱；浅色正常；终端文字不被圆角裁切。
+- 限制：浏览器无 Tauri 后端，真实终端配色与壁纸组合需真机确认。
+
+**五问重启检查（阶段 259）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 菜单栏换成 omp 侧栏/顶栏的 base 玻璃（无模糊），会话区换成 omp 的圆角半透明内容框（无模糊、8px 留缝）。 |
+| 我想去哪里？ | 与 ompDesktop 同观感：菜单是薄玻璃、会话是一张有弧度的透明卡。 |
+| 我要去哪里？ | 真机装包对照 omp 同一张壁纸；若圆角/留缝比例不合观感，调 margin 8px 与 radius-lg。 |
+| 什么可能导致偏离？ | 去模糊后壁纸较亮时菜单文字对比度下降；圆角裁剪终端四角（已用 10px 内边距缓冲）。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 开一个终端会话，对照 omp 会话窗口截图比较圆角、留缝、透明度。 |
+
+### 阶段 260 — 界面与设置中心按 ompDesktop 重构 + myui v1.48.11
+
+**需求**：「myshell 的页面样式，设置页面样式全部都按 omp desktop 项目的这种样式修改下。并更新下最新的 myui」。
+
+**升级**：`myui` v1.48.4 → **v1.48.11**（Gitee 最新 tag，2026-11-28）。行为变化核对：
+- `Promotion` 图标恢复为纸飞机（发送语义），MyShell 两处「广播 / 发到会话」用法语义一致；
+- `--danger` 加深并新增 `--danger-text`（组件有 `var(--danger-text, var(--danger))` 回退，MyShell 的 `--danger → --error` 桥不受影响）；
+- `MySelect` 禁用项皮肤修复、`MyToggle` 缺 label 告警、`MyNav` 多级（设置页已改用自绘导航，不再依赖）；
+- `MyDialog` / `MyColorField` / `MyNav` 均为自绘件，旧的 `.el-dialog` / `.el-color-picker__trigger` 适配选择器已失效，本次一并修正实际命中的类名。
+
+**样式体系移植**（与 ompDesktop 同源）：
+- 新增 `sass` 与 Vite `css.preprocessorOptions.scss.additionalData`（自动注入 `_variables.scss`）。
+- 新增 `src/styles/_variables.scss`（字号/间距/圆角/控件尺寸/时长）、`element-theme.scss`（EP 变量与 MyShell 实际消费的输入框、对话框、MessageBox、myui 弹层玻璃）、`settings-layout.scss`（`settings-block / block-title / block-hint / field-row / field-label / field-control / field-hint / slider-control`）、`myui-compat.scss`（滑杆宽度）。
+- 新增 `src/styles/index.ts` 统一样式入口，`main.ts` 与 5 个调试探针共用，避免探针观感漂移。
+- `app.css`：圆角改为 **6 / 8 / 12 / 16**（原 6/10/14/20）；EP 圆角与浮层底色交给 `element-theme.scss` 统一；补 `--scrim`、`--control-height-sm/md`、`--icon-size`；滚动条 6px、轨道透明、滑块 `--border-strong`；补全局链接色与 `::selection`；动效时长对齐 120/180/240ms。
+- `element-theme.scss` 只保留 MyShell 实际消费的 EP 表面，删除 omp 专属选择器（模型选择器、桌宠、性能气泡、侧栏色标等）。
+
+**设置中心结构**（`SettingsDrawer.vue`）：
+- 顶排改为「返回按钮（描边 secondary small）| 竖分隔线 | 设置」，与 ompDesktop `settings-topbar` 同款。
+- 左导航弃用 `MyNav`，改为自绘分组导航：11px 组标题（通用 / 集成 / 安全与数据）+ 32px 条目 + 15px 图标 + `accent-subtle` 选中态 + `aria-current` + `focus-visible` 焦点环。
+- 内容卡：12px 外边距、12px 圆角、`glass-border` + `surface-translucent` + `glass-highlight/shadow-sm`；标题 20px/700；正文 `16px 20px`、940px 限宽居中；保留 `visited` 懒挂载 + `v-show` 存活。
+- 820px 以下改为「导航横排 + 内容单栏」，与 ompDesktop 断点一致。
+
+**分区改造**：9 个设置分区与 `AiSupplierList / AiModelManager / CommandRulesEditor / CustomPaletteDialog` 全部从 `MySection` + 纵向 `.field` 改为 `settings-block` + `field-row`（120px 标签列 + 横向控件列）+ `block-hint`；删除分区之间的 `.divider` 与各自重复的字段样式；AI 供应商列补竖分隔线、空态文案缩短；重复的块标题（AI 助手 / 端口转发 / 快捷命令）改为「供应商与模型 / 转发规则 / 快捷命令库」。
+
+**对话框与页面细节**：
+- `html .my-dialog, html .my-drawer` 底色接到 `--glass-bg-popup`（「弹窗实心度」滑杆终于对 myui 自绘对话框生效），并补标准 `backdrop-filter`（库只写了 `-webkit-` 前缀）。
+- `CustomPaletteDialog`：MyColorField 根是 `width:100%` 的 `.my-field`，未钉宽会吃掉整行、把颜色输入框压成 0 宽——改为 `flex: 0 0 36px`；选色触发器的适配选择器从 `.el-color-picker__trigger` 改为 `.my-color-field__trigger`；预览框描边改 `--border-base`。
+- 页面级：AI 气泡/代码块圆角改用 `--radius-md`，解锁页品牌块改用 `--radius-lg`；其余页面通过全局圆角与 EP/myui 主题自动收敛。
+
+**验证**：
+- `npm run test:ts` 零错误；`npm run build` 通过（2764 模块，CSS 692.76 kB）。
+- 无头 Edge 实际渲染 `drawer-probe.html`：暗/亮两套主题、9 个分区逐页截图；设置导航、内容卡、字段列 120px、控件高度、分组标题、选中态与 ompDesktop 基准截图一致；对话框玻璃、颜色输入框与保存按钮实测正常。
+- 限制：浏览器无 Tauri 后端，设置页通过 IPC stub 渲染；真实壁纸、终端配色与真机窗口效果仍需 `cargo tauri dev` 复核。
+
+**取舍**：
+- 保留 MyShell 的全屏覆盖式设置（omp 是独立路由页），只套用视觉与布局。
+- 设置导航分组采用「通用 / 集成 / 安全与数据」，不新增设置项、不改类目名称。
+- `--radius-xl` 保留 16px，仅用于欢迎卡/错误图示等大浮卡；其余严格 6/8/12。
+- 不移植 ompDesktop 的 `reset.scss` / 壁纸光晕结构（MyShell 已有等价实现），只移植 EP 主题、设置布局原语、myui 兼容层。
+
+**五问重启检查（阶段 260）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | myui 升到 v1.48.11；移植 ompDesktop 的 EP 主题、设置布局原语与 myui 兼容层；设置中心改为分组导航 + 内容卡 + 横向字段；圆角/滚动条/控件尺寸统一。 |
+| 我想去哪里？ | MyShell 的全部页面与 ompDesktop 共享同一套设计令牌与设置页排版，升级 myui 后不再各写一套覆盖。 |
+| 我要去哪里？ | 真机开一次完整会话，复核壁纸 + 终端 + 对话框在 WebView2 下的玻璃与圆角；若个别面板间距不合观感，再按 omp 基准微调。 |
+| 什么可能导致偏离？ | EP 主题只覆盖实际消费的组件，未来若直接引入 el-table 等组件需补对应段；myui 自绘弹层的类名变化会让旧适配选择器静默失效（本阶段已修 MyDialog/MyColorField 两处）。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 打开设置逐分区走查一遍，再开一个 SSH 会话与一个 SFTP 会话比较圆角与玻璃层次。 |
+
+### 阶段 261 — 全界面按 ompDesktop 重设计 + myui v1.49.0
+
+**需求**：从登录界面开始，将 MyShell 的界面样式、背景、透明度、菜单拖动方式和数字展示全部参考 ompDesktop 重构。
+
+**依赖升级**：myui v1.48.11 → v1.49.0。核对浮层自绘结构、组件子入口和类型声明；当前用到的根入口组件全部保留，未启用 `theme-v2` 迁移，也未引入新运行时依赖。
+
+**界面与交互**：
+- 登录页移除独立渐变底，与启动检查页、欢迎页共享全局壁纸；登录卡、欢迎卡、连接中/失败态、设置内容卡、对话框、菜单和传输浮层统一到玻璃令牌、细描边、浅投影与 6/8/12/16 圆角。
+- 顶栏活动标签、侧栏操作区、AI 栏输入区、多窗口工具条与单元格统一间距、透明度、悬停和焦点状态；状态页 emoji 换成 myui 矢量图标。
+- 连接行新增 24×24 拖动手柄，按下并移动即进入拖动；整行继续支持 600ms 长按。拖动浮卡不参与命中测试，文件夹落点高亮，保留 folders-only 视图、ESC/失焦/pointercancel 取消、空白落点 no-op 与 `isMoving` 防重复。
+- 新增「移动到文件夹…」对话框，侧栏顶排、空白/文件夹右键菜单和连接行菜单均可进入；键盘可完成移动，支持根目录、失败重试与行内错误。
+- 拖动 pointerup 改捕获阶段监听，并优先使用已确认的 hover 落点，避免 folders-only 视图替换 DOM 后丢失目标。
+- 数字统一由 `src/utils/format.ts` 处理：1024 进制、千分位、精度、空值、速率与时长；SFTP、ZMODEM、拖拽上传、监控、服务器状态、反馈和端口转发不再各写一套格式化。
+- 设置分区原生控件替换为 myui，补加载/错误/空态、开关可访问名与 820px 以下布局；连接对话框修复 MyDialog 自绘后的滚动容器和 footer 定位，并改为 `lg + bodyScroll`。
+- 深色次级/三级文字提亮，暗色强调色压暗到实底文字满足 AA；全局补 `prefers-reduced-motion`，设置页遮罩改用语义令牌。
+
+**验证**：
+- `npm run test:ts` 通过；`npm run build` 通过；`node scripts/audit-myui-imports.mjs` 通过。
+- 数字断言覆盖 0、负数、NaN、Infinity、1024 单位阈值、千分位及 59.1/59.6/60/3599.1 秒边界。
+- Edge 实际渲染登录、深浅主题壳层、设置、700px 窄设置、连接编辑、多窗口选择、移动对话框、终端、监控和端口转发表单；截图确认布局与玻璃层级，700px 下文档无横向溢出，系统减少动态效果生效。
+- 真实指针测试完成「测试环境」从 `/测试` 拖到 `/生产`，IPC 参数为 `{connId:'c4',newGroupPath:'/生产'}`；同目录 no-op、浮卡跟随、落点高亮、取消清理与键盘移动均验证。
+- axe-core 对登录统计弹窗、主壳层、设置页和移动对话框执行 WCAG 2/2.1/2.2 AA 扫描，稳定态违规为零。
+- 未做 Tauri 真机与真实 SSH/SFTP 传输验证；浏览器验证使用 IPC stub，不读取数据库或密钥。
+
+**五问重启检查（阶段 261）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 全界面视觉与交互重设计，myui 升到 v1.49.0，连接拖动和数字展示收口。 |
+| 我想去哪里？ | 从登录到设置、菜单、终端和文件界面都与 ompDesktop 共享同一套玻璃语言和交互反馈。 |
+| 我要去哪里？ | Tauri 真机用同一张壁纸复核 WebView2 模糊、拖拽和真实 SSH/SFTP 会话。 |
+| 什么可能导致偏离？ | 极端壁纸下的对比度、WebView2 指针捕获和真实传输进度仍需真机确认。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 设置同一张壁纸 → 开 SSH/SFTP 会话 → 拖一个连接到另一文件夹 → 对照 ompDesktop。 |
+
+### 阶段 262 — open-code-review 全工作区审查与回归修复
+
+**需求**：用 `ocr delegate` 本地规则集审查当前全部未提交改动，宿主逐文件复核、修复真问题、补修前必挂的回归测试，再用同一规则集复审；零 LLM 调用、不提交、不发布。
+
+**审查范围**：`ocr delegate preview` 识别 60 个变更文件，其中 56 个可审查（新增 3936 行、删除 2458 行），4 个文档或锁文件按 CLI 规则排除；规则集为默认、`package.json`、TypeScript/JavaScript 三组。五个只读切片覆盖壳层、设置、浮层、终端/数字、样式/入口，宿主逐条对照调用方与依赖实现复核。
+
+**确认并修复**：
+1. `useConnectionDrag.ts`：手柄首次 `pointermove` 调用外层未赋值的 `onMoveB`，而 `activate` 内又声明同名局部函数，导致 `ReferenceError` 且首批 document 监听未安装。改为给外层变量赋值。
+2. 同文件：Phase A/B 未过滤 `pointerId`，第二根手指可提前激活、结束拖动并提交移动。统一在移动、抬起、取消入口校验原始指针。
+3. `MultiWindowPicker.vue`、`SessionDropdownPanel.vue`、`PasswordVerifyDialog.vue`：`document` 捕获阶段 Escape 监听先于 Reka 冒泡阶段执行，上层确认框打开时会穿透关闭下层；焦点圈定还会把焦点抢回下层。新增 `isFocusInOverlayDialog` 识别真实 `MyDialog` 与命令式 `.my-overlay-host`，允许焦点进入上层，本层处理 Escape 时阻止传播。
+4. `format.ts`：`formatPercent` 收到 `NaN` 精度时 `Math.trunc` 产生 `NaN`，`Intl.NumberFormat` 抛 `RangeError`。非有限精度归零，合法精度仍钳制在 0–4。
+5. `ConnectionDialog.vue`：myui `MyInput` 会覆盖消费方传入的 `id`，无效的 `for/id` 关联改为原生 `aria-label`，覆盖连接名称与主机地址。
+
+**回归测试**：新增最小 Vitest + jsdom 基础设施和 29 个用例，覆盖手柄首帧、多指串扰、原始指针提交、真实 `MyDialog` 的 Escape/焦点优先级、字节/速率/百分比/时长边界。修复前有效红灯为 6 个失败并捕获两个 `onMoveB` 运行时异常；修复后 29/29 通过。
+
+**验证**：
+- `pnpm exec vitest run src/composables/useConnectionDrag.test.ts src/components/overlay-escape.test.ts src/utils/format.test.ts --reporter=verbose`：3 个文件、29/29 通过。
+- `npm run test:ts`：通过；`node scripts/audit-myui-imports.mjs`：90 个导出、41 个 Vue 文件全部通过；`git diff --check`：通过。
+- Edge 真实指针验证：手柄首帧出现预览，落点为「目标」，松开后 IPC 收到 `{connId:'c1',newGroupPath:'/目标'}`，无页面异常。
+- Edge 真实 `BroadcastDupDialog` 验证：确认框获得焦点后 Escape 不关闭会话下拉；该确认框按既有设计不允许 Escape 关闭，保留属预期。
+- Edge 验证连接名称与主机地址输入具有有效 `aria-label`；拖动与确认框截图已亲眼确认。
+- 未运行 `cargo test --lib`：本次没有 Rust diff，且项目规则禁止数据库操作，该命令会执行 `db.rs` 的内存数据库测试。
+- 未做 Tauri 真机与真实 SSH/SFTP 传输验证；浏览器使用 IPC stub，不读取数据库或密钥。
+
+**驳回/未采纳**：设置切片提出的字段清空、导入密码残留、隐私开关未知态等疑点，核对 myui 载荷与现有处理后均未达到真实缺陷；React 专属规则不适用于 Vue；`sidebar-probe.html` 仍按旧注释期待侧栏完全隐藏，与当前折叠窄条设计不符，属探针陈旧而非本次回归。
+
+**五问重启检查（阶段 262）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 审查全部未提交改动，修复拖动首帧/多指、浮层 Escape/焦点和百分比精度问题，补 29 个回归用例。 |
+| 我想去哪里？ | 这次 UI 与 myui 升级没有遗留可复现的交互错误，并有本地规则复审与自动化证据。 |
+| 我要去哪里？ | 发布前在 Tauri 真机复核 WebView2 的指针捕获、浮层层级和真实传输。 |
+| 什么可能导致偏离？ | 真实多指触摸时序、WebView2 焦点与第三方弹层组合仍可能与 Edge 不同。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 拖一个连接到另一文件夹 → 打开广播重复确认后按 Escape → 确认下层面板不关闭。 |
+
+### 阶段 263 — 登录按钮、侧栏计数、工作区与多窗口选择修复
+
+**需求**：登录页右上角放大/缩小/关闭看不清；首页数字样式与 ompDesktop 菜单栏不一致；中央工作区没有占满；多窗口看不到对应连接名称。
+
+**修复**：
+- `WindowControls.vue`：门禁与启动页的窗口按钮增加弹窗玻璃底、描边和模糊，图标改用 `--text-primary`；高度从未定义的 `--ui-topbar-h` 改为壳层实际使用的 `--chrome-top-height`。通用 hover 之后重声明关闭钮系统红，避免同权重覆盖。
+- `AppSidebar.vue`：文件夹连接数从悬浮定位的 `MyBadge` 改为行尾独立计数框，采用 ompDesktop 的 20×16px、等宽数字、细描边、中性底规格；移除 `MyBadge` 导入，保留整棵子树计数与悬停说明。
+- `styles/app.css`：`.shell-work` 去掉四周外边距、边框、圆角和投影，直接占满壳层分配给它的矩形；欢迎卡、多窗口格子及内容面板继续提供各自的卡片层次。
+- `MultiWindowPicker.vue`：复选框增加 `bare` 与 `.row-checkbox { flex: 0 0 auto; width: auto; }`。根因是 `MyFieldShell` 的 `width:100%` 在 `bare` 模式下仍生效，复选框字段壳独占 446px，把连接名压成 0 宽；连接名补完整 `title`，长名保持省略。
+
+**验证**：
+- `npm run test:ts` 通过。
+- `npx vitest run src/components/overlay-escape.test.ts --reporter=verbose`：5/5 通过，多窗口浮层 Escape 与焦点优先级未回归。
+- Chromium 实际渲染深浅主题登录页、壳层和多窗口选择器并截图确认；浅色壁纸上的按钮图标清晰，深浅主题按钮高度均为 43px（44px 外框扣除 1px 底边）。
+- 1300×800 下工作区实测 `left=260 / right=1300`，与 AI 栏开口右缘 `919` 精确相接；无横向溢出。侧栏计数实测 20×16px、等宽字体。
+- 多窗口复选框实测 14px，名称实测 424px；430×700 窄视口下名称 342px、文档宽仍为 430px。真实点击复选框后计数从 4/4 变为 3/4，选中态同步更新。
+- 浏览器验收使用 IPC 替身与合成壁纸，不读取数据库或真实凭据。
+
+**取舍**：
+- 「右侧框没有占满」按第三张截图红框所指的中央工作区处理，未改 AI 栏宽度。
+- 侧栏计数直接采用 ompDesktop 的分组计数外观，不继续使用 myui 悬浮徽标。
+- 多窗口只恢复既有连接名显示，不新增字段或信息密度。
+
+**五问重启检查（阶段 263）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修复登录窗口按钮可读性、侧栏数字样式、中央工作区留白和多窗口连接名被压成零宽四个问题。 |
+| 我想去哪里？ | 菜单数字与 ompDesktop 一致，工作区占满可用区域，多窗口能辨认每个连接。 |
+| 我要去哪里？ | 在 Tauri 真机上用同一张浅色壁纸复核登录按钮，并打开真实 SSH 多窗口。 |
+| 什么可能导致偏离？ | 真机 WebView2 的玻璃合成、字体度量和终端内容可能与 Chromium 探针略有差异。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 设置浅色壁纸 → 回到登录页 → 解锁后打开多窗口选择器，核对四个位置。 |
+
+### 阶段 264 — 设置页背景对齐 ompDesktop
+
+**需求**：设置界面的背景也要与 ompDesktop 一样。
+
+**根因**：ompDesktop 的设置是独立整页，页面与面板容器均透明，仅顶栏、左侧导航和右侧内容卡各自铺 `--glass-bg` / `--surface-translucent`，不加全屏遮罩或容器模糊。MyShell 把设置实现成全屏覆盖层，额外叠了 `--scrim`、8px 遮罩模糊、面板 `--glass-bg` 和 24px 面板模糊，壁纸被重复压暗、糊住。透出模式下 MyShell 的全局玻璃基线也比 ompDesktop 更透（暗色 0.20 / 0.30 对 0.30 / 0.30）。
+
+**修复**（`SettingsDrawer.vue`）：
+- 移除 `.settings-overlay` 的 `--scrim` 与 8px `backdrop-filter`；页面容器透明，设置仍保持整页覆盖与原有进出动画。
+- 移除 `.settings-panel` 的 `--glass-bg` 与 24px `backdrop-filter`；顶栏、导航、内容卡继续承担各自的玻璃表面。
+- 仅在设置页作用域内对齐 ompDesktop 透出档令牌：暗色 tint `0.16 0.012`、玻璃 alpha `0.30 + 0.70×实心度`；亮色 tint `0.985 0.012`、alpha `0.50 + 0.50×实心度`。顶栏、导航、内容卡同档，主页与终端区可读性下限不变。
+
+**验证**：
+- `npm run test:ts` 通过；`git diff --check -- src/components/SettingsDrawer.vue` 通过。
+- 实际打开 ompDesktop `/#/settings` 并读取计算样式：页面与面板均 `rgba(0,0,0,0)`、`backdrop-filter:none`；顶栏/导航 `--glass-bg` 0.48、内容卡 `--surface-translucent` 0.55，与修改后的 MyShell 常规模式一致。
+- MyShell 深浅主题分别截图确认：覆盖层与面板均透明、无模糊；壁纸透出档暗色三层实测 alpha 0.30、浅色三层实测 alpha 0.50；1300px 宽无横向溢出。
+- 未修改设置项、表单布局或任何 IPC 契约。
+
+**取舍**：
+- 设置继续保留 MyShell 的整页覆盖实现，只对齐 ompDesktop 的背景分层，不迁移路由。
+- 透出档玻璃令牌限定在 `.settings-overlay` 子树，避免为设置页改写全局终端可读性基线。
+
+**五问重启检查（阶段 264）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 去掉设置页全屏遮罩与重复玻璃模糊，并在设置子树内对齐 ompDesktop 透出档令牌。 |
+| 我想去哪里？ | 设置页与 ompDesktop 一样，让壁纸直接透过顶栏、导航和内容卡，不再发暗发糊。 |
+| 我要去哪里？ | 真机用同一张壁纸对照 MyShell 与 ompDesktop 设置页，并拖动界面实心度滑杆确认两页同步变化。 |
+| 什么可能导致偏离？ | WebView2 与 Chromium 的玻璃合成、壁纸亮度及字体度量可能略有差异。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 打开设置 → 切换壁纸 → 对照 ompDesktop 设置页截图。 |
+
+### 阶段 265 — 设置页遮挡修复与登录页通顶灰条
+
+**需求**：设置界面与主页叠着；登录页右上角窗口按钮不如做成通顶灰条，只展示最小化、最大化、关闭三枚按钮。
+
+**设置遮挡根因与修复**：
+- 上一阶段把设置页背景改为透明整页后，主页仍在其后方绘制，形成视觉叠影。
+- `App.vue`：设置组件移到 `.app-shell` 外，壳层根据 `ui.showSettings` 加 `.settings-open` 与 `inert`。
+- `styles/app.css`：`.settings-open` 使用 `opacity:0 + pointer-events:none`，不卸载、不 `display:none`，保留 xterm 与 FitAddon 的真实尺寸，避免向远端同步 `COLUMNS=0`；`inert` 同时把主页移出 Tab 序与读屏。
+- 返回设置时壳层恢复 `opacity:1` 并移除 `inert`，终端实例与工作区尺寸保持不变。
+
+**登录页修复**（`WindowControls.vue`）：
+- `.is-overlay` 从右上角悬浮按钮盒改为 `left:0 / right:0` 的通顶灰条，高 44px。
+- 底色使用中性 `--bg-elevated`，取消壁纸玻璃与投影，仅保留细底边；三枚 46px 窗口键靠右，其余灰条区域保持窗口拖动。
+- 关闭钮悬停系统红保持不变。
+
+**验证**：
+- `npm run test:ts` 通过；`npx vitest run src/components/overlay-escape.test.ts --reporter=verbose` 5/5 通过；`git diff --check` 通过。
+- Chromium 真实打开主页并点击设置：壳层 `opacity=0`、`inert=true`，尺寸仍为 1300×800，工作区仍为 1060×755；设置容器位于壳层外且无背景模糊。截图确认主页文字、侧栏与工作区完全不可见。
+- 设置内切换「MCP 支持」正常，点击返回后壳层 `opacity=1`、`inert=false`、设置组件卸载。
+- 深浅主题登录页实测灰条均为 1300×44，三枚按钮右缘依次为 1208 / 1254 / 1300，无玻璃底与投影；截图已亲眼确认。
+
+**取舍**：
+- 设置继续使用透明整页，不用实色遮罩盖住主页；通过隐藏主页绘制解决叠影。
+- 登录页采用中性通顶灰条而非深色玻璃或纯黑条，兼顾浅色壁纸与深浅主题。
+
+**五问重启检查（阶段 265）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 设置打开时隐藏主页绘制并保留终端尺寸，登录页窗口按钮改为通顶中性灰条。 |
+| 我想去哪里？ | 设置页独立显示不叠主页，登录页顶部只保留一条灰条和三枚窗口键。 |
+| 我要去哪里？ | 真机打开设置、返回主页并检查 SSH 终端列数，再复核登录页灰条。 |
+| 什么可能导致偏离？ | WebView2 的灰条合成、字体与窗口拖拽区域可能与 Chromium 略有差异。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 开 SSH 会话 → 打开/关闭设置 → 确认终端未变形且主页不透出。 |
+
+### 阶段 266 — 侧栏图标对齐 ompDesktop
+
+**需求**：隐藏/展开侧栏与文件夹左侧箭头改为 ompDesktop 同款样式；连接行竖排三点「移动连接」入口也一并替换。
+
+**修复**（`AppSidebar.vue`）：
+- 侧栏开合改用 `PanelLeftOpen` / `PanelLeftClose`，替换原 `Expand` / `Fold`。
+- 文件夹展开指示改为 1.5px 细描边自绘箭头，折叠向右、展开向下；仍按状态切换独立图标。
+- 移动连接按钮与两处右键菜单项改用细描边右向箭头 `Move`，替换双向箭头 `Swap`。
+- 连接行更多菜单改用竖排三点 `MoreVertical`，替换横向三点 `More`。
+- 图标通过 myui 既有 `registerIcon` 注册，不新增依赖或改动组件库产物。
+
+**验证**：
+- `npm run test:ts` 通过。
+- Edge 浏览器实际渲染确认：细箭头 path / `stroke-width=1.5`、侧栏面板图标、右向移动图标与竖排三点均存在；文件夹可点击展开，移动连接弹窗与更多菜单可打开，控制台无错误。
+- 未修改数据库、连接数据或 IPC 契约。
+
+**取舍**：
+- 只在 AppSidebar 注册局部图标名，不升级 myui，也不修改其他面板的图标语言。
+- 保留既有 44px 折叠窄条行为，仅替换其开合图标。
+
+**五问重启检查（阶段 266）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 把侧栏开合、文件夹箭头、移动连接和更多菜单换成 ompDesktop 式细描边图标。 |
+| 我想去哪里？ | 侧栏图标与 ompDesktop 的视觉语言一致，同时保持现有交互。 |
+| 我要去哪里？ | 真机打开 MyShell，核对深浅主题、折叠窄条与连接行菜单。 |
+| 什么可能导致偏离？ | WebView2 的 SVG 抗锯齿与字体渲染可能与 Edge 略有差异。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 折叠/展开侧栏 → 展开文件夹 → 打开连接行更多菜单。 |
+
+### 阶段 267 — 深浅主题对齐 ompDesktop + 跟随系统
+
+**需求**：亮色模式和暗色模式都按 ompDesktop 方案设置，并增加跟随系统。
+
+**主题状态**：
+- `utils/theme.ts` 新增 `ThemeMode = light | dark | system`、`normalizeThemeMode`、`systemPrefersDark`、`resolveThemeDark` 四个纯函数。
+- `store/ui.ts` 的 `themeChoice` 扩展为三态；`isDark` 只表示实际生效明暗。`applyTheme()` 在 system 档解析 `matchMedia`，DOM 的 `data-theme` 始终写实际亮暗，避免 CSS 选择器与主题预设把 system 当第三种颜色。
+- 模块启动时注册一次 `prefers-color-scheme` 监听，仅在 `themeChoice === "system"` 时调用 `applyTheme()`；手动选择持久化真实档位，不被系统变化覆盖。
+- 旧 `myshell.ui.prefs` 与 `myshell-theme-choice` 两态值继续可用；非法值回落暗色。
+
+**界面与调用方**：
+- 外观设置的「暗色模式」开关改为 ompDesktop 同款 `MySegmented` 三段控件「浅色 / 暗色 / 跟随系统」，并说明终端配色随实际明暗切换。
+- `AppSidebar.vue` 的明暗判断从 `themeChoice` 改为 `isDark`；点击仍切到实际明暗的反色并退出跟随。
+- `appearanceThemes.ts` 的快照读取改为 `ui.isDark`。快照仍记录保存时的实际明暗，应用时通过显式 `setThemeChoice("dark"|"light")` 退出跟随，行为与 ompDesktop 一致。
+
+**ompDesktop 令牌对齐**（`styles/app.css`）：
+- 暗色 `--bg-surface / --bg-elevated`、`--text-secondary / --text-tertiary`、强调色与 shadow-sm/md 对齐；浅色 shadow-sm/md/lg 对齐。
+- 内容面板新增 `--surface-tint / --surface-tint-hover`，暗色内容面与 hover 分别取 0.19/0.22，浅色取 0.985/1.0，不再共用壳层 tint。
+- 暗色透出档 `--glass-alpha` 从 0.20 提至 0.30；浅色 strong/popup 从 0.72 改为 0.62；`--glass-tint-popup` 独立后浅色弹窗取 0.985 0.006。
+- `--ui-popup-solidity` 默认值从 0.55 对齐为 0.50，store、快照归一和 CSS fallback 同步。
+- `--bg-overlay` 恢复 ompDesktop 的“表面色”语义；MultiWindowPicker、PasswordVerifyDialog、SftpPanel 三处浮层遮罩迁到 `--scrim`。EP 兼容层注释同步。
+
+**验证**：
+- 新增 `src/store/ui.test.ts` 5 个用例：三态归一、系统偏好解析、旧配置恢复、system 实时切换与手动覆盖、外观快照实际明暗与退出跟随。
+- `npm run test:ts` 通过；主题 + 浮层回归共 10/10 通过；`git diff --check` 通过。
+- Chromium 模拟系统深色/浅色：`跟随系统` 保持选中，`data-theme` 与 html class 实时切换；手动选暗色后系统切亮仍保持暗色；重新选跟随系统立即解析为当前系统浅色。
+- 计算样式逐项核对：暗色 base 0.15、surface 0.19、elevated 0.22、secondary 0.78、tertiary 0.68、accent 0.72/0.15；浅色 base 0.985、surface 1.0、elevated 0.97、accent 0.51/0.13、strong/popup 0.62，均与 ompDesktop 同源。
+- 外观快照实测：系统深色下保存 `isDark:true`，切到系统浅色后应用快照，主题固定为暗色且 `myshell-theme-choice=dark`，退出跟随。
+- 深浅主题设置页截图已亲眼确认；未运行 Tauri 真机与真实终端配色切换。
+
+**取舍**：
+- 默认仍为暗色，存量用户升级后观感不变；跟随系统由用户主动开启。
+- 完整对齐两版共有令牌，因此玻璃透明度、暗色文字层级和阴影会有轻微视觉变化。
+- 不迁移 ompDesktop 的 Pinia 路由架构，只在现有响应式 store 内实现三态主题。
+
+**五问重启检查（阶段 267）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 深浅主题令牌对齐 ompDesktop，新增浅色/暗色/跟随系统三态与实时系统监听。 |
+| 我想去哪里？ | 两套主题与 ompDesktop 共享表面、文字、强调色、阴影和玻璃口径，系统明暗可自动跟随。 |
+| 我要去哪里？ | 真机切换系统明暗并开 SSH 会话，确认终端配色预设与界面同步。 |
+| 什么可能导致偏离？ | WebView2 的 matchMedia 事件时序、玻璃合成和字体度量可能与 Chromium 不同。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 设置跟随系统 → 切换 Windows 深浅色 → 打开终端核对配色与侧栏图标。 |
+
+### 阶段 268 — MCP 任务可靠性、传输安全与批量能力
+
+**需求**：修复长任务轮询、超时不可追踪、输出静默截断和传输试错；补齐健康诊断、连接缓存、逐机批量、失败续跑与截图图片返回。
+
+**实现**：
+- 新增 `mcp_tasks` 共享任务存储：七态状态、完整 stdout/stderr、原子记录、跨进程文件锁、24 小时保留和重启收敛。GUI/MCP 均读取同一落盘记录，取消标记与终态单调合并。
+- 新增 `ssh_wait`、完成通知、`ssh_status` cursor 增量输出和统一 `ssh_cancel`。等待超时或取消等待只结束本地调用，不自动杀远端任务。
+- `ssh_exec` 超时返回任务 ID 后，由同一 SSH 通道在后台继续跟踪退出状态；`ssh_run` 支持运行/空闲上限，GUI 通道同步生效。
+- 新增只读 `transfer_preflight`；`sftp_upload` 使用 `remote_dir` + `remote_name`，兼容 `remote_path`，上传始终保留人工确认。
+- 新增 `mcp_transfer` 安全解压：拒绝路径穿越、绝对路径、链接和特殊文件，检查空间与条目上限，临时目录解压成功后原子发布，失败清理。
+- `mcp_health` 补齐 GUI/MCP 版本、错误日志、诊断摘要与分阶段耗时；连接列表缓存 5 秒并通过 GUI 修订计数失效，IP 解析走 GUI 解密查询。
+- `ssh_exec_many` 支持逐机命令、默认并发 4、失败续跑、manifest/CSV 和完整分流日志；`screenshot_terminal(return_image=true)` 返回 MCP 图片。
+- 更新 `SERVER_INSTRUCTIONS`、接入规范、README 与发布暂存条目。HTTP 化按确认顺序留待后续独立阶段。
+
+**验证**：
+- `CARGO_TARGET_DIR=F:/tmp/myshell-mcp-target cargo check --bin myshell --bin myshell-mcp` 通过。
+- `cargo test --lib mcp_transfer::tests`：13/13 通过。
+- `cargo test --lib mcp_tasks::tests`：7/7 通过。
+- `cargo test --bin myshell-mcp`：42/42 通过。
+- `npm run test:ts` 通过；相关文件 `git diff --check` 通过。
+- 未读取或操作数据库，未执行真实远程命令，未做真实 SSH/ZMODEM/桌面联调。
+
+**取舍**：
+- 复用并强化 `ssh_cancel`，不新增语义重复的 `ssh_kill`；终止请求与远端退出确认分开报告。
+- 项目下载不提供隐式合并，目标非空直接拒绝。
+- 完整输出落盘而内联保持限量；任务记录与日志只含当前用户可访问的本机路径。
+- 使用独立 Cargo 目标目录避开其他会话的构建锁，不终止他人进程。
+
+**五问重启检查（阶段 268）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 完成 MCP 任务等待/通知/增量输出、超时跟踪、传输预检、安全下载、健康缓存、批量与截图增强。 |
+| 我想去哪里？ | 长任务可等待、超时可查询、输出完整性可知、传输前可预检。 |
+| 我要去哪里？ | 在授权连接上做 GUI/MCP 同版本真机验收，再单独实施 Streamable HTTP。 |
+| 什么可能导致偏离？ | 真实远端信号、ZMODEM、客户端通知支持与 WebView 行为无法由本地单测完全覆盖。 |
+| 下一步最小可验证动作？ | 同版本启动 GUI/MCP，运行一条短命令和一条带空闲超时的长任务，核对 cursor、通知、完整日志与取消。 |

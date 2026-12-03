@@ -17,6 +17,7 @@ import {
   writeFrontendLog,
   type FeedbackLogInfo,
 } from "@/api";
+import { formatBytes } from "@/utils/format";
 
 defineOptions({ name: "FeedbackDialog" });
 
@@ -306,12 +307,6 @@ function openRevealFolder(): void {
 
 function openGiteeIssue(): void {
   void openExternalUrl("https://gitee.com/argustang/myshell/issues/new");
-}
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
 const logSizeText = (): string => {
@@ -693,6 +688,7 @@ const logSizeText = (): string => {
   font-size: var(--fs-2xs);
   text-align: center;
   padding: 1px 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .hint-text {

@@ -7,6 +7,7 @@
 import { computed, ref, watch } from "vue";
 import { MyIcon, MyProgress } from "myui";
 import { sshGetServerInfo, type ServerInfo } from "@/api";
+import { formatBytes, formatPercent } from "@/utils/format";
 
 defineOptions({ name: "ServerInfoPanel" });
 
@@ -76,20 +77,12 @@ const stale = computed(() => info.value?.stale ?? false);
 const diskContent = computed(() => {
   const d = info.value;
   if (!d) return "";
-  const base = `总 ${formatBytes(d.diskTotalBytes)} (${d.diskTotalPct.toFixed(0)}%)`;
+  const base = `总 ${formatBytes(d.diskTotalBytes)} (${formatPercent(d.diskTotalPct)})`;
   if (d.diskMaxMount) {
-    return `${base} · 最高 ${d.diskMaxMount} ${d.diskMaxUsed}/${d.diskMaxSize} (${d.diskMaxPct.toFixed(0)}%)`;
+    return `${base} · 最高 ${d.diskMaxMount} ${d.diskMaxUsed}/${d.diskMaxSize} (${formatPercent(d.diskMaxPct)})`;
   }
   return base;
 });
-
-function formatBytes(b: number): string {
-  if (b <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
-  const v = b / Math.pow(1024, i);
-  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
-}
 
 // 占用条阈值配色（>85% 红 / >60% 黄 / 其余绿），经 myui→EP 主题桥取 MyShell 令牌。
 function barStatus(pct: number): "success" | "warning" | "exception" {
@@ -128,7 +121,7 @@ function clampPct(pct: number): number {
         <div class="chip" :class="{ stale }">
           <span class="chip-icon"><MyIcon :size="12" name="Cpu" /></span>
           <span class="chip-label">CPU</span>
-          <span class="chip-content">{{ info.cpuCores }} 核 {{ info.cpuUsagePct.toFixed(1) }}%</span>
+          <span class="chip-content">{{ info.cpuCores }} 核 <span class="chip-num" :style="{ color: barColor(info.cpuUsagePct) }" :title="`CPU ${barStatus(info.cpuUsagePct) === 'exception' ? '过高' : barStatus(info.cpuUsagePct) === 'warning' ? '偏高' : '正常'}`">{{ formatPercent(info.cpuUsagePct, 1) }}</span></span>
           <div class="usage-bar" :class="{ stale }">
             <MyProgress
               :percentage="clampPct(info.cpuUsagePct)"
@@ -145,7 +138,7 @@ function clampPct(pct: number): number {
           <span class="chip-icon"><MyIcon :size="12" name="TrendCharts" /></span>
           <span class="chip-label">内存</span>
           <span class="chip-content">
-            {{ formatBytes(info.memUsedBytes) }}/{{ formatBytes(info.memTotalBytes) }} {{ info.memUsagePct.toFixed(0) }}%
+            <span class="chip-num">{{ formatBytes(info.memUsedBytes) }}/{{ formatBytes(info.memTotalBytes) }}</span> <span class="chip-num" :style="{ color: barColor(info.memUsagePct) }" :title="`内存 ${barStatus(info.memUsagePct) === 'exception' ? '过高' : barStatus(info.memUsagePct) === 'warning' ? '偏高' : '正常'}`">{{ formatPercent(info.memUsagePct) }}</span>
           </span>
           <div class="usage-bar" :class="{ stale }">
             <MyProgress
@@ -166,7 +159,7 @@ function clampPct(pct: number): number {
         >
           <span class="chip-icon"><MyIcon :size="12" name="DataLine" /></span>
           <span class="chip-label">磁盘</span>
-          <span class="chip-content">{{ diskContent }}</span>
+          <span class="chip-content"><span class="chip-num" :style="{ color: barColor(info.diskMaxPct) }" :title="`磁盘 ${barStatus(info.diskMaxPct) === 'exception' ? '过高' : barStatus(info.diskMaxPct) === 'warning' ? '偏高' : '正常'}`">{{ diskContent }}</span></span>
           <div class="usage-bar" :class="{ stale }">
             <MyProgress
               :percentage="clampPct(info.diskMaxPct)"
@@ -178,7 +171,10 @@ function clampPct(pct: number): number {
           </div>
         </div>
       </div>
-      <span v-if="stale" class="stale-flag" title="刷新超时">● stale</span>
+      <span v-if="stale" class="stale-flag" role="status" title="刷新超时，显示的是上次数据">
+        <MyIcon :size="10" name="Warning" aria-hidden="true" />
+        数据过期
+      </span>
     </template>
   </div>
 </template>
@@ -204,7 +200,7 @@ function clampPct(pct: number): number {
 .hint-loading {
   padding: 0 16px;
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   align-self: center;
 }
 
@@ -240,7 +236,7 @@ function clampPct(pct: number): number {
 
 .chip-label {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-weight: 600;
   letter-spacing: 0.3px;
   text-transform: uppercase;
@@ -248,7 +244,13 @@ function clampPct(pct: number): number {
   flex-shrink: 0;
 }
 
+.chip-num {
+  font-variant-numeric: tabular-nums;
+}
+
 .chip-content {
+  display: block;
+  text-align: right;
   font-size: var(--fs-xs);
   color: var(--text-primary);
   white-space: nowrap;
@@ -284,14 +286,18 @@ function clampPct(pct: number): number {
 
 .usage-bar :deep(.el-progress .el-progress-bar__inner) {
   border-radius: 2px;
-  transition: width 0.4s ease, background-color 0.3s;
+  transition: width var(--duration-normal) var(--ease-in-out), background-color var(--duration-fast);
 }
 
 .stale-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   margin-left: auto;
   align-self: center;
   padding: 0 12px;
   font-size: var(--fs-2xs);
   color: var(--warning);
+  white-space: nowrap;
 }
 </style>

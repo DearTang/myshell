@@ -6,9 +6,9 @@
 //!
 //! Provides rollback functionality in case an upgrade breaks something.
 
-use std::path::{Path, PathBuf};
-use std::fs;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::crypto;
 use crate::vault::VaultBundle;
@@ -95,8 +95,8 @@ impl BackupManifest {
     fn save(&self) -> Result<(), String> {
         let dir = backup_base_dir();
         fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {}", e))?;
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("序列化备份清单失败: {}", e))?;
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("序列化备份清单失败: {}", e))?;
         // tmp + rename: a plain write that dies mid-way leaves truncated JSON,
         // and `load()` collapses that into an empty manifest — silently erasing
         // the entire backup history, exactly when the user most needs it.
@@ -166,7 +166,11 @@ fn backup_config(new_version: &str) -> Result<String, String> {
     let mut manifest = BackupManifest::load();
 
     // Check if this version already has a backup
-    if let Some(existing) = manifest.backups.iter_mut().find(|b| b.version == new_version) {
+    if let Some(existing) = manifest
+        .backups
+        .iter_mut()
+        .find(|b| b.version == new_version)
+    {
         // Update existing backup info
         existing.timestamp = timestamp;
         existing.files = backed_up_files.clone();
@@ -197,7 +201,9 @@ fn cleanup_old_backups() -> Result<(), String> {
     let mut manifest = BackupManifest::load();
 
     // Sort by timestamp descending (newest first)
-    manifest.backups.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    manifest
+        .backups
+        .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
     // Keep only MAX_BACKUPS
     if manifest.backups.len() > MAX_BACKUPS {
@@ -248,7 +254,9 @@ pub fn rollback(version: &str) -> Result<String, String> {
     }
 
     let manifest = BackupManifest::load();
-    let backup_info = manifest.backups.iter()
+    let backup_info = manifest
+        .backups
+        .iter()
         .find(|b| b.version == version)
         .ok_or_else(|| format!("找不到版本 {} 的备份信息", version))?;
 
@@ -267,8 +275,7 @@ pub fn rollback(version: &str) -> Result<String, String> {
         let dst = config.join(file);
 
         if src.exists() {
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("恢复 {} 失败: {}", file, e))?;
+            fs::copy(&src, &dst).map_err(|e| format!("恢复 {} 失败: {}", file, e))?;
             restored_files.push(file.clone());
         }
     }
@@ -297,7 +304,9 @@ pub fn get_previous_version() -> Option<String> {
 
     // Skip current version and get the previous one
     let current = APP_VERSION;
-    manifest.backups.iter()
+    manifest
+        .backups
+        .iter()
         .filter(|b| b.version != current)
         .max_by_key(|b| b.timestamp)
         .map(|b| b.version.clone())
@@ -311,10 +320,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("路径没有父目录: {}", path.display()))?;
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = dir.join(format!(".{}.{:016x}.tmp", stem, rand::random::<u64>()));
     fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
     fs::rename(&tmp, path).map_err(|e| {

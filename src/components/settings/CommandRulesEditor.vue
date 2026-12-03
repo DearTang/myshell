@@ -147,20 +147,20 @@ function filteredRules(key: RuleListVM["key"]): string[] {
 </script>
 
 <template>
-  <div class="rules-block">
+  <section class="settings-block rules-block">
     <div class="block-head">
-      <div class="block-title">命令确认规则</div>
+      <h2 class="block-title">命令确认规则</h2>
       <div class="block-actions">
         <MyButton variant="secondary" size="small" @click="resetRuleEdits">清空编辑</MyButton>
-        <MyButton variant="primary" size="small" :disabled="rulesSaving" @click="saveCommandRules">
+        <MyButton variant="primary" size="small" :loading="rulesSaving" :disabled="rulesSaving" @click="saveCommandRules">
           {{ rulesSaving ? "保存中..." : "保存规则" }}
         </MyButton>
       </div>
     </div>
 
-    <div class="rules-intro">
+    <p class="block-hint">
       控制 <code>ssh_exec</code> 执行哪些命令时弹人工确认对话框。每行一条正则表达式（大小写不敏感）。
-    </div>
+    </p>
 
     <!-- confirm_unknown 开关 -->
     <MyCheckbox
@@ -190,7 +190,7 @@ function filteredRules(key: RuleListVM["key"]): string[] {
             @keydown="addRuleOnEnter(list.key, $event)"
             placeholder="输入正则后回车添加…"
           />
-          <MyButton variant="secondary" size="small" @click="addRule(list.key)">添加</MyButton>
+          <MyButton variant="secondary" size="small" :disabled="!inputOf(list.key).trim()" @click="addRule(list.key)">添加</MyButton>
         </div>
         <MyInput
           v-if="rulesOf(list.key).length > 3"
@@ -232,54 +232,41 @@ function filteredRules(key: RuleListVM["key"]): string[] {
       ② 黑名单命中且白名单未命中 → 确认；③ 黑名单未命中 → 放行（除非开启严格模式）。
       空配置文件自动使用内置默认规则。
     </div>
-  </div>
+  </section>
 </template>
 
 <style scoped>
 .rules-block {
-  margin-bottom: 12px;
+  margin-bottom: 24px;
 }
 
 .block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 8px;
-}
-
-.block-title {
-  font-size: var(--fs-xs);
-  font-weight: 500;
 }
 
 .block-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-}
-
-.rules-intro {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-bottom: 8px;
-}
-
-.rules-intro code {
-  font-family: monospace;
 }
 
 .rules-check {
   display: flex;
   margin-bottom: 10px;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
 }
 
 .rule-block {
-  margin-bottom: 8px;
+  margin-bottom: 12px;
 }
 
 .rule-title {
   font-size: var(--fs-xs);
-  font-weight: 500;
+  font-weight: 600;
   margin-bottom: 4px;
 }
 
@@ -299,14 +286,9 @@ function filteredRules(key: RuleListVM["key"]): string[] {
 
 .rule-input {
   flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
   font-size: var(--fs-sm);
-  font-family: monospace;
-  background: var(--bg-input);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-sm);
-  padding: 5px 8px;
-  color: var(--text-primary);
-  outline: none;
 }
 
 /* 规则搜索框：MyInput（small + 前缀搜索图标），只保留布局约束。 */
@@ -317,9 +299,9 @@ function filteredRules(key: RuleListVM["key"]): string[] {
 
 .rule-listbox {
   overflow-y: auto;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  background: var(--bg-input);
+  background: var(--bg-elevated);
 }
 
 .rule-row {
@@ -330,13 +312,13 @@ function filteredRules(key: RuleListVM["key"]): string[] {
 }
 
 .rule-row.divided {
-  border-bottom: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .rule-text {
-  font-size: var(--fs-sm);
-  font-family: monospace;
   flex: 1;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
   word-break: break-all;
 }
 
@@ -348,33 +330,23 @@ function filteredRules(key: RuleListVM["key"]): string[] {
   color: var(--success);
 }
 
-.rule-remove {
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: var(--fs-md);
-  padding: 0 4px;
-  flex-shrink: 0;
-}
-
 .rule-empty {
   padding: 8px;
   font-size: var(--fs-xs);
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   text-align: center;
 }
 
 .rule-count {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
   margin-top: 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .verdict-hint {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
   margin-top: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
   line-height: 1.6;
 }
 </style>

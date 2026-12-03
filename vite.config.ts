@@ -15,6 +15,14 @@ export default defineConfig(async () => ({
     Components({ resolvers: [ElementPlusResolver()], dts: false }),
   ],
   clearScreen: false,
+  css: {
+    preprocessorOptions: {
+      scss: {
+        // 与 ompDesktop 同款：每个 <style lang="scss"> 自动注入间距/圆角/字号常量
+        additionalData: '@use "@/styles/_variables.scss" as *;',
+      },
+    },
+  },
   resolve: {
     alias: { "@": resolve(import.meta.dirname, "./src") },
   },

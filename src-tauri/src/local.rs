@@ -245,7 +245,7 @@ pub async fn connect(
             bytes.extend_from_slice(init.as_bytes());
             bytes.push(b'\r');
             if let Err(e) = writer.write_all(&bytes) {
-                        log::warn!("[local:{}] init_command write failed: {}", writer_sid, e);
+                log::warn!("[local:{}] init_command write failed: {}", writer_sid, e);
             }
             let _ = writer.flush();
         }
@@ -278,11 +278,7 @@ pub async fn connect(
     Ok(sid)
 }
 
-pub async fn send_input(
-    state: &AppState,
-    session_id: &str,
-    data: &[u8],
-) -> Result<(), String> {
+pub async fn send_input(state: &AppState, session_id: &str, data: &[u8]) -> Result<(), String> {
     let sessions = state.local_sessions.lock().map_err(|e| e.to_string())?;
     let session = sessions
         .get(session_id)

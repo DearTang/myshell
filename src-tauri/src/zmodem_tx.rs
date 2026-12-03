@@ -28,8 +28,8 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::zmodem_rx::{
-    crc16_xmodem, frame_type, hex_char, hex_val, offset_bytes, subpkt_end, ZBIN, ZBIN32, ZDLE, ZHEX,
-    XOFF, XON,
+    crc16_xmodem, frame_type, hex_char, hex_val, offset_bytes, subpkt_end, XOFF, XON, ZBIN, ZBIN32,
+    ZDLE, ZHEX,
 };
 
 /// ZPAD byte (also reused from rx constants conceptually; redefined locally to
@@ -224,7 +224,10 @@ impl ZmodemSender {
     /// timeout when rz fails to send a reply (PTY in error state).
     /// Returns the bytes that must be sent to rz.
     pub fn force_finish_for_timeout(&mut self) -> Vec<u8> {
-        log::warn!("[zmodem_tx] force_finish_for_timeout: state={}", self.state_name());
+        log::warn!(
+            "[zmodem_tx] force_finish_for_timeout: state={}",
+            self.state_name()
+        );
         let mut out = Vec::new();
         // Build ZFIN hex header + OO terminator, the same bytes the
         // handle_header WaitingZfin branch emits.
@@ -278,7 +281,8 @@ impl ZmodemSender {
 
         // Emit the ZDATA header once per SendingData phase.
         if !self.zdata_header_sent {
-            actions.send = self.build_bin16_header(frame_type::ZDATA, offset_bytes(self.file_offset));
+            actions.send =
+                self.build_bin16_header(frame_type::ZDATA, offset_bytes(self.file_offset));
             self.zdata_header_sent = true;
         }
 
@@ -286,7 +290,9 @@ impl ZmodemSender {
         // one subpacket. On EOF, emit the closing ZCRCE empty subpacket + ZEOF.
         let chunk_size = self.subpacket_size();
         if let Err(e) = file.seek(SeekFrom::Start(self.file_offset)) {
-            actions.events.push(TxEvent::Error(format!("seek 失败: {}", e)));
+            actions
+                .events
+                .push(TxEvent::Error(format!("seek 失败: {}", e)));
             self.state = TxState::Done;
             return actions;
         }
@@ -295,7 +301,9 @@ impl ZmodemSender {
         let n = match file.read(&mut chunk) {
             Ok(n) => n,
             Err(e) => {
-                actions.events.push(TxEvent::Error(format!("读文件失败: {}", e)));
+                actions
+                    .events
+                    .push(TxEvent::Error(format!("读文件失败: {}", e)));
                 self.state = TxState::Done;
                 return actions;
             }
@@ -306,8 +314,12 @@ impl ZmodemSender {
             // subpacket, then send ZEOF (offset = total size). The receiver
             // responds with ZRINIT (single-file: we treat as prelude to ZFIN)
             // or ZFIN.
-            actions.send.extend_from_slice(&self.build_data_subpacket(&[], subpkt_end::ZCRCE));
-            actions.send.extend_from_slice(&self.build_bin16_header(frame_type::ZEOF, offset_bytes(self.size)));
+            actions
+                .send
+                .extend_from_slice(&self.build_data_subpacket(&[], subpkt_end::ZCRCE));
+            actions.send.extend_from_slice(
+                &self.build_bin16_header(frame_type::ZEOF, offset_bytes(self.size)),
+            );
             self.data_stream_done = true;
             self.state = TxState::WaitingZrinit2;
             if !self.file_complete_emitted {
@@ -326,8 +338,14 @@ impl ZmodemSender {
                         self.size
                     );
                 }
-                actions.events.push(TxEvent::Progress { sent, total: self.size });
-                actions.events.push(TxEvent::FileComplete { name: self.name.clone(), bytes: sent });
+                actions.events.push(TxEvent::Progress {
+                    sent,
+                    total: self.size,
+                });
+                actions.events.push(TxEvent::FileComplete {
+                    name: self.name.clone(),
+                    bytes: sent,
+                });
             }
             return actions;
         }
@@ -397,7 +415,11 @@ impl ZmodemSender {
     fn handle_header(&mut self, header: ParsedHeader, actions: &mut TxActions) -> bool {
         match self.state {
             TxState::WaitingZrinit | TxState::WaitingZrinit2 => {
-                log::info!("[zmodem_tx] feed handle_header: state={:?}, typenum={}", self.state, header.typenum);
+                log::info!(
+                    "[zmodem_tx] feed handle_header: state={:?}, typenum={}",
+                    self.state,
+                    header.typenum
+                );
                 if header.typenum == frame_type::ZRINIT {
                     // First ZRINIT → send ZSINIT (request escape-ctrl-chars) then ZFILE.
                     // Subsequent ZRINIT (after our ZEOF) → no more files, send ZFIN.
@@ -422,8 +444,11 @@ impl ZmodemSender {
                             // validation, so the ZACK → ZFILE flow now completes.
                             // Format mirrors zmodem.js: hex header, ESCCTL=0x40 in
                             // data[3], attention-string subpacket payload [0].
-                            let mut zsinit = self.build_hex_header(frame_type::ZSINIT, [0, 0, 0, 0x40]);
-                            zsinit.extend_from_slice(&self.build_data_subpacket(&[0], subpkt_end::ZCRCW));
+                            let mut zsinit =
+                                self.build_hex_header(frame_type::ZSINIT, [0, 0, 0, 0x40]);
+                            zsinit.extend_from_slice(
+                                &self.build_data_subpacket(&[0], subpkt_end::ZCRCW),
+                            );
                             actions.send = zsinit;
                             self.state = TxState::WaitingZack;
                             self.zsinit_sent = true;
@@ -538,9 +563,9 @@ impl ZmodemSender {
                         // unrelated ZFIN with "OO". `FileSkipped` is inert for
                         // every other branch.
                         log::warn!("[zmodem_tx] receiver skipped the file (ZSKIP)");
-                        actions
-                            .events
-                            .push(TxEvent::FileSkipped { name: self.name.clone() });
+                        actions.events.push(TxEvent::FileSkipped {
+                            name: self.name.clone(),
+                        });
                         self.state = TxState::FileSkipped;
                         true
                     }
@@ -733,13 +758,17 @@ impl ZmodemSender {
         let mut meta = Vec::new();
         meta.extend_from_slice(self.name.as_bytes());
         meta.push(0); // NUL separator
-        // Match zmodem.js's _convert_params_to_offer_payload_array exactly for a
-        // single-file offer: size (decimal), mtime (octal), mode (octal with the
-        // 0x8000 regular-file bit), serial=0, files_remaining=1,
-        // bytes_remaining=size. A trailing files_remaining=0 (what we sent
-        // before) made lrzsz treat the offer as empty and ignore it.
+                      // Match zmodem.js's _convert_params_to_offer_payload_array exactly for a
+                      // single-file offer: size (decimal), mtime (octal), mode (octal with the
+                      // 0x8000 regular-file bit), serial=0, files_remaining=1,
+                      // bytes_remaining=size. A trailing files_remaining=0 (what we sent
+                      // before) made lrzsz treat the offer as empty and ignore it.
         meta.extend_from_slice(
-            format!("{} {:o} {:o} 0 1 {}", self.size, self.mtime, mode, self.size).as_bytes(),
+            format!(
+                "{} {:o} {:o} 0 1 {}",
+                self.size, self.mtime, mode, self.size
+            )
+            .as_bytes(),
         );
 
         // ZFILE uses binary16 header (matches zmodem.js's SENDER_BINARY_HEADER
@@ -898,7 +927,6 @@ fn needs_zdle_escape(b: u8) -> bool {
     // the subpacket frame structure and cause rz to reject every ZDATA block.
     (b & 0x60) == 0
 }
-
 
 #[cfg(test)]
 mod zskip_continuation_tests {

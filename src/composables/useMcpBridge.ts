@@ -10,7 +10,9 @@ import {
   checkCommandDangerReasons,
   mcpConfirmResult,
   mcpExecResult,
+  mcpTaskUpdate,
   onSshOutput,
+  readFileBase64,
   saveScreenshot,
   showInFolder,
   sshSend,
@@ -29,6 +31,15 @@ interface McpGuiCommand {
   request_id?: string;
   command?: string;
   timeout?: number;
+  max_runtime_secs?: number;
+  idle_timeout_secs?: number;
+  hard_timeout_secs?: number;
+  /** GUI-owned task identity; present for asynchronous ssh_exec requests. */
+  task_id?: string;
+  session_id?: string;
+  tab_id?: string;
+  /** screenshot_terminal: include the saved PNG as base64 in the result. */
+  return_image?: boolean;
   /** MCP 侧已获会话授权（用户此前选过「本轮会话均允许」）→ 跳过确认弹窗 */
   session_allowed?: boolean;
   /** 调用方进程标识（myshell-mcp 的 pid）：exec 通道按 (连接, pid) 隔离终端
@@ -179,6 +190,16 @@ const mcpProcessTabs = new Map<string, string>();
 // 这个工程的环境里），直接用具名类型，不用 ReturnType<typeof setInterval>。
 const activeScreenshotPolls = new Set<number>();
 
+// GUI-owned asynchronous exec tasks. Scoped to the bridge lifetime so a
+// cancel request can only reach the session created by that exact task_id.
+interface McpExecTask {
+  connectionId: string;
+  sessionId?: string;
+  cancel: () => void;
+}
+const mcpExecTasks = new Map<string, McpExecTask>();
+const MCP_OUTPUT_FLUSH_MS = 100;
+
 /**
  * 把 MCP 正在使用的标签带到前台——但只在用户没有别的活动标签时。
  *
@@ -227,6 +248,13 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       return;
     }
 
+    // ── cancel_task：只中断该 task_id 本次 exec 绑定的会话 ──
+    if (action === "cancel_task" && event.payload.task_id) {
+      const task = mcpExecTasks.get(event.payload.task_id);
+      if (task && task.connectionId === connection_id) task.cancel();
+      return;
+    }
+
     if (!connection_id) return;
 
     // ── exec_task_progress：MCP 后台任务（ssh_run）的阶段角标 ──
@@ -252,6 +280,18 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     const config = connectionsStore.connections.find((c) => c.id === connection_id);
     if (!config) {
       console.warn(`[mcp-gui] connection not found: ${connection_id}`);
+      if (action === "exec_in_tab" && event.payload.task_id) {
+        mcpTaskUpdate({
+          task_id: event.payload.task_id,
+          status: "failed",
+          phase: "connection",
+          error: "未找到连接",
+          connection: connection_id,
+          connection_id,
+          session_id: event.payload.session_id,
+          tab_id: event.payload.tab_id,
+        }).catch((e) => console.warn("[mcp-gui] task update failed:", e));
+      }
       if (action === "exec_in_tab" && event.payload.request_id) {
         mcpExecResult(event.payload.request_id, { ok: false, error: "未找到连接" });
       }
@@ -311,7 +351,21 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
               duration: 8000,
               action: { label: "打开", onClick: () => showInFolder(path) },
             });
-            mcpExecResult(requestId, { ok: true, path });
+            const result: Record<string, unknown> = {
+              ok: true,
+              path,
+              tab_id: tab.id,
+              connection: tab.name || connection_id,
+              captured_at: new Date().toISOString(),
+            };
+            if (event.payload.return_image === true) {
+              const dataUrl = await readFileBase64(path);
+              const comma = dataUrl.indexOf(",");
+              result.image_base64 = dataUrl.slice(comma + 1);
+              result.mime_type = dataUrl.slice(5, comma).split(";")[0];
+
+            }
+            await mcpExecResult(requestId, result);
           } catch (e: unknown) {
             const msg = e instanceof Error && e.message ? String(e.message) : String(e);
             fail(msg.includes("附件目录") ? msg : `保存失败: ${msg}`);
@@ -365,7 +419,30 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     if (action === "exec_in_tab" && event.payload.request_id && event.payload.command) {
       const requestId = event.payload.request_id;
       const command = event.payload.command;
-      const timeoutMs = (event.payload.timeout || 30) * 1000;
+      const taskId = event.payload.task_id || undefined;
+      const timeoutMs = (event.payload.hard_timeout_secs || event.payload.timeout || 30) * 1000;
+      const maxRuntimeMs = (event.payload.max_runtime_secs || 86400) * 1000;
+      const idleTimeoutMs = (event.payload.idle_timeout_secs || 0) * 1000;
+      let taskSessionId: string | undefined;
+      let taskTabId = event.payload.tab_id || undefined;
+      let taskUpdateTail = Promise.resolve();
+      const updateTask = (eventUpdate: Record<string, unknown>) => {
+        if (!taskId) return;
+        const update = {
+          task_id: taskId,
+          connection: config.name || connection_id,
+          connection_id,
+          session_id: taskSessionId,
+          tab_id: taskTabId,
+          ...eventUpdate,
+        };
+        // Tauri commands are asynchronous: serialize this task's updates so a
+        // slow output append cannot let a terminal state be overwritten by a
+        // later running phase.
+        taskUpdateTail = taskUpdateTail.then(() => mcpTaskUpdate(update)).catch((e) => {
+          console.warn("[mcp-gui] task update failed:", e);
+        });
+      };
       // 进程级隔离键：连接 × MCP 客户端进程。pid 缺失（旧版 MCP 二进制）时
       // 落到 ":0"，与历史“共享单标签”行为兼容 —— 新版 MCP 一起升级即隔离。
       const processKey = `${connection_id}:${event.payload.client_pid ?? 0}`;
@@ -380,6 +457,11 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           mcpExecLocks.delete(processKey);
         } else {
           const remainSec = Math.ceil((lockStaleMs - lockAge) / 1000);
+          updateTask({
+            status: "failed",
+            phase: "waiting_for_lock",
+            error: "上一条命令仍在本进程该服务器的终端中执行，命令未发送",
+          });
           mcpExecResult(requestId, {
             ok: false,
             error:
@@ -409,24 +491,103 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       // 能不能无头重跑：已经发出去的命令再跑一次，会在用户看不见的地方执行两遍。
       let commandSent = false;
       let settled = false;
+      let cancelRequested = false;
+      let cancelSent = false;
       // 兜底看门狗句柄：在 finishExec 之前声明，任何完成路径都能取消它。
       let watchdog: number | undefined;
       // 输出订阅的解绑钩子，由 runExec 在挂好监听后装入。finishExec 统一调用它，
       // 保证「看门狗超时」「硬超时」「正常收尾」三条路径都不会漏掉 IPC 监听。
       let stopOutput: (() => void) | null = null;
+      let outputFlush: number | undefined;
+      let flushTaskOutput: (() => void) | undefined;
+      let stopCommandTimer: (() => void) | undefined;
       // exit_code 允许 null：空闲回退时命令「是否跑完」未确认，如实上报 null
       // 而不是默认 0。completed 缺省视为 true（快命令的正常路径不带该字段）。
-      const finishExec = (result: { ok: boolean; stdout?: string; exit_code?: number | null; completed?: boolean; error?: string }) => {
+      const finishExec = (result: {
+        ok: boolean;
+        stdout?: string;
+        exit_code?: number | null;
+        completed?: boolean;
+        error?: string;
+        status?: "succeeded" | "failed" | "cancelled" | "timed_out";
+        phase?: string;
+        possible_remote_still_running?: boolean;
+      }) => {
         if (settled) return;
-        settled = true;
         clearTimeout(watchdog);
+        clearTimeout(outputFlush);
+        stopCommandTimer?.();
+        flushTaskOutput?.();
+        settled = true;
         stopOutput?.();
         mcpExecLocks.delete(processKey);
-        const payload: Record<string, unknown> = { ...result, command_sent: commandSent };
+        if (taskId) mcpExecTasks.delete(taskId);
+        const payload: Record<string, unknown> = {
+          ...result,
+          command_sent: commandSent,
+          executed_in: "gui",
+        };
         if (sessionAllowedGranted) payload.session_allowed = true;
         if (sessionRevoked) payload.session_revoked = true;
+        if (taskId) {
+          const {
+            status = result.ok ? "succeeded" : "failed",
+            phase = result.ok ? "completed" : "failed",
+            possible_remote_still_running = false,
+            ...taskResult
+          } = result;
+          // Snapshot the final result before any delayed output timer can add
+          // another running phase; the serialized tail preserves this order.
+          const finalTaskResult: Record<string, unknown> = {
+            ...taskResult,
+            command_sent: commandSent,
+            executed_in: "gui",
+          };
+          updateTask({
+            status,
+            phase,
+            result: finalTaskResult,
+            error: result.error,
+            possible_remote_still_running,
+            session_id: taskSessionId,
+            tab_id: taskTabId,
+          });
+        }
         mcpExecResult(requestId, payload);
       };
+
+      const cancelExec = () => {
+        if (settled || cancelSent) return;
+        cancelRequested = true;
+        cancelSent = true;
+        const sessionId = taskSessionId;
+        updateTask({ status: "cancelled", phase: "cancelling", error: "取消请求已接收", session_id: sessionId });
+        if (!sessionId) {
+          finishExec({ ok: false, status: "cancelled", phase: "cancelled", error: "任务已取消（尚未建立终端会话）" });
+          return;
+        }
+        if (!commandSent) return; // runExec performs the deferred cancel before sending the command.
+        void sshSend(sessionId, "\x03").then(() => {
+          finishExec({ ok: false, status: "cancelled", phase: "cancelled", error: "任务已取消，已发送 Ctrl+C" });
+        }).catch((e) => {
+          finishExec({
+            ok: false,
+            status: "failed",
+            phase: "failed",
+            possible_remote_still_running: true,
+            error: `取消失败，远端进程可能仍在运行: ${e}`,
+          });
+        });
+      };
+      if (taskId) {
+        updateTask({
+          status: "confirming",
+          phase: "connecting",
+          session_id: taskSessionId,
+          tab_id: taskTabId,
+        });
+        mcpExecTasks.set(taskId, { connectionId: connection_id, cancel: cancelExec });
+      }
 
       // 兜底看门狗：从拿到锁的这一刻起计时，覆盖确认弹窗、重连/建连、命令执行
       // 全链路。Rust 侧从 IPC 发出后就等待 timeout+10s，超时只会回一个信息量
@@ -437,6 +598,9 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       watchdog = setTimeout(() => {
         finishExec({
           ok: false,
+          status: commandSent ? "timed_out" : "failed",
+          phase: commandSent ? "timed_out" : "failed",
+          possible_remote_still_running: commandSent,
           error:
             `命令在本机 GUI 侧未能在 ${Math.round((timeoutMs + 9_000) / 1000)} 秒内完成` +
             `（可能原因：确认弹窗未处理、会话重连失败或终端长时间无输出）。` +
@@ -456,8 +620,29 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         existingTab = sessions.tabs.find((t) => t.connectionId === connection_id && t.type === "terminal");
       }
       if (existingTab) mcpProcessTabs.set(processKey, existingTab.id);
+      if (existingTab?.status === "disconnected" || existingTab?.status === "error") {
+        updateTask({
+          status: cancelRequested ? "cancelled" : "running",
+          phase: cancelRequested ? "cancelling" : "reconnecting",
+          tab_id: existingTab.id,
+        });
+      }
 
-      const runExec = async (sessionId: string) => {
+      const runExec = async (sessionId: string, tabId: string) => {
+        if (settled) return;
+        taskSessionId = sessionId;
+        taskTabId = tabId;
+        updateTask({
+          status: cancelRequested ? "cancelled" : "running",
+          phase: cancelRequested ? "cancelling" : "confirming",
+          session_id: sessionId,
+          tab_id: tabId,
+        });
+        if (cancelRequested) {
+          await sshSend(sessionId, "\x03").catch(() => {});
+          finishExec({ ok: false, status: "cancelled", phase: "cancelled", error: "任务已取消，已发送 Ctrl+C" });
+          return;
+        }
         // ── GUI 侧命令确认（黑名单命中时）──
         // fail-closed：show_in_gui 模式下这个对话框是唯一的确认门（服务端的
         // command_rules 分类在这条路径上根本不会被求值），因此规则加载或解析
@@ -473,6 +658,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           }
 
           if (needsConfirm) {
+            updateTask({ status: "confirming", phase: "awaiting_confirmation", session_id: taskSessionId });
             const connectionName = config.name || connection_id;
             const reasons = await checkCommandDangerReasons(command).catch(() => [] as string[]);
             if (policyError) {
@@ -487,6 +673,8 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             } else if (decision === "deny") {
               finishExec({
                 ok: false,
+                status: "failed",
+                phase: "denied",
                 // 与 myshell-mcp.rs 的 denied_by_user_text() 保持同步——
                 // 拒绝即硬性停止：AI 必须停下全部操作等待用户决定。
                 error:
@@ -509,6 +697,9 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         const sentinel = `__MCP_DONE_${Math.random().toString(36).slice(2, 14)}__`;
 
         let outputBuf = "";
+        // Chunks stay raw (including ANSI/sentinel bytes); the task output log is
+        // the authoritative stream, while outputBuf remains the legacy result.
+        const pendingOutputChunks: string[] = [];
         let done = false;
         let timedOut = false;
         let lastDataAt = Date.now();
@@ -567,6 +758,22 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           if (!codeMatch) return null;
           return [map[vIdx], parseInt(codeMatch[1], 10)];
         };
+
+        const flushPendingOutput = () => {
+          outputFlush = undefined;
+          if (!pendingOutputChunks.length || cancelSent) {
+            pendingOutputChunks.length = 0;
+            return;
+          }
+          updateTask({
+            stream: "stdout",
+            output_b64: pendingOutputChunks.join(""),
+            session_id: taskSessionId,
+            tab_id: taskTabId,
+          });
+          pendingOutputChunks.length = 0;
+        };
+        flushTaskOutput = flushPendingOutput;
 
         // 去掉 ANSI/OSC 与 \r 的可见文本，仅用于提示符形态判断。
         // 续行（PS2）检测：shell 因上一条命令引号/heredoc 未闭合而停在 `>`
@@ -629,19 +836,36 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           stdout = stdout.replace(/^\n+/, "").replace(/\n+$/, "");
 
           finishExec({
-            ok: true,
+            ok: completed,
+            status: completed ? "succeeded" : "timed_out",
+            phase: completed ? "completed" : "timed_out",
+            possible_remote_still_running: !completed,
             stdout,
             // 未能确认完成时如实上报 null + completed=false：把「没等到结果」
             // 静默转成 0 会让调用方把未执行的命令当成成功。
             exit_code: completed ? (exitCode ?? 0) : null,
             completed,
+            ...(!completed ? { error: "未能确认命令完成，远端进程可能仍在运行" } : {}),
           });
         };
 
         const unlistenOutput = await onSshOutput(sessionId, (data) => {
           if (done) return;
           lastDataAt = Date.now();
-          outputBuf += decoder.decode(data, { stream: true });
+          if (idleTimeoutMs > 0) idleDeadline = Date.now() + idleTimeoutMs;
+          const chunk = decoder.decode(data, { stream: true });
+          outputBuf += chunk;
+          if (taskId) {
+            const bytes = new TextEncoder().encode(chunk);
+            let binary = "";
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            pendingOutputChunks.push(btoa(binary));
+            if (outputFlush === undefined) {
+              outputFlush = window.setTimeout(flushPendingOutput, MCP_OUTPUT_FLUSH_MS);
+            }
+          }
 
           const MAX_OUTPUT = 4 * 1024 * 1024;
           if (outputBuf.length > MAX_OUTPUT) {
@@ -656,9 +880,12 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           // PS2（上一条命令引号未闭合）。此时发 Ctrl+C 清场并直接失败——
           // 继续等只会让每条命令都静默失效（反馈 P0-2：连续 7 次全部进 `>`）。
           if (!done && detectContinuation(outputBuf)) {
+            // This is the pre-existing PS2 recovery path, not timeout handling.
             sshSend(sessionId, "\x03").catch(() => {});
             finishExec({
               ok: false,
+              status: "failed",
+              phase: "failed",
               error:
                 "上一命令的引号/heredoc 未闭合，shell 仍处于续行（>）状态，本条命令未被执行。" +
                 "已自动发送 Ctrl+C 恢复提示符；请重试，并检查前一条命令是否缺少闭合引号。",
@@ -686,21 +913,37 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // 三层完成策略：sentinel 结果行 → 空闲回退（5s 无新数据）→ 硬超时
         const IDLE_TIMEOUT_MS = 5000;
         let idleCheck: number | undefined;
-        setTimeout(() => {
+        let idleDeadline = idleTimeoutMs > 0 ? Date.now() + idleTimeoutMs : 0;
+        const runtimeTimeout = window.setTimeout(() => {
           if (!done && !timedOut) {
             timedOut = true;
             clearInterval(idleCheck);
-            // 先补 Ctrl+C 清场再报错，让下一条命令拿到干净提示符
-            sshSend(sessionId, "\x03").catch(() => {});
+            done = true;
+            finishExec({ ok: false, status: "timed_out", phase: "timed_out", possible_remote_still_running: true, completed: false, exit_code: null, error: `任务达到最大运行时长 ${event.payload.max_runtime_secs || 86400} 秒，未自动终止远端进程` });
+          }
+        }, maxRuntimeMs);
+        const hardTimeout = window.setTimeout(() => {
+          if (!done && !timedOut) {
+            timedOut = true;
+            clearInterval(idleCheck);
+            done = true;
+            // Timeout is not termination: leave the remote process alone so a
+            // later cancel_task can target it without racing an automatic Ctrl-C.
             finishExec({
               ok: false,
+              status: "timed_out",
+              phase: "timed_out",
+              possible_remote_still_running: commandSent,
               error:
-                `命令超时（${event.payload.timeout || 30}秒未完成）。已自动发送 Ctrl+C 中断残留进程；` +
-                "如需长时间运行的命令，请用 nohup 后台执行并轮询日志。",
+                `命令超时（${event.payload.timeout || 30}秒未完成）。未自动中断；` +
+                "远端进程可能仍在运行，如需终止请显式调用 cancel_task，或用 nohup 后台执行并轮询日志。",
+              completed: false,
+              exit_code: null,
               stdout: outputBuf,
             });
           }
         }, timeoutMs);
+        stopCommandTimer = () => { clearTimeout(hardTimeout); clearTimeout(runtimeTimeout); };
 
         try {
           // TERM 显式声明（P0-3）：gui 通道的 PTY 由 ssh.rs 以
@@ -714,21 +957,50 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           // 否则探针输出会被算进命令 stdout。做法：探针在订阅输出前发送，
           // 用一个独立的一次性监听只吞这一行。
           await ensureTermDeclared(sessionId);
+          if (settled) return;
+          if (cancelRequested) {
+            await sshSend(sessionId, "\x03");
+            finishExec({ ok: false, status: "cancelled", phase: "cancelled", error: "任务已取消，已发送 Ctrl+C" });
+            return;
+          }
+          updateTask({ status: "running", phase: "sending_command", session_id: sessionId, tab_id: taskTabId });
           // 监听挂好后再发命令（先订阅后发送，避免快命令输出丢失）
           await sshSend(sessionId, command + "\n");
           // 从这一刻起命令已经在远端跑了——后续任何失败（硬超时、sentinel 丢失、
           // IPC 断开）都必须在结果里如实标记，MCP 才知道不能无头重跑。
           commandSent = true;
-          await new Promise((r) => setTimeout(r, 80));
+          await new Promise<void>((resolve) => setTimeout(resolve, 80));
+          if (done || timedOut) clearInterval(idleCheck);
+          if (settled) return;
+          if (cancelRequested) {
+            await sshSend(sessionId, "\x03");
+            finishExec({ ok: false, status: "cancelled", phase: "cancelled", error: "任务已取消，已发送 Ctrl+C" });
+            return;
+          }
+          if (cancelSent && !settled) return;
+          updateTask({ status: "running", phase: "executing", session_id: sessionId, tab_id: taskTabId });
           await sshSend(sessionId, `echo ${sentinel}:$?\n`);
         } catch (e) {
-          finishExec({ ok: false, error: `命令发送失败: ${e}` });
+          finishExec({
+            ok: false,
+            status: cancelRequested ? "cancelled" : commandSent ? "timed_out" : "failed",
+            phase: cancelRequested ? "cancelled" : commandSent ? "timed_out" : "failed",
+            possible_remote_still_running: commandSent && !cancelRequested,
+            error: cancelRequested ? `任务已取消，但发送 Ctrl+C 失败: ${e}` : `命令发送失败: ${e}`,
+          });
           return;
         }
 
         idleCheck = setInterval(() => {
           if (done || timedOut) {
             clearInterval(idleCheck);
+            return;
+          }
+          if (idleTimeoutMs > 0 && idleDeadline > 0 && Date.now() >= idleDeadline) {
+            clearInterval(idleCheck);
+            timedOut = true;
+            done = true;
+            finishExec({ ok: false, status: "timed_out", phase: "timed_out", possible_remote_still_running: true, completed: false, exit_code: null, error: `任务空闲超过 ${event.payload.idle_timeout_secs} 秒，未自动终止远端进程` });
             return;
           }
           if (sawSentinelEcho && Date.now() - lastDataAt >= IDLE_TIMEOUT_MS) {
@@ -743,8 +1015,10 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
       if (existingTab && existingTab.status === "connected" && existingTab.sessionId) {
         // 快路径：tab 已连接，直接执行
+        taskTabId = existingTab.id;
+        updateTask({ tab_id: taskTabId });
         focusTabIfIdle(existingTab.id);
-        runExec(existingTab.sessionId).catch((e) => {
+        runExec(existingTab.sessionId, existingTab.id).catch((e) => {
           finishExec({ ok: false, error: `执行失败: ${e}` });
         });
       } else if (existingTab && (existingTab.status === "disconnected" || existingTab.status === "error")) {
@@ -760,7 +1034,10 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           }
           const reconnected = getTab(existingTab.id);
           if (reconnected?.sessionId && reconnected.status === "connected") {
-            runExec(reconnected.sessionId).catch((e) => {
+            taskSessionId = reconnected.sessionId;
+            taskTabId = reconnected.id;
+            updateTask({ session_id: taskSessionId, tab_id: taskTabId });
+            runExec(reconnected.sessionId, reconnected.id).catch((e) => {
               finishExec({ ok: false, error: `执行失败: ${e}` });
             });
           } else {
@@ -775,6 +1052,10 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // 握手时，其它进程的旧标签可能已连接，那样会登错标签、隔离失效。
         // 用「调用前已有标签 id 快照」识别新增的那一个。
         const idsBefore = new Set(sessions.tabs.map((t) => t.id));
+        updateTask({
+          status: cancelRequested ? "cancelled" : "running",
+          phase: cancelRequested ? "cancelling" : "connecting",
+        });
         connect(config);
         let attempts = 0;
         const maxAttempts = Math.min(Math.floor(timeoutMs / 500), 60);
@@ -794,8 +1075,11 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           if (tab && tab.sessionId && tab.status === "connected") {
             clearInterval(checkInterval);
             mcpProcessTabs.set(processKey, tab.id);
+            taskSessionId = tab.sessionId;
+            taskTabId = tab.id;
+            updateTask({ session_id: taskSessionId, tab_id: taskTabId });
             focusTabIfIdle(tab.id);
-            runExec(tab.sessionId).catch((e) => {
+            runExec(tab.sessionId, tab.id).catch((e) => {
               finishExec({ ok: false, error: `执行失败: ${e}` });
             });
           } else if (attempts >= maxAttempts) {
@@ -854,5 +1138,6 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     // 这里必须停 —— 否则 interval 会带着 sessions.tabs 引用转到应用结束。
     for (const handle of activeScreenshotPolls) clearInterval(handle);
     activeScreenshotPolls.clear();
+    mcpExecTasks.clear();
   };
 }

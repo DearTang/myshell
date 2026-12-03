@@ -10,10 +10,11 @@
       所以 1s 是这个接口的物理下限，不是随手定的选项。 -->
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from "vue";
-import { MyButton, MyIcon, MyIconButton } from "myui";
+import { MyButton, MyIcon, MyIconButton, MyInput, MySelect, type SelectOption } from "myui";
 import { sshGetServerInfo, type ConnectionConfig, type ServerInfo } from "@/api";
 import { connectionsStore } from "@/store/connections";
 import { connect, sessions } from "@/store/sessions";
+import { formatBytes, formatPercent, formatRate } from "@/utils/format";
 
 defineOptions({ name: "MonitorPanel" });
 
@@ -40,6 +41,11 @@ const COLUMNS = [
 type ColumnKey = (typeof COLUMNS)[number]["key"];
 
 const REFRESH_CHOICES = [1, 2, 5, 10, 30] as const;
+const REFRESH_OPTIONS: SelectOption[] = REFRESH_CHOICES.map((s) => ({ label: `${s}s`, value: s }));
+
+function onRefreshChange(value: unknown): void {
+  if (typeof value === "number") refreshSecs.value = value;
+}
 
 const visibleCols = ref<Set<ColumnKey>>(new Set(["cpu", "mem", "disk", "latency"]));
 const refreshSecs = ref<number>(5);
@@ -179,23 +185,16 @@ watch(search, () => {
 
 onUnmounted(stopPolling);
 
-// ── 格式化 ──
-function fmtBytes(b: number): string {
-  if (b <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
-  const v = b / Math.pow(1024, i);
-  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
-}
-
-function fmtRate(bps: number): string {
-  return `${fmtBytes(bps)}/s`;
-}
-
 function pctColor(pct: number): string {
   if (pct > 85) return "var(--error)";
   if (pct > 60) return "var(--warning)";
   return "var(--success)";
+}
+
+function pctLabel(pct: number): string {
+  if (pct > 85) return "过高";
+  if (pct > 60) return "偏高";
+  return "正常";
 }
 
 function toggleCol(key: ColumnKey): void {
@@ -219,9 +218,17 @@ function openTerminal(conn: ConnectionConfig): void {
         监控
       </span>
       <div class="mp-tools">
-        <select v-model="refreshSecs" class="mp-select" title="刷新间隔">
-          <option v-for="s in REFRESH_CHOICES" :key="s" :value="s">{{ s }}s</option>
-        </select>
+        <MySelect
+          :model-value="refreshSecs"
+          class="mp-select"
+          title="刷新间隔"
+          aria-label="刷新间隔"
+          size="small"
+          :options="REFRESH_OPTIONS"
+          :filterable="false"
+          :clearable="false"
+          @update:model-value="onRefreshChange"
+        />
         <MyIconButton
           title="关闭面板"
           label="关闭面板"
@@ -238,7 +245,7 @@ function openTerminal(conn: ConnectionConfig): void {
     </div>
 
     <div class="mp-search">
-      <input v-model="search" class="mp-input" placeholder="搜索连接名称或地址..." />
+      <MyInput v-model="search" class="mp-input" size="small" aria-label="搜索连接名称或地址" placeholder="搜索连接名称或地址..." />
     </div>
 
     <div class="mp-cols">
@@ -258,13 +265,13 @@ function openTerminal(conn: ConnectionConfig): void {
         <thead>
           <tr>
             <th class="mp-host-col">主机</th>
-            <th v-if="visibleCols.has('cpu')">CPU</th>
-            <th v-if="visibleCols.has('mem')">内存</th>
-            <th v-if="visibleCols.has('disk')">磁盘</th>
-            <th v-if="visibleCols.has('diskIo')">磁盘 I/O</th>
-            <th v-if="visibleCols.has('net')">网络</th>
-            <th v-if="visibleCols.has('latency')">延迟</th>
-            <th></th>
+            <th v-if="visibleCols.has('cpu')" class="mp-numeric">CPU</th>
+            <th v-if="visibleCols.has('mem')" class="mp-numeric">内存</th>
+            <th v-if="visibleCols.has('disk')" class="mp-numeric">磁盘</th>
+            <th v-if="visibleCols.has('diskIo')" class="mp-numeric">磁盘 I/O</th>
+            <th v-if="visibleCols.has('net')" class="mp-numeric">网络</th>
+            <th v-if="visibleCols.has('latency')" class="mp-numeric" aria-sort="none">延迟</th>
+            <th class="mp-ops"><span class="mp-sr-only">操作</span></th>
           </tr>
         </thead>
         <tbody>
@@ -275,7 +282,7 @@ function openTerminal(conn: ConnectionConfig): void {
               <div class="mp-name">{{ r.name }}</div>
               <div class="mp-sub">{{ r.host }}:{{ r.port }}</div>
             </td>
-            <td v-if="visibleCols.has('cpu')">
+            <td v-if="visibleCols.has('cpu')" class="mp-numeric">
               <template v-if="r.info">
                 <div class="mp-bar">
                   <div
@@ -286,12 +293,15 @@ function openTerminal(conn: ConnectionConfig): void {
                     }"
                   />
                 </div>
-                <span class="mp-num">{{ r.info.cpuUsagePct.toFixed(0) }}%</span>
+                <span class="mp-num" :style="{ color: pctColor(r.info.cpuUsagePct) }" :title="`CPU ${pctLabel(r.info.cpuUsagePct)}`">
+                  <MyIcon v-if="r.info.cpuUsagePct > 60" :size="10" name="Warning" />
+                  {{ formatPercent(r.info.cpuUsagePct) }}
+                </span>
               </template>
               <span v-else-if="r.error" class="mp-err" :title="r.error">错误</span>
               <span v-else class="mp-na">{{ r.loading ? "…" : "—" }}</span>
             </td>
-            <td v-if="visibleCols.has('mem')">
+            <td v-if="visibleCols.has('mem')" class="mp-numeric">
               <template v-if="r.info">
                 <div class="mp-bar">
                   <div
@@ -302,36 +312,42 @@ function openTerminal(conn: ConnectionConfig): void {
                     }"
                   />
                 </div>
-                <span class="mp-num">{{ r.info.memUsagePct.toFixed(0) }}%</span>
+                <span class="mp-num" :style="{ color: pctColor(r.info.memUsagePct) }" :title="`内存 ${pctLabel(r.info.memUsagePct)}`">
+                  <MyIcon v-if="r.info.memUsagePct > 60" :size="10" name="Warning" />
+                  {{ formatPercent(r.info.memUsagePct) }}
+                </span>
               </template>
               <span v-else-if="r.error" class="mp-err" :title="r.error">错误</span>
               <span v-else class="mp-na">{{ r.loading ? "…" : "—" }}</span>
             </td>
-            <td v-if="visibleCols.has('disk')">
+            <td v-if="visibleCols.has('disk')" class="mp-numeric">
               <template v-if="r.info">
-                <span class="mp-num">{{ r.info.diskTotalPct.toFixed(0) }}%</span>
-                <span class="mp-sub">{{ fmtBytes(r.info.diskTotalBytes) }}</span>
+                <span class="mp-num" :style="{ color: pctColor(r.info.diskTotalPct) }" :title="`磁盘 ${pctLabel(r.info.diskTotalPct)}`">
+                  <MyIcon v-if="r.info.diskTotalPct > 60" :size="10" name="Warning" />
+                  {{ formatPercent(r.info.diskTotalPct) }}
+                </span>
+                <span class="mp-sub">{{ formatBytes(r.info.diskTotalBytes) }}</span>
               </template>
               <span v-else-if="r.error" class="mp-err" :title="r.error">错误</span>
               <span v-else class="mp-na">{{ r.loading ? "…" : "—" }}</span>
             </td>
-            <td v-if="visibleCols.has('diskIo')">
+            <td v-if="visibleCols.has('diskIo')" class="mp-numeric">
               <template v-if="r.info">
-                <span class="mp-num">R {{ fmtRate(r.info.diskReadBps) }}</span>
-                <span class="mp-sub">W {{ fmtRate(r.info.diskWriteBps) }}</span>
+                <span class="mp-num">R {{ formatRate(r.info.diskReadBps) }}</span>
+                <span class="mp-sub">W {{ formatRate(r.info.diskWriteBps) }}</span>
               </template>
               <span v-else-if="r.error" class="mp-err" :title="r.error">错误</span>
               <span v-else class="mp-na">{{ r.loading ? "…" : "—" }}</span>
             </td>
-            <td v-if="visibleCols.has('net')">
+            <td v-if="visibleCols.has('net')" class="mp-numeric">
               <template v-if="r.info">
-                <span class="mp-num">↓ {{ fmtRate(r.info.netRxBps) }}</span>
-                <span class="mp-sub">↑ {{ fmtRate(r.info.netTxBps) }}</span>
+                <span class="mp-num">↓ {{ formatRate(r.info.netRxBps) }}</span>
+                <span class="mp-sub">↑ {{ formatRate(r.info.netTxBps) }}</span>
               </template>
               <span v-else-if="r.error" class="mp-err" :title="r.error">错误</span>
               <span v-else class="mp-na">{{ r.loading ? "…" : "—" }}</span>
             </td>
-            <td v-if="visibleCols.has('latency')">
+            <td v-if="visibleCols.has('latency')" class="mp-numeric">
               <span v-if="r.info" class="mp-num">{{ r.info.latencyMs }} ms</span>
               <span v-else-if="r.error" class="mp-err" :title="r.error">错误</span>
               <span v-else class="mp-na">{{ r.loading ? "…" : "—" }}</span>
@@ -397,12 +413,11 @@ function openTerminal(conn: ConnectionConfig): void {
 }
 
 .mp-select {
-  height: 22px;
-  font-size: var(--fs-2xs);
-  color: var(--text-primary);
-  background: var(--bg-base);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  width: 76px;
+}
+
+.mp-select :deep(.my-select__trigger) {
+  min-height: 28px;
 }
 
 .mp-hint {
@@ -422,13 +437,6 @@ function openTerminal(conn: ConnectionConfig): void {
 
 .mp-input {
   width: 100%;
-  height: 26px;
-  padding: 0 8px;
-  font-size: var(--fs-xs);
-  color: var(--text-primary);
-  background: var(--bg-base);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
 }
 
 .mp-cols {
@@ -441,18 +449,33 @@ function openTerminal(conn: ConnectionConfig): void {
 }
 
 .mp-col-chip {
-  padding: 2px 8px;
+  min-height: 26px;
+  padding: 3px 9px;
   font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
-  background: var(--bg-base);
+  color: var(--text-secondary);
+  background: var(--surface-translucent);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   cursor: pointer;
+  transition: color var(--duration-fast), background var(--duration-fast), border-color var(--duration-fast);
+}
+
+.mp-col-chip:hover,
+.mp-col-chip:focus-visible {
+  color: var(--text-primary);
+  background: var(--surface-translucent-hover);
+  border-color: var(--glass-border);
+}
+
+.mp-col-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .mp-col-chip.on {
-  color: var(--accent-primary);
-  border-color: var(--accent-primary);
+  color: var(--accent);
+  background: var(--accent-primary-muted);
+  border-color: var(--border-accent);
 }
 
 .mp-body {
@@ -475,8 +498,10 @@ function openTerminal(conn: ConnectionConfig): void {
   font-size: var(--fs-2xs);
   color: var(--text-secondary);
   padding: 6px 8px;
-  background: var(--glass-bg-strong);
-  border-bottom: 1px solid var(--border-subtle);
+  background: var(--glass-bg-popup);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border-bottom: 1px solid var(--glass-border);
   white-space: nowrap;
 }
 
@@ -484,6 +509,21 @@ function openTerminal(conn: ConnectionConfig): void {
   padding: 6px 8px;
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
+  transition: background var(--duration-fast);
+}
+
+.mp-table tbody tr:hover {
+  background: var(--surface-translucent-hover);
+}
+
+.mp-numeric {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.mp-numeric .mp-bar {
+  display: block;
+  margin: 0 0 3px auto;
 }
 
 .mp-host-col {
@@ -522,22 +562,67 @@ function openTerminal(conn: ConnectionConfig): void {
 }
 
 .mp-num {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
   font-size: var(--fs-2xs);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+.mp-num .my-icon {
+  flex: none;
+}
+
+.mp-na,
+.mp-err {
+  display: block;
+  font-variant-numeric: tabular-nums;
 }
 
 .mp-na {
   color: var(--text-tertiary);
 }
 
+.mp-err {
+  color: var(--error);
+  font-weight: 600;
+}
+
 .mp-ops {
   white-space: nowrap;
+  text-align: right;
 }
 
 .mp-empty {
   padding: 24px;
   text-align: center;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
+  background: var(--surface-translucent);
+}
+
+.mp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-col-chip,
+  .mp-table td {
+    transition: none;
+  }
+}
+
+html.motion-off .mp-col-chip,
+html.motion-off .mp-table td {
+  transition: none;
 }
 </style>

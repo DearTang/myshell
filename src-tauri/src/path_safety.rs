@@ -38,9 +38,7 @@ pub fn validate_component(name: &str) -> Result<(), String> {
         match c {
             '/' | '\\' => return Err(format!("文件名包含路径分隔符: {name:?}")),
             '\0' => return Err("文件名包含 NUL 字节".to_string()),
-            c if (c as u32) < 0x20 => {
-                return Err(format!("文件名包含控制字符: {name:?}"))
-            }
+            c if (c as u32) < 0x20 => return Err(format!("文件名包含控制字符: {name:?}")),
             _ => {}
         }
     }
@@ -67,7 +65,9 @@ fn windows_extra_checks(name: &str) -> Result<(), String> {
     }
     let last = name.chars().last().unwrap();
     if last == '.' || last == ' ' {
-        return Err(format!("文件名以点或空格结尾（Windows 会静默剥离）: {name:?}"));
+        return Err(format!(
+            "文件名以点或空格结尾（Windows 会静默剥离）: {name:?}"
+        ));
     }
     let stem = name.split('.').next().unwrap_or(name);
     if is_windows_reserved(stem) {
@@ -140,9 +140,7 @@ pub fn ensure_no_symlink_components_sync(path: &Path) -> Result<(), String> {
                     use std::os::windows::fs::MetadataExt;
                     // Reparse points include symlinks and junctions; is_symlink
                     // only covers tags std recognizes, so check the attribute.
-                    if md.file_type().is_symlink()
-                        || (md.file_attributes() & 0x400) != 0
-                    {
+                    if md.file_type().is_symlink() || (md.file_attributes() & 0x400) != 0 {
                         return Err(format!(
                             "本地路径包含符号链接/junction，已拒绝写入: {}",
                             cur.display()

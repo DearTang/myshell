@@ -452,6 +452,7 @@ function firstLine(cmd: string): string {
       size="small"
       class="session-allowed-chip"
       title="MCP 工具发起的高危命令已放行（点击撤销，撤销后恢复逐条确认）。作用于 MCP 客户端会话，与终端标签无关。"
+      aria-label="撤销 MCP 高危命令放行"
       @click="setMcpSessionAllowed(false)"
     >
       <MyIcon :size="13" name="Unlock" />
@@ -459,19 +460,13 @@ function firstLine(cmd: string): string {
     </MyButton>
 
     <!-- Quick commands button -->
-    <!-- popper-style 承担面板宽度：宽度必须给到 popper **外壳**上，不能只给
-         面板自己。EP 的 .el-popover 有 `min-width: 150px` 且 position:absolute，
-         外壳按 shrink-to-fit 收敛到 150px 就再也不长（面板反而溢出外壳 281px，
-         见 progress.md 阶段 180 的实测数据）；popper.js 定位/防溢出用的是外壳
-         尺寸，于是 150px 的外壳被判定"放得下"，面板右半截直接顶出 webview。
-         EP 的 contentStyle 合并顺序是 [zIndex, popperStyles, popperStyle]，
-         popperStyle 在最后 —— 能覆盖 popper.js 写回的内联 width。
-         min(定宽, 100vw - 32px)：窗口够宽用定宽，够窄自动收窄并由 popper.js 平移。 -->
+    <!-- popper-style 承担面板宽度：宽度必须给到 popper 外壳，定位与视口碰撞
+         检测使用的才是面板真实宽度；窄窗时收窄到 100vw - 32px。 -->
     <MyPopover
       v-model="quickPanelOpen"
       placement="top-end"
       trigger="click"
-      popper-class="cb-popper"
+      popper-class="cb-popper cb-quick-popper"
       :popper-style="{ width: 'min(420px, calc(100vw - 32px))' }"
     >
       <!-- 激活态不再自绘 .active 底色，改由 :variant 切到 primary：两态的
@@ -481,13 +476,16 @@ function firstLine(cmd: string): string {
         :variant="quickPanelOpen ? 'primary' : 'secondary'"
         size="small"
         title="快捷命令"
+        aria-label="快捷命令"
+        aria-haspopup="dialog"
+        :aria-expanded="quickPanelOpen"
       >
         <MyIcon :size="14" name="Lightning" />
         <span v-if="showLabels">快捷</span>
       </MyButton>
 
       <template #content>
-        <div class="float-panel quick-panel">
+        <div class="float-panel quick-panel" role="dialog" aria-label="快捷命令">
           <!-- Header -->
           <div class="float-header">
             <span class="float-title">快捷命令 <span v-if="quickLoading">(加载中...)</span></span>
@@ -506,11 +504,13 @@ function firstLine(cmd: string): string {
             <template v-else>
               <div v-if="globalQuickCommands.length > 0" class="qc-group">
                 <div class="qc-group-title">全局命令</div>
-                <div
+                <button
                   v-for="item in globalQuickCommands"
                   :key="item.id"
                   class="qc-item"
+                  type="button"
                   :title="item.command"
+                  :aria-label="`执行快捷命令：${item.label}`"
                   @click="handleExecuteQuickCommand(item.command)"
                 >
                   <MyIcon :size="12" name="ArrowRight" class="qc-arrow" />
@@ -518,15 +518,17 @@ function firstLine(cmd: string): string {
                     <div class="qc-label">{{ item.label }}</div>
                     <div class="qc-cmd">{{ firstLine(item.command) }}</div>
                   </div>
-                </div>
+                </button>
               </div>
               <div v-if="serverQuickCommands.length > 0" class="qc-group">
                 <div class="qc-group-title">本服务器专属</div>
-                <div
+                <button
                   v-for="item in serverQuickCommands"
                   :key="item.id"
                   class="qc-item"
+                  type="button"
                   :title="item.command"
+                  :aria-label="`执行快捷命令：${item.label}`"
                   @click="handleExecuteQuickCommand(item.command)"
                 >
                   <MyIcon :size="12" name="ArrowRight" class="qc-arrow" />
@@ -534,7 +536,7 @@ function firstLine(cmd: string): string {
                     <div class="qc-label">{{ item.label }}</div>
                     <div class="qc-cmd">{{ firstLine(item.command) }}</div>
                   </div>
-                </div>
+                </button>
               </div>
             </template>
           </div>
@@ -550,6 +552,7 @@ function firstLine(cmd: string): string {
       class="bar-btn"
       size="small"
       title="修复终端：发送 Ctrl-C + stty sane（终端不回显/按键无效时用）"
+      aria-label="修复终端"
       @click="emit('repair-terminal')"
     >
       <MyIcon :size="14" name="Tools" />
@@ -563,6 +566,7 @@ function firstLine(cmd: string): string {
       class="bar-btn"
       size="small"
       title="截取当前终端（不含输入栏/工具栏）"
+      aria-label="截取当前终端"
       @click="onScreenshotClick"
     >
       <MyIcon :size="14" name="Camera" />
@@ -574,7 +578,7 @@ function firstLine(cmd: string): string {
       v-model="panelOpen"
       placement="top-end"
       trigger="click"
-      popper-class="cb-popper"
+      popper-class="cb-popper cb-history-popper"
       :popper-style="{ width: 'min(480px, calc(100vw - 32px))' }"
     >
       <MyButton
@@ -582,13 +586,16 @@ function firstLine(cmd: string): string {
         :variant="panelOpen ? 'primary' : 'secondary'"
         size="small"
         title="历史命令"
+        aria-label="历史命令"
+        aria-haspopup="dialog"
+        :aria-expanded="panelOpen"
       >
         <MyIcon :size="14" name="Clock" />
         <span v-if="showLabels">历史</span>
       </MyButton>
 
       <template #content>
-        <div class="float-panel history-panel">
+        <div class="float-panel history-panel" role="dialog" aria-label="历史命令">
           <!-- Header -->
           <div class="float-header">
             <span class="float-title">历史命令 <span v-if="loading">(加载中...)</span></span>
@@ -603,7 +610,12 @@ function firstLine(cmd: string): string {
                 v-for="item in history"
                 :key="item.id"
                 class="history-item"
+                role="button"
+                tabindex="0"
+                :aria-label="`填入历史命令：${item.command}`"
                 @click="handleSelectItem(item.command)"
+                @keydown.enter.self.prevent="handleSelectItem(item.command)"
+                @keydown.space.self.prevent="handleSelectItem(item.command)"
               >
                 <!-- 钉住开关：myui v0.29.0 起改用 MyIconButton 的 active 态。
                      此前是裸 button + opacity 0.4/1 区分两态——同图标仅靠深浅
@@ -647,6 +659,7 @@ function firstLine(cmd: string): string {
       variant="success"
       size="small"
       title="重新连接"
+      aria-label="重新连接"
       @click="emit('reconnect')"
     >
       <MyIcon :size="14" name="RefreshRight" />
@@ -736,39 +749,29 @@ function firstLine(cmd: string): string {
   gap: 4px;
 }
 
-/* 重连钮：配色交给 MyButton 的 success 变体，这里只留一点按下缩放的微动效
-   （纯 transform，不与 myui 的颜色/边框规则打架）。 */
-.bar-btn.reconnect:hover {
-  transform: scale(1.05);
-}
-
 /* 浮层面板（历史 / 快捷命令）
-   定位已交给 MyPopover（EP popper：teleport、视口碰撞翻转、点外关闭、Esc），
+   定位已交给 MyPopover（Reka popper：teleport、视口碰撞翻转、点外关闭、Esc），
    这里只保留面板自身的盒子与内部布局。 */
 .float-panel {
-  max-height: 60vh;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-emphasis);
+  max-height: min(60vh, calc(100dvh - 96px));
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-xl);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
-/* popper 外壳中和：EP 默认给 .el-popover 加了 12px padding 与自己的边框/圆角，
-   面板自己有盒子，这里去掉避免双层。表面色由 myui 的 html.dark
-   --el-bg-color-overlay 提供（暗色下为深色），故只清 padding 与边框。 */
-:global(.cb-popper.el-popover) {
+/* popper 外壳只负责定位与尺寸，玻璃表面由内部面板绘制，避免双层边框。 */
+:global(html .cb-popper.my-popper) {
   padding: 0;
-  border: none;
-  background: transparent;
-  box-shadow: none;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   overflow: visible;
-  /* myui 的 `:where(html .el-popper){max-width:min(360px,…)}` 兜住长提示不撑满
-     视口，但 max-width 永远压过 width（含内联），下面 popper-style 给的 420/480px
-     实测被砍到 360px。v1.6.1 把该规则降权到 :where() 正是为了让消费方类选择器
-     能覆盖，这里就是那个出口。 */
   max-width: none;
 }
 
@@ -779,16 +782,14 @@ function firstLine(cmd: string): string {
    限高后由 .float-list（已有 flex:1 + overflow-y:auto）内部滚动。 */
 .history-panel {
   width: 100%;
-  max-height: min(60vh, calc(100vh - 96px));
 }
 
 .quick-panel {
   width: 100%;
-  max-height: min(60vh, calc(100vh - 96px));
 }
 
 .float-header {
-  padding: 8px 12px;
+  padding: 12px;
   border-bottom: 1px solid var(--border-default);
   display: flex;
   align-items: center;
@@ -796,9 +797,9 @@ function firstLine(cmd: string): string {
 }
 
 .float-title {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 /* 浮层标题栏里的文字链按钮。myui small 尺寸的左右内边距相对 11px 字号
@@ -817,21 +818,29 @@ function firstLine(cmd: string): string {
 .empty {
   padding: 16px;
   text-align: center;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--fs-xs);
 }
 
 .history-item {
   display: flex;
   align-items: center;
+  min-height: 36px;
   padding: 6px 12px;
   gap: 8px;
   cursor: pointer;
+  border-radius: var(--radius-sm);
   transition: background var(--duration-fast) var(--ease-in-out);
 }
 
 .history-item:hover {
-  background: var(--bg-surface-hover);
+  background: var(--surface-translucent-hover);
+}
+
+.history-item:focus-visible,
+.qc-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* 钉住钮只保留布局；选中/未选中的视觉差异交给 MyIconButton 的 active
@@ -860,20 +869,33 @@ function firstLine(cmd: string): string {
   padding: 8px 12px 4px;
   font-size: var(--fs-2xs);
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  letter-spacing: 0.04em;
 }
 
 .qc-item {
   display: flex;
   align-items: center;
-  padding: 7px 12px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
   gap: 8px;
   cursor: pointer;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   transition: background var(--duration-fast) var(--ease-in-out);
 }
 
 .qc-item:hover {
-  background: var(--bg-surface-hover);
+  background: var(--surface-translucent-hover);
+}
+
+.qc-item:active {
+  background: var(--bg-surface-active);
 }
 
 .qc-arrow {
@@ -896,7 +918,7 @@ function firstLine(cmd: string): string {
 
 .qc-cmd {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -2,8 +2,9 @@
 // 与模板 unified-ui-vue 的 store/ui.ts 同构，但保留 MyShell 自己的状态域划分
 // 与 localStorage key（用户无感升级）。
 import { reactive } from "vue";
+import { normalizeThemeMode, resolveThemeDark, type ThemeMode } from "@/utils/theme";
 
-export type ThemeChoice = "dark" | "light";
+export type ThemeChoice = ThemeMode;
 
 interface UiState {
   themeChoice: ThemeChoice;
@@ -86,11 +87,20 @@ const PERSISTED_KEYS = [
   "locale",
 ] as const;
 
+/** 系统主题变化只在跟随模式下生效；手动选择不会被系统偏好盖回去。 */
+function onSystemThemeChange(): void {
+  if (ui.themeChoice === "system") applyTheme();
+}
+
+if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", onSystemThemeChange);
+}
+
 function pickPersisted(): Partial<UiState> {
   const out: Record<string, unknown> = {};
   for (const k of PERSISTED_KEYS) {
     const v = (persisted as Record<string, unknown>)[k];
-    if (v !== undefined) out[k] = v;
+    if (v !== undefined) out[k] = k === "themeChoice" ? normalizeThemeMode(v) : v;
   }
   return out as Partial<UiState>;
 }
@@ -135,7 +145,7 @@ export const ui = reactive<UiState>({
   const storedAi = rawAi === null ? NaN : Number(rawAi);
   if (Number.isFinite(storedAi)) ui.aiPanelWidth = Math.min(720, Math.max(300, storedAi));
   const storedTheme = localStorage.getItem("myshell-theme-choice");
-  if (storedTheme === "light" || storedTheme === "dark") ui.themeChoice = storedTheme;
+  if (storedTheme !== null) ui.themeChoice = normalizeThemeMode(storedTheme);
   // 界面字号：null 视作未存储（Number(null)=0 会把空存储钳到下限）
   const rawFont = localStorage.getItem("myshell-ui-font-px");
   const storedFont = rawFont === null ? NaN : Number(rawFont);
@@ -162,11 +172,13 @@ export function persistUi(): void {
  *  html[data-theme] 供 MyShell 令牌层（themes.ts 预设覆盖其上）使用。
  *  配色预设的 UI 变量由 store/appearance.ts 响应 isDark 变化自行重应用。 */
 export function applyTheme(): void {
-  ui.isDark = ui.themeChoice === "dark";
+  ui.themeChoice = normalizeThemeMode(ui.themeChoice);
+  ui.isDark = resolveThemeDark(ui.themeChoice);
   const root = document.documentElement;
   root.classList.toggle("dark", ui.isDark);
   root.classList.toggle("light", !ui.isDark);
-  root.setAttribute("data-theme", ui.themeChoice);
+  // DOM 与主题预设只消费实际明暗；system 仅作为用户偏好保存在 store。
+  root.setAttribute("data-theme", ui.isDark ? "dark" : "light");
   root.lang = ui.locale;
 }
 
@@ -201,9 +213,9 @@ export function setMcpSessionAllowed(v: boolean): void {
 }
 
 export function setThemeChoice(choice: ThemeChoice): void {
-  ui.themeChoice = choice;
+  ui.themeChoice = normalizeThemeMode(choice);
   try {
-    localStorage.setItem("myshell-theme-choice", choice);
+    localStorage.setItem("myshell-theme-choice", ui.themeChoice);
   } catch {
     /* best-effort */
   }

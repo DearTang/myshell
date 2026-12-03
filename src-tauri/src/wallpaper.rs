@@ -261,7 +261,8 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("myshell-wallpaper-{tag}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("myshell-wallpaper-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("create temp dir");
         root
@@ -402,8 +403,8 @@ mod tests {
         let dir = temp_root("dataurl");
 
         let payload = base64::engine::general_purpose::STANDARD.encode(b"png-bytes");
-        let stored =
-            import_data_into_dir(&dir, &format!("data:image/png;base64,{payload}")).expect("migrate");
+        let stored = import_data_into_dir(&dir, &format!("data:image/png;base64,{payload}"))
+            .expect("migrate");
         assert_eq!(stored.extension().unwrap(), "png");
         assert_eq!(std::fs::read(&stored).unwrap(), b"png-bytes");
 

@@ -2,15 +2,12 @@ use crate::{AppState, FileEntry};
 use crate::{EventSink, EventSinkExt};
 use russh_sftp::client::SftpSession;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn get_sftp_session(
-    state: &AppState,
-    session_id: &str,
-) -> Result<SftpSession, String> {
+async fn get_sftp_session(state: &AppState, session_id: &str) -> Result<SftpSession, String> {
     // Scope the MutexGuard so it's dropped before any await — std::sync::MutexGuard
     // is not Send, and the returned future must be Send.
     let handle = {
@@ -21,28 +18,20 @@ async fn get_sftp_session(
         Arc::clone(&session.handle)
     };
 
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| {
-            log::error!("[sftp:{}] channel open failed: {}", session_id, e);
-            format!("SFTP channel open failed: {}", e)
-        })?;
+    let channel = handle.channel_open_session().await.map_err(|e| {
+        log::error!("[sftp:{}] channel open failed: {}", session_id, e);
+        format!("SFTP channel open failed: {}", e)
+    })?;
 
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| {
-            log::error!("[sftp:{}] subsystem request failed: {}", session_id, e);
-            format!("SFTP subsystem request failed: {}", e)
-        })?;
+    channel.request_subsystem(true, "sftp").await.map_err(|e| {
+        log::error!("[sftp:{}] subsystem request failed: {}", session_id, e);
+        format!("SFTP subsystem request failed: {}", e)
+    })?;
 
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| {
-            log::error!("[sftp:{}] session init failed: {}", session_id, e);
-            format!("SFTP session init failed: {}", e)
-        })?;
+    let sftp = SftpSession::new(channel.into_stream()).await.map_err(|e| {
+        log::error!("[sftp:{}] session init failed: {}", session_id, e);
+        format!("SFTP session init failed: {}", e)
+    })?;
 
     Ok(sftp)
 }
@@ -150,11 +139,7 @@ pub async fn list_dir(
     Ok(files)
 }
 
-pub async fn create_dir(
-    state: &AppState,
-    session_id: &str,
-    path: &str,
-) -> Result<(), String> {
+pub async fn create_dir(state: &AppState, session_id: &str, path: &str) -> Result<(), String> {
     let sftp = get_sftp_session(state, session_id).await?;
     let resolved = resolve_path(&sftp, path).await?;
     sftp.create_dir(resolved)
@@ -163,11 +148,7 @@ pub async fn create_dir(
     Ok(())
 }
 
-pub async fn remove(
-    state: &AppState,
-    session_id: &str,
-    path: &str,
-) -> Result<(), String> {
+pub async fn remove(state: &AppState, session_id: &str, path: &str) -> Result<(), String> {
     let sftp = get_sftp_session(state, session_id).await?;
     let resolved = resolve_path(&sftp, path).await?;
 
@@ -176,9 +157,11 @@ pub async fn remove(
     // file surfaced as the RMDIR failure instead — a message describing an
     // operation that was never intended, and one that hid the real cause.
     if let Err(file_err) = sftp.remove_file(resolved.as_str()).await {
-        sftp.remove_dir(resolved.as_str()).await.map_err(|dir_err| {
-            format!("Remove failed: 删文件失败({file_err})，删目录失败({dir_err})")
-        })?;
+        sftp.remove_dir(resolved.as_str())
+            .await
+            .map_err(|dir_err| {
+                format!("Remove failed: 删文件失败({file_err})，删目录失败({dir_err})")
+            })?;
     }
     Ok(())
 }
@@ -364,7 +347,8 @@ fn expand_upload_dir(dir: &Path, rel_prefix: &str, plan: &mut UploadPlan, depth:
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            plan.errors.push(format!("{}: 读取目录失败: {}", rel_prefix, e));
+            plan.errors
+                .push(format!("{}: 读取目录失败: {}", rel_prefix, e));
             return;
         }
     };
@@ -608,11 +592,27 @@ pub async fn upload(
         let remote = join_remote(&dest, &task.relative);
         let mut last_emit = Instant::now();
         emit_transfer_progress(
-            sink, request_id, "upload", &name, i, file_total, bytes_done, bytes_total,
+            sink,
+            request_id,
+            "upload",
+            &name,
+            i,
+            file_total,
+            bytes_done,
+            bytes_total,
         );
         if let Err(e) = upload_one(
-            &sftp, sink, request_id, &task.local_path, &remote, i, file_total, bytes_total,
-            &mut bytes_done, &mut last_emit, &cancel,
+            &sftp,
+            sink,
+            request_id,
+            &task.local_path,
+            &remote,
+            i,
+            file_total,
+            bytes_total,
+            &mut bytes_done,
+            &mut last_emit,
+            &cancel,
         )
         .await
         {
@@ -665,47 +665,42 @@ async fn upload_one(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let name = basename(local_path);
-    let mut local = tokio::fs::File::open(local_path)
-        .await
-        .map_err(|e| {
-            log::warn!("[sftp] upload {} open local failed: {}", name, e);
-            format!("{}: 打开本地文件失败: {}", name, e)
-        })?;
+    let mut local = tokio::fs::File::open(local_path).await.map_err(|e| {
+        log::warn!("[sftp] upload {} open local failed: {}", name, e);
+        format!("{}: 打开本地文件失败: {}", name, e)
+    })?;
     // create() = CREATE|TRUNCATE|WRITE → overwrite semantics.
-    let mut remote = sftp
-        .create(remote_path)
-        .await
-        .map_err(|e| {
-            log::warn!("[sftp] upload {} open remote failed: {}", name, e);
-            format!("{}: 打开远端文件失败: {}", name, e)
-        })?;
+    let mut remote = sftp.create(remote_path).await.map_err(|e| {
+        log::warn!("[sftp] upload {} open remote failed: {}", name, e);
+        format!("{}: 打开远端文件失败: {}", name, e)
+    })?;
 
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".to_string());
         }
-        let n = local
-            .read(&mut buf)
-            .await
-            .map_err(|e| {
-                log::warn!("[sftp] upload {} read failed: {}", name, e);
-                format!("{}: 读取失败: {}", name, e)
-            })?;
+        let n = local.read(&mut buf).await.map_err(|e| {
+            log::warn!("[sftp] upload {} read failed: {}", name, e);
+            format!("{}: 读取失败: {}", name, e)
+        })?;
         if n == 0 {
             break;
         }
-        remote
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| {
-                log::warn!("[sftp] upload {} write failed: {}", name, e);
-                format!("{}: 写入失败: {}", name, e)
-            })?;
+        remote.write_all(&buf[..n]).await.map_err(|e| {
+            log::warn!("[sftp] upload {} write failed: {}", name, e);
+            format!("{}: 写入失败: {}", name, e)
+        })?;
         *bytes_done = bytes_done.saturating_add(n as u64);
         if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             emit_transfer_progress(
-                sink, request_id, "upload", &name, file_index, file_count, *bytes_done,
+                sink,
+                request_id,
+                "upload",
+                &name,
+                file_index,
+                file_count,
+                *bytes_done,
                 bytes_total,
             );
             *last_emit = Instant::now();
@@ -760,7 +755,11 @@ async fn expand_download_one(
     let md = match sftp.metadata(remote_path).await {
         Ok(md) => md,
         Err(e) => {
-            errors.push(format!("{}: 读取远端信息失败: {}", basename(remote_path), e));
+            errors.push(format!(
+                "{}: 读取远端信息失败: {}",
+                basename(remote_path),
+                e
+            ));
             return;
         }
     };
@@ -782,7 +781,11 @@ async fn expand_download_one(
     }
     let root_name = {
         let n = basename(remote_path);
-        if n.is_empty() { "root".to_string() } else { n }
+        if n.is_empty() {
+            "root".to_string()
+        } else {
+            n
+        }
     };
     if let Err(reason) = crate::path_safety::validate_component(&root_name) {
         errors.push(format!("{}: {}", root_name, reason));
@@ -865,7 +868,13 @@ async fn expand_dir_recursive(
         if md.is_dir() {
             dirs.push(rel.clone());
             Box::pin(expand_dir_recursive(
-                sftp, &full, &rel, tasks, dirs, errors, depth + 1,
+                sftp,
+                &full,
+                &rel,
+                tasks,
+                dirs,
+                errors,
+                depth + 1,
             ))
             .await;
         } else {
@@ -1020,7 +1029,14 @@ pub async fn download(
 
     let bytes_done = bytes_done.load(Ordering::Relaxed);
     emit_transfer_progress(
-        &*sink, request_id, "download", "", file_count, file_count, bytes_done, bytes_total,
+        &*sink,
+        request_id,
+        "download",
+        "",
+        file_count,
+        file_count,
+        bytes_done,
+        bytes_total,
     );
     sink.emit(
         "sftp_transfer_done",
@@ -1055,47 +1071,42 @@ async fn download_one(
         return Err(format!("{}: {}", name, e));
     }
     // open() = READ.
-    let mut remote = sftp
-        .open(remote_path)
-        .await
-        .map_err(|e| {
-            log::warn!("[sftp] download {} open remote failed: {}", name, e);
-            format!("{}: 打开远端文件失败: {}", name, e)
-        })?;
+    let mut remote = sftp.open(remote_path).await.map_err(|e| {
+        log::warn!("[sftp] download {} open remote failed: {}", name, e);
+        format!("{}: 打开远端文件失败: {}", name, e)
+    })?;
     // File::create = CREATE|TRUNCATE|WRITE → overwrite.
-    let mut local = tokio::fs::File::create(local_path)
-        .await
-        .map_err(|e| {
-            log::warn!("[sftp] download {} create local failed: {}", name, e);
-            format!("{}: 创建本地文件失败: {}", name, e)
-        })?;
+    let mut local = tokio::fs::File::create(local_path).await.map_err(|e| {
+        log::warn!("[sftp] download {} create local failed: {}", name, e);
+        format!("{}: 创建本地文件失败: {}", name, e)
+    })?;
 
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".to_string());
         }
-        let n = remote
-            .read(&mut buf)
-            .await
-            .map_err(|e| {
-                log::warn!("[sftp] download {} read failed: {}", name, e);
-                format!("{}: 读取失败: {}", name, e)
-            })?;
+        let n = remote.read(&mut buf).await.map_err(|e| {
+            log::warn!("[sftp] download {} read failed: {}", name, e);
+            format!("{}: 读取失败: {}", name, e)
+        })?;
         if n == 0 {
             break;
         }
-        local
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| {
-                log::warn!("[sftp] download {} write failed: {}", name, e);
-                format!("{}: 写入失败: {}", name, e)
-            })?;
+        local.write_all(&buf[..n]).await.map_err(|e| {
+            log::warn!("[sftp] download {} write failed: {}", name, e);
+            format!("{}: 写入失败: {}", name, e)
+        })?;
         let done_now = bytes_done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
         if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             emit_transfer_progress(
-                sink, request_id, "download", &name, file_index, file_count, done_now,
+                sink,
+                request_id,
+                "download",
+                &name,
+                file_index,
+                file_count,
+                done_now,
                 bytes_total,
             );
             *last_emit = Instant::now();

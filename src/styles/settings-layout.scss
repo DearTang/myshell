@@ -1,0 +1,88 @@
+// =============================================================================
+// 设置页表单布局原语（settings-block / block-title / field-row / field-label …）
+// =============================================================================
+// 与 ompDesktop 的 src/styles/settings-layout.scss 同源。
+// 必须放全局：scoped 只对父组件模板里的元素生效，各分区子组件内的同名
+// class 一条都匹配不上，会出现「同一设置页里各区块排版不一致」。
+// 子组件需要局部覆盖时仍按「局部优先」生效。
+
+.settings-block {
+  margin-bottom: $space-6;
+}
+
+.block-title {
+  margin: 0 0 $space-3;
+  font-size: $fs-md;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.block-hint {
+  margin: $space-2 0 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 说明文字下方的文本型动作（恢复默认等）：无框、accent 色 */
+.block-link {
+  display: inline-flex;
+  margin-top: $space-1;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--accent);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent-hover);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.field-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-4;
+  margin-bottom: $space-3;
+}
+
+/*
+ * 标签的固定宽度只对 .field-row 内的生效。
+ * 纵向表单（.field / .field-item）各自局部定义，不会被这里压成 120px。
+ */
+.field-row > .field-label {
+  flex-shrink: 0;
+  width: 120px;
+  padding-top: 6px;
+  font-size: $fs-sm;
+  color: var(--text-secondary);
+}
+
+/* 不在 .field-row 里的标签（纵向表单、网格）：只给字号配色 */
+.field-label {
+  color: var(--text-secondary);
+}
+
+.field-control {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.field-hint {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 滑杆控件的通用宽度：数值区间类字段都用它 */
+.slider-control {
+  width: 260px;
+}

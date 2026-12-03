@@ -7,7 +7,7 @@
      切换），保住 xterm 容器真实尺寸。 -->
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { MyButton } from "myui";
+import { MyButton, MyIcon } from "myui";
 import { ackWhatsnew, getAppVersion, getWhatsnewAck, openExternalUrl } from "./api";
 import {
   checkReportNeeded,
@@ -255,16 +255,24 @@ function onOpenQuickCommandsManage(cid?: string): void {
        窗口控制按钮也需在此阶段可见（否则无法最小化/关闭） -->
   <div v-if="vault === 'checking'" class="vault-splash" data-tauri-drag-region>
     <WindowControls tone="overlay" />
-    加载中…
+    <div class="vault-splash-card" role="status" aria-live="polite">
+      <span class="vault-splash-mark" aria-hidden="true">
+        <MyIcon :size="28" name="Terminal" spin />
+      </span>
+      <span class="vault-splash-brand">MyShell</span>
+      <span class="vault-splash-text">正在准备安全会话…</span>
+    </div>
   </div>
   <MasterPasswordGate v-else-if="vault !== 'ready'" :mode="vault === 'setup' ? 'setup' : 'unlock'" @success="onVaultReady" />
 
   <div
     v-else
     class="app-shell"
+    :inert="ui.showSettings"
     :class="{
       'sidebar-collapsed': ui.sidebarCollapsed,
       'no-ai': !ui.showAiPanel,
+      'settings-open': ui.showSettings,
     }"
   >
     <AppTopBar
@@ -285,6 +293,7 @@ function onOpenQuickCommandsManage(cid?: string): void {
       <!-- 欢迎页 -->
       <div v-else-if="!hasTabs" class="welcome-screen">
         <div class="welcome-card">
+          <div class="welcome-eyebrow">安全终端工作区</div>
           <svg class="welcome-mark" viewBox="0 0 64 64" fill="none" role="img" aria-label="MyShell">
             <defs>
               <linearGradient id="welcome-mark-grad" x1="0" y1="0" x2="1" y2="1">
@@ -324,10 +333,12 @@ function onOpenQuickCommandsManage(cid?: string): void {
           >
             <!-- 连接失败态 -->
             <div v-if="tab.status === 'error'" class="error-state">
-              <div class="error-icon">❌</div>
+              <div class="error-icon" aria-hidden="true">
+                <MyIcon :size="30" name="Warning" />
+              </div>
               <div class="error-title">连接失败</div>
-              <div class="error-message">
-                请确认下ip端口等是否填写错误!
+              <div class="error-message" role="alert">
+                请检查主机地址、端口和凭据后重试。
                 <br />
                 {{ tab.errorMessage }}
               </div>
@@ -340,9 +351,12 @@ function onOpenQuickCommandsManage(cid?: string): void {
             </div>
 
             <!-- 连接中态 -->
-            <div v-else-if="!tab.sessionId" class="connecting-state">
-              <div class="connecting-icon">⏳</div>
-              <div>正在连接...</div>
+            <div v-else-if="!tab.sessionId" class="connecting-state" role="status" aria-live="polite">
+              <div class="connecting-icon" aria-hidden="true">
+                <MyIcon :size="28" name="Loading" spin />
+              </div>
+              <div class="connecting-title">正在连接</div>
+              <div class="connecting-detail">正在建立安全通道，请稍候…</div>
             </div>
 
             <!-- SFTP/FTP 面板 -->
@@ -447,19 +461,6 @@ function onOpenQuickCommandsManage(cid?: string): void {
       @close="closeConnectionDialog()"
       @save="reloadConnections()"
     />
-    <SettingsDrawer
-      v-if="ui.showSettings"
-      :connection-count="connectionsStore.connections.length"
-      @close="ui.showSettings = false"
-      @refresh="reloadConnections()"
-      @open-quick-commands="
-        () => {
-          ui.showSettings = false;
-          ui.qcInitialConnectionId = null;
-          ui.showQuickCommands = true;
-        }
-      "
-    />
     <QuickCommandsPanel
       v-if="ui.showQuickCommands"
       :initial-connection-id="ui.qcInitialConnectionId"
@@ -484,6 +485,21 @@ function onOpenQuickCommandsManage(cid?: string): void {
     <MultiWindowPicker v-if="ui.showMultiWindowPicker" @close="ui.showMultiWindowPicker = false" @confirm="enterMultiWindow($event)" />
     <UpdateNotification />
   </div>
+
+  <!-- 设置是整页：放在壳层外，壳层才能单独隐藏而不牵连设置。 -->
+  <SettingsDrawer
+    v-if="ui.showSettings"
+    :connection-count="connectionsStore.connections.length"
+    @close="ui.showSettings = false"
+    @refresh="reloadConnections()"
+    @open-quick-commands="
+      () => {
+        ui.showSettings = false;
+        ui.qcInitialConnectionId = null;
+        ui.showQuickCommands = true;
+      }
+    "
+  />
 </template>
 
 <style scoped>
@@ -493,9 +509,41 @@ function onOpenQuickCommandsManage(cid?: string): void {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-base);
-  color: var(--text-muted);
+  background: var(--surface-translucent);
+  color: var(--text-secondary);
   font-size: var(--fs-sm);
+}
+
+.vault-splash-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 240px;
+  padding: 32px 40px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-xl);
+  background: var(--glass-bg-popup);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+}
+
+.vault-splash-mark {
+  display: flex;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.vault-splash-brand {
+  color: var(--text-primary);
+  font-size: var(--fs-xl);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.vault-splash-text {
+  color: var(--text-secondary);
 }
 
 .welcome-screen {
@@ -511,46 +559,75 @@ function onOpenQuickCommandsManage(cid?: string): void {
 /* 欢迎卡：轻玻璃 + 圆角 + 极淡描边，与工作区其他面板同一套玻璃语言。
    旧版是两行裸文字浮在空工作区里，层级完全立不住。 */
 .welcome-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  padding: 36px 48px;
+  width: min(440px, 100%);
+  padding: 44px 48px 36px;
+  overflow: hidden;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-xl);
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), var(--shadow-md);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  text-align: center;
+}
+
+.welcome-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  opacity: 0.55;
+}
+
+.welcome-eyebrow {
+  margin-bottom: 6px;
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
 }
 
 .welcome-mark {
-  width: 44px;
-  height: 44px;
-  display: block;
-  margin-bottom: 2px;
+  width: 52px;
+  height: 52px;
+  padding: 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border-accent);
+  border-radius: var(--radius-lg);
+  background: var(--accent-primary-muted);
+  box-sizing: content-box;
 }
 
 .welcome-title {
-  font-size: var(--fs-xl);
-  font-weight: 700;
+  font-size: var(--fs-2xl);
+  font-weight: 650;
   color: var(--text-primary);
-  letter-spacing: 0.01em;
+  letter-spacing: -0.03em;
 }
 
 .welcome-hint {
+  max-width: 280px;
+  color: var(--text-secondary);
   font-size: var(--fs-sm);
-  color: var(--text-tertiary);
+  line-height: 1.6;
 }
 
 .welcome-keys {
   display: flex;
-  gap: 14px;
-  margin-top: 6px;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 16px;
+  width: 100%;
+  margin-top: 14px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
   font-size: var(--fs-xs);
-  /* --text-muted 在玻璃面上只有 ~2:1，快捷键提示几乎读不出来；
-     提到 tertiary（~3.8:1），次要信息仍需可读。 */
-  color: var(--text-tertiary);
 }
 
 .welcome-key {
@@ -560,18 +637,16 @@ function onOpenQuickCommandsManage(cid?: string): void {
 }
 
 .welcome-key kbd {
-  padding: 1px 5px;
-  border: 1px solid var(--border-subtle);
+  min-width: 20px;
+  padding: 2px 5px;
+  border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-family: var(--font-mono, monospace);
   font-size: var(--fs-2xs);
   line-height: 1.4;
-}
-
-.welcome-hint {
-  font-size: var(--fs-sm);
+  text-align: center;
 }
 
 .connecting-state {
@@ -582,7 +657,7 @@ function onOpenQuickCommandsManage(cid?: string): void {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--fs-md);
   /* 必须高于终端面板（z-index:1）：遮罩与 TerminalPanel 是同层兄弟，
      缺层会被 xterm 的 canvas（.xterm-link-layer）吃掉点击 ——
@@ -591,8 +666,19 @@ function onOpenQuickCommandsManage(cid?: string): void {
 }
 
 .connecting-icon {
-  font-size: var(--fs-2xl);
-  animation: spin 1s linear infinite;
+  display: flex;
+  color: var(--accent);
+}
+
+.connecting-title {
+  color: var(--text-primary);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+
+.connecting-detail {
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
 }
 
 .error-state {
@@ -614,14 +700,15 @@ function onOpenQuickCommandsManage(cid?: string): void {
 }
 
 .error-icon {
-  width: 80px;
-  height: 80px;
+  width: 64px;
+  height: 64px;
   display: flex;
   align-items: center;
   justify-content: center;
+  color: var(--error);
   background: var(--error-muted);
+  border: 1px solid var(--error);
   border-radius: var(--radius-xl);
-  font-size: var(--fs-3xl);
   margin-bottom: 20px;
 }
 
@@ -646,34 +733,13 @@ function onOpenQuickCommandsManage(cid?: string): void {
   gap: 12px;
 }
 
-.btn-secondary {
-  padding: 10px 24px;
-  background: transparent;
-  color: var(--text-secondary);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
+@media (max-width: 640px) {
+  .welcome-card {
+    padding: 32px 24px 28px;
+  }
 
-.btn-secondary:hover {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-emphasis);
-}
-
-.btn-primary {
-  padding: 10px 24px;
-  background: var(--accent-primary);
-  color: var(--text-inverse);
-  border: none;
-  border-radius: var(--radius-md);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: var(--shadow-glow);
-}
-
-.btn-primary:hover {
-  background: var(--accent-primary-hover);
+  .error-state {
+    padding: 24px;
+  }
 }
 </style>

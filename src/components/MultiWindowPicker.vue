@@ -4,10 +4,11 @@
      myshell-multiwindow-cols/rows 计算容量（旧 getMultiWindowGridConfig 逻辑），超出时经
      myui confirmDialog 确认，用户确认后 emit 全部 ids。 -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { MyButton, MyCheckbox, MyIcon, confirmDialog } from "myui";
 import type { Tab } from "@/api";
 import { sessions } from "@/store/sessions";
+import { isFocusInOverlayDialog } from "@/utils/dialogLayers";
 
 defineOptions({ name: "MultiWindowPicker" });
 
@@ -39,6 +40,46 @@ const candidates = computed<Tab[]>(() =>
 // Keep selection in sync if tabs change while the picker is open.
 // （旧版仅在挂载时以候选集初始化一次，之后不再跟随 tabs 变化）
 const selected = ref<Set<string>>(new Set(candidates.value.map((t) => t.id)));
+const panelRef = ref<HTMLElement | null>(null);
+const previousFocus = ref<HTMLElement | null>(null);
+
+function onKey(e: KeyboardEvent): void {
+  if (e.key === "Escape") {
+    if (e.defaultPrevented || isFocusInOverlayDialog()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    emit("close");
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const controls = Array.from(
+    panelRef.value?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])') ?? [],
+  ).filter((el) => el.getClientRects().length > 0);
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  if (!first) return;
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+function onFocusOut(e: FocusEvent): void {
+  if (!e.relatedTarget || (!panelRef.value?.contains(e.relatedTarget as Node) && !isFocusInOverlayDialog(e.relatedTarget))) {
+    void nextTick(() => panelRef.value?.focus());
+  }
+}
+onMounted(() => {
+  previousFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  document.addEventListener("keydown", onKey, true);
+  void nextTick(() => panelRef.value?.focus());
+});
+onUnmounted(() => {
+  document.removeEventListener("keydown", onKey, true);
+  previousFocus.value?.focus({ preventScroll: true });
+});
 
 function toggle(id: string): void {
   const next = new Set(selected.value);
@@ -73,12 +114,22 @@ async function onConfirmClick(): Promise<void> {
 </script>
 
 <template>
-  <div class="overlay" @click="emit('close')">
-    <div class="panel" @click.stop>
+  <Teleport to="body">
+  <div class="overlay">
+    <div
+      ref="panelRef"
+      class="panel"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="multi-window-title"
+      tabindex="-1"
+      @click.stop
+      @focusout="onFocusOut"
+    >
       <!-- Header -->
       <div class="header">
-        <div class="header-title">
-          <MyIcon class="header-icon" :size="14" name="Grid" />
+        <div class="header-title" id="multi-window-title">
+          <MyIcon class="header-icon" :size="16" name="Grid" aria-hidden="true" />
           多窗口会话选择
         </div>
         <div class="header-right">
@@ -102,14 +153,15 @@ async function onConfirmClick(): Promise<void> {
             :key="tab.id"
             class="row"
             :class="{ 'is-checked': selected.has(tab.id) }"
-            @click="toggle(tab.id)"
           >
             <MyCheckbox
               :model-value="selected.has(tab.id)"
+              class="row-checkbox"
+              bare
+              :aria-label="`选择会话 ${tab.name}`"
               @update:model-value="toggle(tab.id)"
-              @click.stop
             />
-            <span class="row-name">{{ tab.name }}</span>
+            <span class="row-name" :title="tab.name">{{ tab.name }}</span>
           </div>
         </template>
       </div>
@@ -123,34 +175,46 @@ async function onConfirmClick(): Promise<void> {
       </div>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .overlay {
   position: fixed;
   inset: 0;
-  background: var(--bg-overlay);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 10000;
   backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
 }
 
 .panel {
-  background: var(--bg-base);
-  border: 1px solid var(--border-default);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-xl);
-  min-width: 360px;
-  max-width: 480px;
-  max-height: 70vh;
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  width: min(480px, calc(100vw - 32px));
+  max-height: min(70dvh, 640px);
   display: flex;
   flex-direction: column;
-  box-shadow: var(--shadow-xl);
+}
+
+.panel:focus {
+  outline: none;
+}
+
+.panel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .header {
-  padding: 16px 20px;
+  padding: 16px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
@@ -158,7 +222,7 @@ async function onConfirmClick(): Promise<void> {
 }
 
 .header-title {
-  font-size: var(--fs-md);
+  font-size: var(--fs-lg);
   font-weight: 600;
   color: var(--text-primary);
   display: flex;
@@ -182,24 +246,14 @@ async function onConfirmClick(): Promise<void> {
 }
 
 .select-all-btn {
-  padding: 2px 10px;
-  background: var(--bg-input);
-  color: var(--text-secondary);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-sm);
-  font-size: var(--fs-2xs);
-  cursor: pointer;
-}
-
-.select-all-btn:hover {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-emphasis);
+  flex-shrink: 0;
 }
 
 .list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 8px 0;
+  padding: 4px;
 }
 
 .empty-state {
@@ -213,27 +267,45 @@ async function onConfirmClick(): Promise<void> {
 .row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 20px;
+  min-height: 40px;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
   cursor: pointer;
   transition: background var(--duration-fast) var(--ease-in-out);
 }
 
+.row-checkbox {
+  /* bare 只去掉字段说明，MyFieldShell 的满宽规则仍在；这里把宽度还给复选框本身。 */
+  flex: 0 0 auto;
+  width: auto;
+}
+
 .row:hover {
-  background: var(--bg-surface-hover);
+  background: var(--surface-translucent-hover);
 }
 
 .row.is-checked {
   background: var(--accent-primary-muted);
 }
 
+.row:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .row-name {
+  flex: 1;
+  min-width: 0;
   font-size: var(--fs-sm);
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .footer {
-  padding: 12px 20px;
+  padding: 12px 16px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   justify-content: flex-end;

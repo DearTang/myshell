@@ -3,7 +3,7 @@
      （sudo/mysql 密码）就绪前被送出。三档模式 + ##delay:N 行内指令。 -->
 <script setup lang="ts">
 import { ref } from "vue";
-import { MyButton, MySection, MySelect, type SelectOption } from "myui";
+import { MyButton, MySelect, type SelectOption } from "myui";
 
 defineOptions({ name: "QuickCommandsSection" });
 
@@ -51,120 +51,72 @@ function onMsChange(v: unknown): void {
 </script>
 
 <template>
-  <MySection title="快捷命令">
-    <div class="manage-row">
-      <div class="manage-text">
-        <div class="manage-title">全局与服务器专属快捷命令</div>
-        <div class="manage-desc">定义可复用的命令片段，支持多行按顺序执行，终端中一键运行</div>
+  <section class="settings-block">
+    <h2 class="block-title">快捷命令库</h2>
+    <div class="field-row">
+      <span class="field-label">管理入口</span>
+      <div class="field-control manage-control">
+        <span class="field-hint">定义可复用的命令片段，支持多行按顺序执行，终端中一键运行。</span>
+        <MyButton variant="primary" size="small" @click="emit('open-manage')">管理</MyButton>
       </div>
-      <MyButton variant="primary" class="manage-btn" @click="emit('open-manage')">管理</MyButton>
     </div>
-  </MySection>
-
-  <div class="divider" />
+  </section>
 
   <!-- 行间延迟 -->
-  <MySection title="行间延迟">
-    <div class="delay-intro">
+  <section class="settings-block">
+    <h2 class="block-title">行间延迟</h2>
+    <p class="block-hint delay-intro">
       多行快捷命令逐行发送时的间隔策略。<b>智能等待</b>监听终端输出，等上一行输出静止后再发下一行（推荐，自动适配命令速度，能处理密码提示）；<b>固定延迟</b>每行固定等待；<b>关闭</b>一次性全部发出。
-      <br />
       需在某处精确等待时，可在命令里单独写一行 <code>##delay:800</code>（毫秒）或
       <code>##delay:1s</code>（秒），作为最小等待下限（与模式叠加生效）。
+    </p>
+    <div class="field-row">
+      <span class="field-label">等待模式</span>
+      <div class="field-control">
+        <MySelect
+          :model-value="qcMode"
+          :options="MODE_OPTIONS"
+          class="select-narrow"
+          @update:model-value="onModeChange"
+        />
+      </div>
     </div>
-    <div class="field">
-      <label class="field-label">等待模式</label>
-      <MySelect
-        :model-value="qcMode"
-        :options="MODE_OPTIONS"
-        class="select-narrow"
-        @update:model-value="onModeChange"
-      />
+    <div v-if="qcMode !== 'off'" class="field-row">
+      <span class="field-label">{{ qcMode === "idle" ? "静止判定时长" : "固定延迟时长" }}</span>
+      <div class="field-control">
+        <MySelect
+          :model-value="qcMs"
+          :options="MS_OPTIONS"
+          class="select-narrow"
+          @update:model-value="onMsChange"
+        />
+      </div>
     </div>
-    <div v-if="qcMode !== 'off'" class="field">
-      <label class="field-label">{{ qcMode === "idle" ? "静止判定时长" : "固定延迟时长" }}</label>
-      <MySelect
-        :model-value="qcMs"
-        :options="MS_OPTIONS"
-        class="select-narrow"
-        @update:model-value="onMsChange"
-      />
-    </div>
-    <div v-if="qcMode === 'idle'" class="idle-hint">
-      基于"输出静止"判定：对断续输出的命令（如 apt install 有较长停顿）可能略早发送下一条；可调大静止时长，或在该处用
+    <p v-if="qcMode === 'idle'" class="block-hint">
+      基于“输出静止”判定：对断续输出的命令（如 apt install 有较长停顿）可能略早发送下一条；可调大静止时长，或在该处用
       ##delay:N 兜底。
-    </div>
-  </MySection>
+    </p>
+  </section>
 </template>
 
 <style scoped>
-.manage-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.manage-control {
   gap: 12px;
-}
-
-.manage-text {
-  flex: 1;
-  min-width: 0;
-}
-
-.manage-title {
-  font-size: var(--fs-sm);
-  color: var(--text-primary);
-}
-
-.manage-desc {
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.manage-btn {
-  white-space: nowrap;
-}
-
-.divider {
-  height: 1px;
-  background: var(--border-subtle);
-  margin: 20px 0;
-}
-
-.field {
-  margin-bottom: 12px;
-}
-
-.field-label {
-  display: block;
-  font-size: var(--fs-xs);
-  color: var(--text-secondary);
-  margin-bottom: 6px;
-  font-weight: 500;
 }
 
 .select-narrow {
   max-width: 280px;
 }
 
-.idle-hint {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-top: 4px;
-  line-height: 1.5;
-}
-
 .delay-intro {
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
-  margin-bottom: 14px;
   line-height: 1.6;
 }
 
 .delay-intro code {
-  background: var(--bg-input);
   padding: 1px 5px;
   border-radius: 3px;
-  font-family: "Cascadia Code", "Fira Code", monospace;
+  background: var(--bg-input);
+  font-family: var(--font-mono);
   font-size: var(--fs-xs);
 }
 </style>

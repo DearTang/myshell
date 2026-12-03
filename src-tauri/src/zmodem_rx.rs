@@ -408,9 +408,7 @@ impl ZmodemReceiver {
     /// Peek the typenum of the first header without consuming it.
     fn peek_first_typenum(&self) -> Option<u8> {
         let mut start = self.scan_pos;
-        while start < self.buf.len()
-            && matches!(self.buf[start], XON | XOFF | 0x91 | 0x93)
-        {
+        while start < self.buf.len() && matches!(self.buf[start], XON | XOFF | 0x91 | 0x93) {
             start += 1;
         }
         let remaining = &self.buf[start..];
@@ -425,10 +423,7 @@ impl ZmodemReceiver {
     /// Returns (actions, Option<File>) — the caller owns the file handle and
     /// is responsible for all writes (e.g. on a background disk task). The
     /// receiver itself never touches the file, so it never blocks the reader.
-    pub fn accept_offer(
-        &mut self,
-        path: &Option<String>,
-    ) -> (RxActions, Option<std::fs::File>) {
+    pub fn accept_offer(&mut self, path: &Option<String>) -> (RxActions, Option<std::fs::File>) {
         let mut actions = RxActions::default();
         if self.state != RxState::WaitingAccept {
             return (actions, None);
@@ -463,9 +458,9 @@ impl ZmodemReceiver {
                         // folder dialog, so RootDir / Prefix / CurDir are the
                         // normal case, not an attack.
                         Component::ParentDir => {
-                            actions.events.push(RxEvent::Error(
-                                "拒绝含上级引用(..)的保存路径".to_string(),
-                            ));
+                            actions
+                                .events
+                                .push(RxEvent::Error("拒绝含上级引用(..)的保存路径".to_string()));
                             actions.send = self.build_hex_header(frame_type::ZSKIP, [0, 0, 0, 0]);
                             self.state = RxState::WaitingZfile;
                             return (actions, None);
@@ -496,8 +491,7 @@ impl ZmodemReceiver {
                             actions
                                 .events
                                 .push(RxEvent::Error(format!("拒绝写入: {}", e)));
-                            actions.send =
-                                self.build_hex_header(frame_type::ZSKIP, [0, 0, 0, 0]);
+                            actions.send = self.build_hex_header(frame_type::ZSKIP, [0, 0, 0, 0]);
                             self.state = RxState::WaitingZfile;
                             return (actions, None);
                         }
@@ -530,7 +524,9 @@ impl ZmodemReceiver {
                         (actions, Some(f))
                     }
                     Err(e) => {
-                        actions.events.push(RxEvent::Error(format!("无法创建文件: {}", e)));
+                        actions
+                            .events
+                            .push(RxEvent::Error(format!("无法创建文件: {}", e)));
                         // Skip this file on error.
                         actions.send = self.build_hex_header(frame_type::ZSKIP, [0, 0, 0, 0]);
                         self.state = RxState::WaitingZfile;
@@ -702,7 +698,14 @@ impl ZmodemReceiver {
                 }
             }
         }
-        Some((ParsedHeader { typenum, data, crc32: false }, consumed))
+        Some((
+            ParsedHeader {
+                typenum,
+                data,
+                crc32: false,
+            },
+            consumed,
+        ))
     }
 
     /// Binary16 header: ZDLE ZBIN <ZDLE-encoded: type + 4 data + 2 crc>
@@ -733,7 +736,14 @@ impl ZmodemReceiver {
         let typenum = decoded[0];
         let data = [decoded[1], decoded[2], decoded[3], decoded[4]];
         let consumed = raw_idx - pos;
-        Some((ParsedHeader { typenum, data, crc32: false }, consumed))
+        Some((
+            ParsedHeader {
+                typenum,
+                data,
+                crc32: false,
+            },
+            consumed,
+        ))
     }
 
     /// Binary32 header: ZDLE ZBIN32 <ZDLE-encoded: type + 4 data + 4 crc>
@@ -764,7 +774,14 @@ impl ZmodemReceiver {
         let typenum = decoded[0];
         let data = [decoded[1], decoded[2], decoded[3], decoded[4]];
         let consumed = raw_idx - pos;
-        Some((ParsedHeader { typenum, data, crc32: true }, consumed))
+        Some((
+            ParsedHeader {
+                typenum,
+                data,
+                crc32: true,
+            },
+            consumed,
+        ))
     }
 
     /// Handle a parsed header according to the current state. Returns true if
@@ -795,10 +812,7 @@ impl ZmodemReceiver {
                 log::warn!("[zmodem_rx] ZRQINIT detected — native download mode");
                 self.state = RxState::WaitingZfile;
                 // Send ZRINIT.
-                actions.send = self.build_hex_header(
-                    frame_type::ZRINIT,
-                    zrinit_data(),
-                );
+                actions.send = self.build_hex_header(frame_type::ZRINIT, zrinit_data());
             }
             // ZRINIT means remote is rz — upload. We should NOT be here;
             // caller checks direction and routes to JS path.
@@ -857,16 +871,20 @@ impl ZmodemReceiver {
                 // and end the session so the reader returns to Normal mode.
                 log::warn!("[zmodem_rx] ZABORT/ZFERR received in WaitingZfile");
                 self.cleanup_file();
-                actions
-                    .events
-                    .push(RxEvent::Error("远端中止了 ZMODEM 传输（收到 ZABORT/ZFERR 帧）".into()));
+                actions.events.push(RxEvent::Error(
+                    "远端中止了 ZMODEM 传输（收到 ZABORT/ZFERR 帧）".into(),
+                ));
                 true
             }
             _ => true,
         }
     }
 
-    fn handle_transferring_header(&mut self, header: ParsedHeader, actions: &mut RxActions) -> bool {
+    fn handle_transferring_header(
+        &mut self,
+        header: ParsedHeader,
+        actions: &mut RxActions,
+    ) -> bool {
         match header.typenum {
             frame_type::ZDATA => {
                 // ZDATA marks the start of a data stream. The data field
@@ -883,7 +901,9 @@ impl ZmodemReceiver {
                 self.in_zdata = false;
                 log::warn!(
                     "[zmodem_rx] ZEOF received: file {:?} complete ({} bytes, expected {})",
-                    self.current_filename, self.bytes_written, self.file_size
+                    self.current_filename,
+                    self.bytes_written,
+                    self.file_size
                 );
                 // Force a final progress event so the frontend shows 100%
                 // even for small files that never hit the 512KB threshold.
@@ -898,10 +918,7 @@ impl ZmodemReceiver {
                 self.cleanup_file();
                 // Send ZRINIT to accept the next file.
                 self.state = RxState::WaitingZfile;
-                actions.send = self.build_hex_header(
-                    frame_type::ZRINIT,
-                    zrinit_data(),
-                );
+                actions.send = self.build_hex_header(frame_type::ZRINIT, zrinit_data());
             }
             frame_type::ZFIN => {
                 self.in_zdata = false;
@@ -917,9 +934,9 @@ impl ZmodemReceiver {
                     total: self.file_size,
                 });
                 self.cleanup_file();
-                actions
-                    .events
-                    .push(RxEvent::Error("远端中止了 ZMODEM 传输（收到 ZABORT/ZFERR 帧）".into()));
+                actions.events.push(RxEvent::Error(
+                    "远端中止了 ZMODEM 传输（收到 ZABORT/ZFERR 帧）".into(),
+                ));
             }
             _ => {}
         }
@@ -1016,12 +1033,10 @@ impl ZmodemReceiver {
                     //   appended to the file. Treat it as a frame end here too.
                     if marker == subpkt_end::ZCRCE || marker == subpkt_end::ZCRCW {
                         if marker == subpkt_end::ZCRCW {
-                            actions.send.extend_from_slice(
-                                &self.build_hex_header(
-                                    frame_type::ZACK,
-                                    offset_bytes(self.bytes_written),
-                                ),
-                            );
+                            actions.send.extend_from_slice(&self.build_hex_header(
+                                frame_type::ZACK,
+                                offset_bytes(self.bytes_written),
+                            ));
                         }
                         self.in_zdata = false;
                         return true; // back to header-parsing mode
@@ -1033,8 +1048,10 @@ impl ZmodemReceiver {
                         // arrived, so it either re-sent the whole window or
                         // stalled; the counter was in scope and unused.
                         actions.send.extend_from_slice(
-                            &self
-                                .build_hex_header(frame_type::ZACK, offset_bytes(self.bytes_written)),
+                            &self.build_hex_header(
+                                frame_type::ZACK,
+                                offset_bytes(self.bytes_written),
+                            ),
                         );
                     }
                     continue;
@@ -1327,7 +1344,10 @@ mod tests {
         assert!(rx.take_start_signal());
 
         let actions = rx.feed(&canit_burst());
-        assert!(actions.send.is_empty(), "no protocol reply to a dead sender");
+        assert!(
+            actions.send.is_empty(),
+            "no protocol reply to a dead sender"
+        );
         assert!(
             matches!(actions.events.last(), Some(RxEvent::Error(_))),
             "abort burst must surface as an Error event (→ session end), got {:?}",
@@ -1386,7 +1406,10 @@ mod tests {
         let mut rx = ZmodemReceiver::new();
         let _ = rx.feed(&hex_header(frame_type::ZRQINIT));
         let actions = rx.feed(&zfile_frame("t.txt", 4));
-        assert!(actions.events.iter().any(|e| matches!(e, RxEvent::Offer { .. })));
+        assert!(actions
+            .events
+            .iter()
+            .any(|e| matches!(e, RxEvent::Offer { .. })));
         // Save path in the system temp dir so accept_offer can create it.
         let save_path = std::env::temp_dir().join("zmodem_rx_test_escaped_zdle.bin");
         let (a2, file) = rx.accept_offer(&Some(save_path.to_string_lossy().to_string()));
@@ -1403,7 +1426,10 @@ mod tests {
         zdata.extend_from_slice(&[ZDLE, subpkt_end::ZCRCE, 0x00, 0x00, 0x00, 0x00]);
         let actions = rx.feed(&zdata);
         assert!(
-            !actions.events.iter().any(|e| matches!(e, RxEvent::Error(_))),
+            !actions
+                .events
+                .iter()
+                .any(|e| matches!(e, RxEvent::Error(_))),
             "healthy escaped stream must not trip the abort detector"
         );
         let pending = rx.take_pending_write();
@@ -1493,7 +1519,10 @@ mod tests {
         let _ = rx.feed(b"some verbose line\r\n");
         assert!(rx.noise_timeout(std::time::Duration::ZERO));
         let actions = rx.feed(&zfile_frame("ok.txt", 5));
-        assert!(actions.events.iter().any(|e| matches!(e, RxEvent::Offer { .. })));
+        assert!(actions
+            .events
+            .iter()
+            .any(|e| matches!(e, RxEvent::Offer { .. })));
         assert!(
             !rx.noise_timeout(std::time::Duration::from_secs(3600)),
             "a parsed frame must clear the noise tracker"

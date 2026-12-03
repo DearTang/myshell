@@ -3,11 +3,7 @@
 //   ② ui.sidebarCollapsed = true 时侧栏**完全隐藏**（不再是 44px 窄条）
 //   ③ 连接行「⋯」离侧栏右缘还剩多少
 //   ④ 版本页脚高度是否与底栏其余两条（CommandBar / ServerInfoPanel，均 36px）对齐
-import "element-plus/dist/index.css";
-import "element-plus/theme-chalk/dark/css-vars.css";
-import "myui/styles";
-import "myui/element-theme";
-import "./styles/app.css";
+import "./styles/index";
 
 import { createApp, defineComponent, h, nextTick, onMounted, ref } from "vue";
 import { ElLoading } from "element-plus";

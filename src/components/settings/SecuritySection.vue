@@ -1,7 +1,7 @@
 <!-- 安全 — 管理员权限 / 自动锁定 / 隐私 / 修改登录密码（旧 security 分区） -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { MyButton, MyIcon, MyInput, MySection, MySelect, MyToggle, confirmDialog, type SelectOption } from "myui";
+import { MyButton, MyIcon, MyInput, MySelect, MyToggle, confirmDialog, type SelectOption } from "myui";
 import {
   changeMasterPassword,
   getAppSettings,
@@ -146,214 +146,176 @@ async function handleChangePassword(): Promise<void> {
 
 <template>
   <!-- 管理员权限 -->
-  <MySection
-    title="管理员权限"
-    description="本地终端以 MyShell 自身的权限运行 shell。需要管理员权限执行命令（如安装软件、修改系统配置）时，以管理员身份重启 MyShell，之后所有本地连接即获得管理员权限。"
-  >
-    <div class="elevated-row">
-      <span class="elevated-chip" :class="{ yes: elevated }">
-        {{ elevated === null ? "检测中…" : elevated ? "✓ 已是管理员" : "当前：普通用户" }}
-      </span>
-      <MyButton
-        v-if="elevated === false"
-        variant="primary"
-        :disabled="restartBusy"
-        @click="handleRestartAdmin"
-      >
-        {{ restartBusy ? "启动中…" : "以管理员重启" }}
-      </MyButton>
+  <section class="settings-block">
+    <h2 class="block-title">管理员权限</h2>
+    <div class="field-row">
+      <span class="field-label">当前权限</span>
+      <div class="field-control">
+        <span class="elevated-chip" :class="{ yes: elevated }">
+          {{ elevated === null ? "检测中…" : elevated ? "✓ 已是管理员" : "当前：普通用户" }}
+        </span>
+        <MyButton
+          v-if="elevated === false"
+          variant="primary"
+          size="small"
+          :disabled="restartBusy"
+          @click="handleRestartAdmin"
+        >
+          {{ restartBusy ? "启动中…" : "以管理员重启" }}
+        </MyButton>
+      </div>
     </div>
-    <div v-if="elevated === false" class="elevated-warn">
+    <p class="block-hint">
+      本地终端以 MyShell 自身的权限运行 shell。需要管理员权限执行命令（如安装软件、修改系统配置）时，以管理员身份重启
+      MyShell，之后所有本地连接即获得管理员权限。
+    </p>
+    <p v-if="elevated === false" class="block-hint">
       重启将关闭当前所有终端会话；Windows 会弹出 UAC 确认，点击「是」后以管理员启动新实例。
-    </div>
-  </MySection>
-
-  <div class="divider" />
+    </p>
+  </section>
 
   <!-- 自动锁定 -->
-  <MySection
-    title="自动锁定"
-    description="无操作超过指定时间后自动锁定应用，需重新输入密码解锁。「不启用」则首次解锁后不再自动锁定（重启后恢复）。"
-  >
-    <div class="field">
-      <label class="field-label">空闲锁定时长</label>
-      <MySelect
-        :model-value="autoLockMinutes"
-        :options="AUTO_LOCK_OPTIONS"
-        class="select-narrow"
-        @update:model-value="onAutoLockChange"
-      />
+  <section class="settings-block">
+    <h2 class="block-title">自动锁定</h2>
+    <div class="field-row">
+      <span class="field-label">空闲锁定时长</span>
+      <div class="field-control">
+        <MySelect
+          :model-value="autoLockMinutes"
+          :options="AUTO_LOCK_OPTIONS"
+          class="select-narrow"
+          @update:model-value="onAutoLockChange"
+        />
+      </div>
     </div>
-  </MySection>
-
-  <div class="divider" />
+    <p class="block-hint">
+      无操作超过指定时间后自动锁定应用，需重新输入密码解锁。「不启用」则首次解锁后不再自动锁定（重启后恢复）。
+    </p>
+  </section>
 
   <!-- 隐私 — 后端强制的命令历史开关 -->
-  <MySection
-    title="隐私"
-    description="命令历史已始终加密存储（随保险库解锁）。开启下方开关后，后端将不再记录任何命令历史（已保存的历史保留，可按连接清空）。"
-  >
-    <div class="privacy-row">
-      <div>
-        <div class="privacy-title">不记录命令历史</div>
-        <div class="privacy-desc">适合执行含临时令牌、内联密码等敏感命令的场景。立即生效。</div>
-        <div v-if="historySettingError" class="privacy-desc" style="color: var(--el-color-danger)">
-          ⚠ 无法读取后端设置（{{ historySettingError }}），开关状态未知，已暂时禁用以免误导。
-        </div>
+  <section class="settings-block">
+    <h2 class="block-title">隐私</h2>
+    <div class="field-row">
+      <span class="field-label">不记录命令历史</span>
+      <div class="field-control privacy-control">
+        <MyToggle
+          :model-value="disableCommandHistory ?? false"
+          bare
+          label="不记录命令历史"
+          aria-label="不记录命令历史"
+          :disabled="!historySettingLoaded"
+          @update:model-value="onDisableHistoryChange"
+        />
+        <span class="field-hint">适合执行含临时令牌、内联密码等敏感命令的场景。立即生效。</span>
       </div>
-      <MyToggle
-        :model-value="disableCommandHistory ?? false"
-        :disabled="!historySettingLoaded"
-        @update:model-value="onDisableHistoryChange"
-      />
     </div>
-  </MySection>
-
-  <div class="divider" />
+    <p v-if="historySettingError" class="block-hint error-hint" role="alert">
+      ⚠ 无法读取后端设置（{{ historySettingError }}），开关状态未知，已暂时禁用以免误导。
+    </p>
+    <p class="block-hint">
+      命令历史已始终加密存储（随保险库解锁）。开启开关后，后端将不再记录任何命令历史（已保存的历史保留，可按连接清空）。
+    </p>
+  </section>
 
   <!-- 修改登录密码 -->
-  <MySection title="修改登录密码" description="修改密码后需要使用新密码解锁应用">
-    <div class="field">
-      <label class="field-label">原密码</label>
-      <MyInput
-        v-model="oldPass"
-        type="password"
-        placeholder="输入原密码"
-      />
+  <section class="settings-block">
+    <h2 class="block-title">修改登录密码</h2>
+    <div class="field-row">
+      <span class="field-label">原密码</span>
+      <div class="field-control">
+        <MyInput v-model="oldPass" type="password" placeholder="输入原密码" />
+      </div>
     </div>
-
-    <div class="field">
-      <label class="field-label">新密码</label>
-      <MyInput
-        v-model="newPass"
-        type="password"
-        placeholder="至少 6 个字符"
-      />
-      <div v-if="newPass.length > 0" class="strength">
-        <div class="strength-track">
-          <div
-            class="strength-fill"
-            :style="{ width: hint.width, background: hint.color }"
-          />
+    <div class="field-row">
+      <span class="field-label">新密码</span>
+      <div class="field-control">
+        <MyInput v-model="newPass" type="password" placeholder="至少 6 个字符" />
+      </div>
+    </div>
+    <div v-if="newPass.length > 0" class="field-row">
+      <span class="field-label" />
+      <div class="field-control">
+        <div class="strength">
+          <div class="strength-track">
+            <div class="strength-fill" :style="{ width: hint.width, background: hint.color }" />
+          </div>
+          <div class="strength-label" :style="{ color: hint.color }">强度：{{ hint.label }}</div>
         </div>
-        <div class="strength-label" :style="{ color: hint.color }">强度：{{ hint.label }}</div>
+      </div>
+    </div>
+    <div class="field-row">
+      <span class="field-label">确认新密码</span>
+      <div class="field-control">
+        <MyInput
+          v-model="confirmPass"
+          type="password"
+          placeholder="再次输入新密码"
+          :error="mismatch ? '两次输入不一致' : ''"
+        />
       </div>
     </div>
 
-    <div class="field">
-      <label class="field-label">确认新密码</label>
-      <MyInput
-        v-model="confirmPass"
-        type="password"
-        placeholder="再次输入新密码"
-        :error="mismatch ? '两次输入不一致' : ''"
-      />
-    </div>
-
-    <div v-if="passwordErr" class="msg-box error">
+    <div v-if="passwordErr" class="msg-box error" role="alert">
       <MyIcon :size="14" name="CircleClose" />
       {{ passwordErr }}
     </div>
-    <div v-if="passwordSuccess" class="msg-box success">
+    <div v-if="passwordSuccess" class="msg-box success" role="status">
       <MyIcon :size="14" name="CircleCheck" />
       密码修改成功
     </div>
 
-    <MyButton
-      variant="primary"
-      class="change-btn"
-      :disabled="!canChangePassword"
-      @click="handleChangePassword"
-    >
-      {{ passwordBusy ? "处理中..." : "修改密码" }}
-    </MyButton>
-  </MySection>
+    <div class="field-row">
+      <span class="field-label" />
+      <div class="field-control">
+        <MyButton variant="primary" :loading="passwordBusy" :disabled="!canChangePassword" @click="handleChangePassword">
+          {{ passwordBusy ? "处理中..." : "修改密码" }}
+        </MyButton>
+      </div>
+    </div>
+    <p class="block-hint">修改密码后需要使用新密码解锁应用。</p>
+  </section>
 </template>
 
 <style scoped>
-.elevated-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
 .elevated-chip {
+  padding: 5px 12px;
+  border: 1px solid var(--border-base);
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
   font-size: var(--fs-xs);
   font-weight: 600;
-  padding: 5px 12px;
-  border-radius: var(--radius-full);
-  background: var(--bg-surface);
   color: var(--text-tertiary);
-  border: 1px solid var(--border-default);
 }
 
 .elevated-chip.yes {
-  background: var(--bg-surface-hover);
+  background: var(--bg-elevated);
   color: var(--success);
   border-color: var(--success);
-}
-
-.elevated-warn {
-  margin-top: 10px;
-  padding: 8px 12px;
-  font-size: var(--fs-2xs);
-  color: var(--warning);
-  background: var(--warning-muted);
-  border: 1px solid var(--warning);
-  border-radius: var(--radius-md);
-  line-height: 1.5;
-}
-
-.divider {
-  height: 1px;
-  background: var(--border-subtle);
-  margin: 20px 0;
-}
-
-.field {
-  margin-bottom: 12px;
-}
-
-.field-label {
-  display: block;
-  font-size: var(--fs-xs);
-  color: var(--text-secondary);
-  margin-bottom: 6px;
-  font-weight: 500;
 }
 
 .select-narrow {
   max-width: 240px;
 }
 
-.privacy-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.privacy-control {
   gap: 12px;
 }
 
-.privacy-title {
-  font-size: var(--fs-sm);
-  color: var(--text-primary);
-}
-
-.privacy-desc {
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
-  margin-top: 2px;
+.error-hint {
+  color: var(--error);
 }
 
 .strength {
-  margin-top: 8px;
+  width: 260px;
+  max-width: 100%;
 }
 
 .strength-track {
   height: 4px;
-  background: var(--bg-surface);
-  border-radius: var(--radius-full);
   overflow: hidden;
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
 }
 
 .strength-fill {
@@ -364,17 +326,18 @@ async function handleChangePassword(): Promise<void> {
 
 .strength-label {
   margin-top: 4px;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
 }
 
 .msg-box {
-  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  overflow-wrap: anywhere;
+  gap: 8px;
+  margin: 0 0 12px 136px;
   padding: 10px 14px;
   border-radius: var(--radius-md);
   font-size: var(--fs-xs);
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .msg-box.error {
@@ -387,10 +350,5 @@ async function handleChangePassword(): Promise<void> {
   background: var(--success-muted);
   border: 1px solid var(--success);
   color: var(--success);
-}
-
-.change-btn {
-  margin-top: 8px;
-  width: 100%;
 }
 </style>

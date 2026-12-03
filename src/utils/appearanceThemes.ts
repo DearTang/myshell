@@ -49,7 +49,7 @@ export interface AppearanceSources {
     bgImage: BackgroundImageConfig;
   };
   ui: {
-    themeChoice: "dark" | "light";
+    isDark: boolean;
     uiFontPx: number;
     motionEnabled: boolean;
   };
@@ -100,7 +100,7 @@ function normalizeBackground(raw: unknown): BackgroundImageConfig {
 }
 
 /** 归一一条快照：所有字段夹回合法区间，类型不对回落设计默认值
- *  （暗色 / 当前预设不强制 / 青绿 180 / 0 / 0.55 / 14px / 动效开 / glow）。
+ *  （暗色 / 当前预设不强制 / 青绿 180 / 0 / 0.5 / 14px / 动效开 / glow）。
  *  uiSolidity 默认 0 与 store 一致（阶段 212 把界面实心度默认归零对齐
  *  外部参考实现）；这里若留旧的 0.25，一条缺该字段的旧快照会被恢复成
  *  「比默认更实」，与「恢复默认外观」的语义相悖。 */
@@ -111,7 +111,7 @@ export function normalizeAppearanceValues(raw: unknown): AppearanceValues {
     paletteId: typeof source.paletteId === "string" ? source.paletteId : "carbon",
     accentHue: clampNumber(source.accentHue, 180, 0, 360),
     uiSolidity: clampNumber(source.uiSolidity, 0, 0, 1),
-    popupSolidity: clampNumber(source.popupSolidity, 0.55, 0, 1),
+    popupSolidity: clampNumber(source.popupSolidity, 0.5, 0, 1),
     uiFontPx: clampNumber(source.uiFontPx, 14, 12, 18),
     motionEnabled: typeof source.motionEnabled === "boolean" ? source.motionEnabled : true,
     background: normalizeBackground(source.background),
@@ -121,7 +121,7 @@ export function normalizeAppearanceValues(raw: unknown): AppearanceValues {
 /** 从两个 store 读当前外观值。 */
 export function readAppearanceValues(sources: AppearanceSources): AppearanceValues {
   return normalizeAppearanceValues({
-    isDark: sources.ui.themeChoice === "dark",
+    isDark: sources.ui.isDark,
     paletteId: sources.appearance.paletteId,
     accentHue: sources.appearance.accentHue,
     uiSolidity: sources.appearance.uiSolidity,

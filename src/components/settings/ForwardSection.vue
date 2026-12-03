@@ -7,7 +7,7 @@
      隧道必须比配置它的那个标签活得更久，共享会话会让关掉标签静默杀死隧道。 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { MyButton, MyIcon, MySection, confirmDialog, toast } from "myui";
+import { MyButton, MyIcon, MyInput, MyNumberField, MySelect, confirmDialog, toast, type SelectOption } from "myui";
 import {
   forwardDeleteRule,
   forwardListRules,
@@ -19,6 +19,7 @@ import {
   type ForwardRule,
 } from "@/api";
 import { connectionsStore } from "@/store/connections";
+import { formatBytes } from "@/utils/format";
 
 defineOptions({ name: "ForwardSection" });
 
@@ -94,9 +95,26 @@ function openEdit(rule: ForwardRule): void {
   showForm.value = true;
 }
 
-function portNum(v: string): number {
-  const n = Number(v);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
+const CONNECTION_OPTIONS = computed<SelectOption[]>(() =>
+  connectionsStore.connections.map((c) => ({
+    label: `${c.name}（${c.host}）`,
+    value: c.id,
+  })),
+);
+
+const DIRECTION_OPTIONS: SelectOption[] = [
+  { label: "本地转发（-L）远端服务映射到本机", value: "local" },
+  { label: "远程转发（-R）本机服务暴露给远端", value: "remote" },
+];
+
+function bindPortError(): string {
+  const value = form.value.bindPort;
+  return value < 1 || value > 65535 ? "监听端口需在 1–65535 之间" : "";
+}
+
+function targetPortError(): string {
+  const value = form.value.targetPort;
+  return value < 1 || value > 65535 ? "目标端口需在 1–65535 之间" : "";
 }
 
 async function save(): Promise<void> {
@@ -195,13 +213,6 @@ async function stop(rule: ForwardRule): Promise<void> {
   }
 }
 
-function fmtBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
 /** 运行时显示用的实际端口：规则里写的端口为 0（让系统挑）时，隧道起来后
     才知道落在哪 —— 但 TunnelStatus 只带 ruleId 不带端口，所以这里只能显示
     「随机」占位，由 start() 的 toast 告知真实端口。 */
@@ -212,23 +223,23 @@ function displayPort(rule: ForwardRule): string {
 </script>
 
 <template>
-  <MySection
-    title="端口转发"
-    description="通过 SSH 隧道把远端服务映射到本机（本地转发），或把本机服务暴露给远端（远程转发）。规则保存在本地数据库中，凭据仍由对应连接保管。"
-  >
-    <template #actions>
+  <section class="settings-block">
+    <div class="block-head">
+      <h2 class="block-title">转发规则</h2>
       <MyButton size="small" variant="primary" @click="openNew">
         <MyIcon :size="13" name="Plus" />
         新建规则
       </MyButton>
-    </template>
-
-    <div class="fwd-hint">
-      隧道启动时后端会为该规则单独建立一条 SSH 连接，因此关闭配置它的终端标签不会影响隧道。应用重启后规则保持停止状态——需要时手动启动，避免每次开机都静默开放端口。
     </div>
 
+    <p class="block-hint">
+      通过 SSH 隧道把远端服务映射到本机（本地转发），或把本机服务暴露给远端（远程转发）。规则保存在本地数据库中，凭据仍由对应连接保管。
+      隧道启动时后端会为该规则单独建立一条 SSH 连接，因此关闭配置它的终端标签不会影响隧道。应用重启后规则保持停止状态——需要时手动启动，避免每次开机都静默开放端口。
+    </p>
+
     <!-- 规则表 -->
-    <div v-if="rules.length === 0" class="fwd-empty">暂无端口转发规则</div>
+    <div v-if="loading" class="fwd-empty" role="status" aria-live="polite">正在加载转发规则…</div>
+    <div v-else-if="rules.length === 0" class="fwd-empty">暂无端口转发规则</div>
     <table v-else class="fwd-table">
       <thead>
         <tr>
@@ -254,15 +265,15 @@ function displayPort(rule: ForwardRule): string {
           <td class="mono">{{ r.bindHost }}:{{ displayPort(r) }}</td>
           <td class="mono">{{ r.targetHost }}:{{ r.targetPort }}</td>
           <td>
-            <span v-if="r.tunnel" class="state-tag" :class="r.tunnel.state">
+            <span v-if="r.tunnel" class="state-tag" :class="r.tunnel.state" :role="r.tunnel.state === 'error' ? 'alert' : undefined">
               {{ r.tunnel.state === "error" ? "错误" : "运行中" }}
             </span>
             <span v-else class="state-tag idle">已停止</span>
             <div v-if="r.tunnel && r.tunnel.state !== 'error'" class="cell-sub">
-              ↑{{ fmtBytes(r.tunnel.bytesOut) }} ↓{{ fmtBytes(r.tunnel.bytesIn) }}
+              ↑{{ formatBytes(r.tunnel.bytesOut) }} ↓{{ formatBytes(r.tunnel.bytesIn) }}
               <span v-if="r.tunnel.connections">· {{ r.tunnel.connections }} 连接</span>
             </div>
-            <div v-else-if="r.tunnel && r.tunnel.error" class="cell-sub err">{{ r.tunnel.error }}</div>
+            <div v-else-if="r.tunnel && r.tunnel.error" class="cell-sub err" role="alert">{{ r.tunnel.error }}</div>
           </td>
           <td class="ops">
             <MyButton
@@ -296,51 +307,54 @@ function displayPort(rule: ForwardRule): string {
       <div class="form-grid">
         <label class="field">
           <span class="field-label">名称</span>
-          <input v-model="form.name" class="input" placeholder="例如：数据库隧道" />
+          <MyInput v-model="form.name" placeholder="例如：数据库隧道" />
         </label>
         <label class="field">
           <span class="field-label">使用连接</span>
-          <select v-model="form.connectionId" class="input">
-            <option v-for="c in connectionsStore.connections" :key="c.id" :value="c.id">
-              {{ c.name }}（{{ c.host }}）
-            </option>
-          </select>
+          <MySelect
+            v-model="form.connectionId"
+            :options="CONNECTION_OPTIONS"
+            placeholder="选择连接"
+          />
         </label>
         <label class="field">
           <span class="field-label">方向</span>
-          <select v-model="form.direction" class="input">
-            <option value="local">本地转发（-L）远端服务映射到本机</option>
-            <option value="remote">远程转发（-R）本机服务暴露给远端</option>
-          </select>
+          <MySelect
+            v-model="form.direction"
+            :options="DIRECTION_OPTIONS"
+            :clearable="false"
+          />
         </label>
         <label class="field">
           <span class="field-label">监听地址</span>
-          <input v-model="form.bindHost" class="input" placeholder="127.0.0.1" />
+          <MyInput v-model="form.bindHost" placeholder="127.0.0.1" />
         </label>
         <label class="field">
           <span class="field-label">监听端口</span>
-          <input
-            :value="form.bindPort"
-            class="input"
-            type="number"
-            min="1"
-            max="65535"
-            @input="form.bindPort = portNum(($event.target as HTMLInputElement).value)"
+          <MyNumberField
+            :model-value="form.bindPort"
+            :min="1"
+            :max="65535"
+            :precision="0"
+            :error="bindPortError()"
+            placeholder="1–65535"
+            @update:model-value="form.bindPort = $event ?? 0"
           />
         </label>
         <label class="field">
           <span class="field-label">目标主机</span>
-          <input v-model="form.targetHost" class="input" placeholder="127.0.0.1" />
+          <MyInput v-model="form.targetHost" placeholder="127.0.0.1" />
         </label>
         <label class="field">
           <span class="field-label">目标端口</span>
-          <input
-            :value="form.targetPort"
-            class="input"
-            type="number"
-            min="1"
-            max="65535"
-            @input="form.targetPort = portNum(($event.target as HTMLInputElement).value)"
+          <MyNumberField
+            :model-value="form.targetPort"
+            :min="1"
+            :max="65535"
+            :precision="0"
+            :error="targetPortError()"
+            placeholder="1–65535"
+            @update:model-value="form.targetPort = $event ?? 0"
           />
         </label>
       </div>
@@ -355,36 +369,40 @@ function displayPort(rule: ForwardRule): string {
         <MyButton size="small" @click="showForm = false">取消</MyButton>
       </div>
     </div>
-  </MySection>
+  </section>
 </template>
 
 <style scoped>
-.fwd-hint {
-  font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
-  line-height: 1.6;
-  margin-bottom: 12px;
+.block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
 }
 
 .fwd-empty {
+  padding: 24px 0;
   font-size: var(--fs-xs);
   color: var(--text-tertiary);
-  padding: 24px 0;
   text-align: center;
 }
 
 .fwd-table {
+  display: block;
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
 }
 
 .fwd-table th {
-  text-align: left;
-  font-weight: 500;
-  color: var(--text-secondary);
   padding: 6px 8px;
   border-bottom: 1px solid var(--border-subtle);
+  font-weight: 500;
+  color: var(--text-secondary);
+  text-align: left;
   white-space: nowrap;
 }
 
@@ -400,21 +418,22 @@ function displayPort(rule: ForwardRule): string {
 }
 
 .cell-sub {
-  font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
-  margin-top: 2px;
+  margin-top: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .cell-sub.missing {
-  color: var(--warning, #d97706);
+  color: var(--warning);
 }
 
 .cell-sub.err {
-  color: var(--danger, #dc2626);
+  color: var(--danger);
 }
 
 .mono {
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--font-mono);
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -423,41 +442,41 @@ function displayPort(rule: ForwardRule): string {
   display: inline-block;
   padding: 1px 6px;
   border-radius: var(--radius-sm);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   white-space: nowrap;
 }
 
 .dir-tag.local {
-  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
-  color: var(--accent-primary);
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 
 .dir-tag.remote {
-  background: color-mix(in srgb, var(--success, #16a34a) 14%, transparent);
-  color: var(--success, #16a34a);
+  background: var(--success-muted);
+  color: var(--success);
 }
 
 .state-tag {
   display: inline-block;
   padding: 1px 6px;
   border-radius: var(--radius-sm);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
 }
 
 .state-tag.listening,
 .state-tag.forwarding {
-  background: color-mix(in srgb, var(--success, #16a34a) 14%, transparent);
-  color: var(--success, #16a34a);
+  background: var(--success-muted);
+  color: var(--success);
 }
 
 .state-tag.error {
-  background: color-mix(in srgb, var(--danger, #dc2626) 14%, transparent);
-  color: var(--danger, #dc2626);
+  background: var(--error-muted);
+  color: var(--danger);
 }
 
 .state-tag.idle {
-  background: var(--bg-subtle, rgba(127, 127, 127, 0.12));
-  color: var(--text-tertiary);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
 }
 
 .ops {
@@ -467,18 +486,20 @@ function displayPort(rule: ForwardRule): string {
 }
 
 .fwd-form {
+  min-width: 0;
   margin-top: 16px;
-  padding: 14px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-elevated);
+  padding: 16px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  background: var(--glass-bg);
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 
 .form-title {
+  margin-bottom: 12px;
   font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--text-primary);
-  margin-bottom: 12px;
 }
 
 .form-grid {
@@ -495,29 +516,14 @@ function displayPort(rule: ForwardRule): string {
 }
 
 .field-label {
-  font-size: var(--fs-2xs);
-  color: var(--text-secondary);
-}
-
-.input {
-  height: 30px;
-  padding: 0 8px;
   font-size: var(--fs-xs);
-  color: var(--text-primary);
-  background: var(--bg-base);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-}
-
-.input:focus {
-  outline: none;
-  border-color: var(--accent-primary);
+  color: var(--text-secondary);
 }
 
 .form-hint {
   margin-top: 10px;
-  font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
   line-height: 1.6;
 }
 

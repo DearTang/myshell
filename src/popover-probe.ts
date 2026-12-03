@@ -1,11 +1,7 @@
 // 几何探针：在纯浏览器里复现 CommandBar 的 MyPopover 浮层，量出 popper 与面板
 // 的真实 rect，定位「浮层溢出窗口右缘」的成因。与 CommandBar 使用完全相同的
 // CSS 层叠（EP base → EP 暗色变量 → myui 令牌 → myui element-theme → app.css）。
-import "element-plus/dist/index.css";
-import "element-plus/theme-chalk/dark/css-vars.css";
-import "myui/styles";
-import "myui/element-theme";
-import "./styles/app.css";
+import "./styles/index";
 
 import { createApp, defineComponent, h, nextTick, onMounted, ref } from "vue";
 import { MyButton, MyIcon, MyPopover } from "myui";

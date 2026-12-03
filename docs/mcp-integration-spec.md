@@ -113,9 +113,11 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 |---|---|---|---|
 | 客户端接收超时 | 30–60s（**由你的客户端设定**） | `Request timeout ... stage: receive` | 远端命令可能仍在运行。改用 `ssh_run` |
 | SSH 握手超时 | ~10s | `连接超时（10s 无响应）` | 网络/端口/服务问题；先 `test_connection` |
-| 命令超时 | 60s 默认，最大 3600 | 结果含 `timed_out: true` | 远端进程**未被杀死**，见下 |
+| 命令超时 | `ssh_exec` 默认 60s，最大 3600；`ssh_run` 见下 | `ssh_exec` 超时返回 `task_id`，结果含 `timed_out: true`；`ssh_run` 可继续查任务 | 远端进程**未被杀死**，见下 |
 
-**命令超时时远端进程仍在运行**——返回里会带 `possible_remote_still_running: true`。此时不要盲目重试（会叠加第二份），应当：轮询它重定向到的日志文件，或用 `ssh_run` + `ssh_cancel`。
+`ssh_exec` 超时不是命令终止：返回 `task_id` 后，先用 `ssh_status(task_id)` 查询，必要时用 `ssh_wait(task_id, timeout)` 等待。**`ssh_wait` 超时只结束本次等待，不杀任务**。`possible_remote_still_running: true` 表示无法排除远端仍在运行，此时不要盲目重试（会叠加第二份），也不要仅因查询超时就重新执行；确需终止才用 `ssh_cancel`。
+
+`ssh_run` 另支持 `max_runtime_secs`（最长运行时间）与 `idle_timeout_secs`（无输出多久判为空闲超时）。到达上限对应任务终态 `timed_out`，不代表已经完成清理远端进程。
 
 适配层的接收超时应当 **大于** 它传给 `ssh_exec` 的 `timeout`，否则你会在服务端返回前先放弃。
 
@@ -147,11 +149,39 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 
 ---
 
-## 五、并发与串行
+## 五、并发、串行与任务状态
 
 - 同一连接的终端**一次只能跑一条命令**；第二条 `ssh_exec` 返回 `busy`（含等待时间），**命令未发出，可安全重试**。
-- **不同连接完全并行**；`ssh_status` / `ssh_cancel` 等状态查询不受阻塞影响（阶段 185 起服务端并发处理工具调用）。
-- **多台机器同一条命令用 `ssh_exec_many`**，不要循环发多个 `ssh_exec`——循环的每一次迭代都要花掉一次工具调用，而调用方的单次预算是有限的（实测约 6 秒即被切断的客户端，跑 52 台要 150 次往返）。
+- **不同连接完全并行**；`ssh_status` / `ssh_wait` / `ssh_cancel` 等状态查询不受阻塞影响。
+- **多台机器逐机命令用 `ssh_exec_many`**，不要循环发多个 `ssh_exec`。
+
+### 任务状态与输出元数据
+
+`ssh_status(task_id)` 返回任务快照；每次响应都带 `next_cursor`，后续调用把 `next_cursor` 作为 `cursor` 传入即可增量读取。省略 `cursor` 时返回当前保留的输出；重复使用同一 cursor 不会重复消费旧输出。`ssh_wait(task_id, timeout)` 阻塞等待状态变化或超时；等待超时不是任务超时，更不会杀任务。
+
+任务 `status` 只有七态：
+
+| status | 含义 | 处理 |
+|---|---|---|
+| `running` | 仍在执行 | 继续 `ssh_wait` 或带 cursor 查询 |
+| `confirming` | 等待用户确认 | 提示用户查看 MyShell；不要重复发起 |
+| `succeeded` | 已成功结束 | 检查退出码与完整输出后继续 |
+| `failed` | 已失败结束 | 看 `error` / `error_kind`，非幂等操作先确认 |
+| `cancelled` | 已确认取消 | 不自动重试 |
+| `timed_out` | 任务运行/空闲上限已到 | 先查状态与输出；可能仍有远端进程 |
+| `unknown` | 状态无法确认 | 不当成功；结合 `possible_remote_still_running` 判断 |
+
+任务结果包含完整输出元数据：
+
+- `truncated`：内联输出是否被截断；`total_bytes`、`stdout_bytes`、`stderr_bytes` 给出完整输出的总字节数与分流字节数。
+- `output_file`：完整输出落地文件路径；内联被截断时读取它，不要只凭摘要判断。
+- `exit_code`：退出码；未知为 `null`。
+- `timed_out`：是否因运行/空闲上限结束。
+- `possible_remote_still_running`：是否仍可能存在远端进程；为 `true` 时重试或重发非幂等命令前必须确认。
+
+### 终止请求：`ssh_cancel`
+
+`ssh_cancel(task_id)` 对 **SSH 命令任务与 ZMODEM 传输任务**统一发出终止请求。返回表示请求已被受理，**不等同于远端进程或传输已经退出**；随后用 `ssh_status` 查询终态。`possible_remote_still_running: true` 时尤其不能把取消请求当成“已安全重跑”的证明。
 
 ---
 
@@ -165,7 +195,10 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 | `ipc_responsive` | GUI 是否应答 localhost IPC 桥（活着但挂起的 GUI 为 false） |
 | `vault_state` | `unlocked` / `locked` / `not_initialized` / `gui_unavailable` / `ipc_unresponsive` |
 | `attachment_dir_configured` / `attachment_dir` | 截图与批量结果的落地目录；未配置时这两个工具会失败 |
-| `mcp_version` / `mcp_log_dir` | 版本号与日志目录（报障时给 `mcp-error-<日期>.log`） |
+| `mcp_version` / `mcp_log_dir` | MCP 版本号与日志目录（报障时给 `mcp-error-<日期>.log`） |
+| `gui_version` / `versions_match` | GUI 版本与 GUI/MCP 版本是否一致；版本不一致时按结果升级或重装匹配组件 |
+| `error_log_path` | 错误日志路径，报障时直接提供 |
+| `detailed` / `error` | 详细诊断信息与探针错误；预检不 ready 时先看这里 |
 | `ready` / `next_action` | 一句话结论与下一步 |
 
 **不要**在收到 `vault_locked` 后把它当第一反应——门禁的调用内 20 秒等待已经覆盖了短场景，先重试**同一个**工具；只有重试仍以同样方式失败时，才转 `vault_status` 轮询。
@@ -180,15 +213,20 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 
 ```jsonc
 { "name": "ssh_exec_many",
-  "arguments": { "connections": ["/production/node-01", "node-02", "node-03"],
-                 "command_b64": "<base64 命令>" } }
+  "arguments": { "targets": [
+                   { "connection": "/production/node-01", "command_b64": "<base64 命令一>" },
+                   { "connection": "node-02", "command_b64": "<base64 命令二>" }
+                 ],
+                 "max_concurrency": 4,
+                 "format": "json" } }
 ```
 
-- **每台一个独立 SSH exec 通道**（等价 `ssh host 'cmd'`），全部并行——没有共享 shell，没有跨主机状态，也不保证顺序。
-- **一次确认覆盖整批**，对话框列出全部目标主机。52 个对话框会让这个工具不可用；代价是用户必须读那串主机列表。
-- `timeout` 是**每台**的秒数，不是整批的——各台并行，整批耗时约等于最慢那台。
-- 每台的完整输出写入 `<附件目录>/myshell-batch/<批次id>/<连接名>.log`（含表头：连接、命令、stdout、stderr）。**读这些文件**，不要只信内联摘要。
-- `summary` = `{total, ok, failed, duration_ms}`，每个连接一条 `{connection, ok, exit_code, bytes, error_kind, log}`。
+- `targets` 逐机给出 `connection` 与命令，不同目标可以执行不同命令；命令同样优先用 `command_b64`。
+- `max_concurrency` 控制整批并发，**默认 4**，不要默认全量并发压垮目标机。
+- **一次确认覆盖整批**，对话框列出全部目标及命令。
+- `timeout` 是**每台**的秒数；`retry_failed_only: true` 配合返回的 `batch_id`，只重跑该批失败目标，不重跑已成功目标。
+- `format` 支持 `json` / `csv`；每台的完整输出写入 `<附件目录>/myshell-batch/<batch_id>/<连接名>.log`。**读这些文件**，不要只信内联摘要。
+- `summary` = `{total, ok, failed, duration_ms}`，每个目标一条 `{connection, ok, exit_code, bytes, error_kind, log}`。
 
 **部分失败是正常结果**：一台连不上不会中止其他主机。上报成功前先看 `summary.failed` 与每台的 `error_kind`。
 
@@ -198,7 +236,16 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 
 ---
 
-## 五之四、SFTP 不可用时怎么办
+## 五之四、传输预检与 SFTP 上传
+
+`transfer_preflight` 用于上传/下载前检查目标连接、本地文件与远端目录等条件，先处理缺文件、目录不存在或通道不可用等问题，再发起真正传输。
+
+`sftp_upload` 支持两种目标参数：
+
+- `remote_dir` + `remote_name`：目录与文件名分开传；也兼容旧的单一 `remote_path`。
+- 目标文件已存在时，覆盖需要人工确认；用户拒绝就停止，不能换 ZMODEM 或其他路径绕过。
+
+## 五之五、SFTP 不可用时怎么办
 
 `sftp_*` 与 `ssh_write_text` 每次调用都新开 SFTP 子系统通道，并对**超时形态**的握手失败自动重试一次。判据只看超时：权限拒绝、子系统不存在这类确定性失败不重试（重试只会把同样的答案晚一倍时间送回）。
 
@@ -209,7 +256,7 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 
 ---
 
-## 五之五、GUI 崩溃与 TERM
+## 五之六、GUI 崩溃与 TERM
 
 **IPC 连接被拒绝**时，错误是「MyShell GUI 已退出或崩溃」+ `error_kind: connect_failed`，不再是裸的 `os error 10061`。端口文件陈旧时工具会自动重启 GUI；持续失败才让用户手动打开。活着但不应答的 GUI 报 `ipc_unresponsive`，**绝不**启动第二个实例（会撞单实例守卫）。
 
@@ -224,9 +271,26 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 - `delivered: true`（出现在失败结果上）表示命令**已经写进 SSH 通道**，远端可能已经执行了它或它的一部分。非幂等命令（`rm`、`kill`、写文件）重试前必须先确认，不要盲目重发。
 - `interrupted: true` 表示退出码呈 `128+信号` 形态（Ctrl-C = 130）。它不是「干净地没有输出」，别当成成功。
 - `completed: false`（仅 `gui` 通道）表示 shell 的完成标记始终没回来——命令可能还在跑，此时 `exit_code` 为 `null`，是「未知」而不是 0。
-- `truncated: true` 表示输出被 `MCP_SSH_MAX_OUTPUT_BYTES`（默认 4 MiB）截断，请改为重定向到文件再取。
+- `truncated: true` 表示内联输出被截断；按 `total_bytes` / `stdout_bytes` / `stderr_bytes` 判断完整规模，从 `output_file` 读取完整输出。
+- `screenshot_terminal(return_image: true)` 在保存截图文件的同时返回图片内容，适合需要直接查看画面的调用方。
 - **确认门不可绕过**：`ssh_exec` / `ssh_run` 按白名单/黑名单决定是否弹确认框；文件类工具（`sftp_upload` / `sftp_remove` / `sftp_rename` / `upload_project` / `download_project` / `zmodem_upload`）**一律**弹框。不要设计「让 agent 声明已获授权从而跳过」的参数——那是设计前提，不是缺陷。
 - 日志：基础轨 `mcp-<日期>.log`，错误轨 `mcp-error-<日期>.log`（同目录，保留 7 天）。报障只需后者。
+
+---
+
+## 六之二、场景选型与失败恢复
+
+| 场景 | 先用 | 失败/超时后 |
+|---|---|---|
+| 短命令、需要旁观 | `ssh_exec`（默认 `gui`） | 超时拿 `task_id` → `ssh_status` → 需要时 `ssh_wait`，不要直接重发 |
+| 长命令、安装、构建 | `ssh_run` + 合理的 `max_runtime_secs` / `idle_timeout_secs` | 查七态与完整输出；确认终止才 `ssh_cancel`，再查终态 |
+| 多台逐机执行 | `ssh_exec_many` + `targets` + `max_concurrency`（默认 4） | 看 `summary.failed`；用 `batch_id` + `retry_failed_only` 只补失败目标 |
+| 上传/下载 | `transfer_preflight` → 指定协议的工具 | 修正预检问题后再传；明确指定 SFTP 时不要先试 ZMODEM |
+| SFTP 覆盖文件 | `sftp_upload` + `remote_dir` / `remote_name`（或兼容 `remote_path`） | 等待人工确认；用户拒绝是硬停止，不换通道绕过 |
+| SFTP 不可用、用户允许换通道 | `zmodem_upload` / `zmodem_download` | 技术失败按 `error_kind` 处理；SFTP 是指定通道时不得擅自切换 |
+| 写凭据/配置/脚本 | `ssh_write_text` + `content_b64` | 不降级到 heredoc/echo；SFTP 不可用时先报告并征求通道选择 |
+| 截图且需直接看图 | `screenshot_terminal` + `return_image: true` | 先 `mcp_health` 检查附件目录；按 `error_log_path` 报障 |
+| 用户拒绝确认 | 停止当前操作 | 硬性停止，不重试、不换工具、不绕路；汇报后等待用户明确指示 |
 
 ---
 
@@ -239,9 +303,12 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 - [ ] **写**文件内容用 `ssh_write_text` + `content_b64`，不用 heredoc/echo
 - [ ] 写凭据或上一次结果疑似被污染时，`ssh_exec` 传 `exec_channel: "pipe"`
 - [ ] 客户端接收超时 > 传入的 `timeout`
-- [ ] 多台同一条命令用 `ssh_exec_many`，不循环 `ssh_exec`；把它的 `timeout` 当**每台**理解
-- [ ] 多步骤任务开始前调一次 `mcp_health` 预检（附件目录是否配置、GUI 是否可达）
-- [ ] `ssh_exec_many` 的 `summary.failed > 0` 时逐台看 `error_kind`，不当成整批失败重跑
+- [ ] 多台逐机命令用 `ssh_exec_many` 的 `targets`，不循环 `ssh_exec`；`max_concurrency` 默认 4，`timeout` 按**每台**理解
+- [ ] 多步骤任务开始前调一次 `mcp_health` 预检（附件目录、版本匹配、错误日志、GUI 是否可达）
+- [ ] `ssh_exec_many` 的 `summary.failed > 0` 时逐台看 `error_kind`，用 `batch_id` + `retry_failed_only` 只补失败目标
+- [ ] 超时先 `ssh_status` 查询、再决定 `ssh_wait` 或重试；`ssh_wait` 超时不杀任务
+- [ ] `ssh_cancel` 只表示终止请求已受理，继续查询终态；`possible_remote_still_running` 为 true 时不盲目重发
+- [ ] 输出截断时读 `output_file`，并结合 `total_bytes` / `stdout_bytes` / `stderr_bytes` 判断完整性
 - [ ] 失败分支读 `error_kind`，不匹配中文文案
 - [ ] 失败结果上的 `delivered: true` 触发「先确认再重试」，非幂等命令不自动重发
 - [ ] `completed: false` 时把 `exit_code: null` 当未知，不当 0

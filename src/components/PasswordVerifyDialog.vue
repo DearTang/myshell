@@ -3,10 +3,11 @@
      成功后把输入的主密码回传给父组件（success 事件）；父组件负责原子揭示。
      旧版样式沿用：本地遮罩（点遮罩不关闭，与旧版一致），z-index 3000 压过编辑框。 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import type { ComponentPublicInstance } from "vue";
 import { MyButton, MyIcon, MyInput } from "myui";
 import { verifyPassword } from "@/api";
+import { isFocusInOverlayDialog } from "@/utils/dialogLayers";
 
 defineOptions({ name: "PasswordVerifyDialog" });
 
@@ -25,10 +26,51 @@ const busy = ref(false);
 const err = ref<string | null>(null);
 // MyInput 根节点（.my-field），内层原生 input 挂载后手动聚焦（对齐旧 useEffect）
 const inputRef = ref<ComponentPublicInstance | null>(null);
+const panelRef = ref<HTMLElement | null>(null);
+const previousFocus = ref<HTMLElement | null>(null);
+const subtitleId = "password-verify-subtitle";
 
-onMounted(() => {
+function focusPassword(): void {
   const el = inputRef.value?.$el as HTMLElement | undefined;
   el?.querySelector("input")?.focus();
+}
+function onKey(e: KeyboardEvent): void {
+  if (e.key === "Escape") {
+    if (e.defaultPrevented || isFocusInOverlayDialog()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    emit("close");
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const controls = Array.from(
+    panelRef.value?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])') ?? [],
+  ).filter((el) => el.getClientRects().length > 0);
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  if (!first) return;
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+function onFocusOut(e: FocusEvent): void {
+  if (!e.relatedTarget || (!panelRef.value?.contains(e.relatedTarget as Node) && !isFocusInOverlayDialog(e.relatedTarget))) {
+    void nextTick(focusPassword);
+  }
+}
+
+onMounted(() => {
+  previousFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  document.addEventListener("keydown", onKey, true);
+  focusPassword();
+});
+onUnmounted(() => {
+  document.removeEventListener("keydown", onKey, true);
+  previousFocus.value?.focus({ preventScroll: true });
 });
 
 const canSubmit = computed(() => pass.value.length >= MIN_LEN && !busy.value);
@@ -58,30 +100,43 @@ async function submit(): Promise<void> {
     pass.value = "";
   } finally {
     busy.value = false;
+    await nextTick(focusPassword);
   }
 }
 </script>
 
 <template>
+  <Teleport to="body">
   <div class="overlay">
-    <div class="panel" @click.stop>
-      <div class="title">
-        <MyIcon class="title-icon" :size="14" name="Lock" />
+      <div
+        ref="panelRef"
+        class="panel"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="password-verify-title"
+        aria-describedby="password-verify-subtitle"
+        @click.stop
+        @focusout="onFocusOut"
+      >
+      <div class="title" id="password-verify-title">
+        <MyIcon class="title-icon" :size="16" name="Lock" />
         验证密码
       </div>
-      <div class="subtitle">请输入登录密码以查看明文密码</div>
+      <div class="subtitle" :id="subtitleId">请输入登录密码以查看明文密码</div>
 
-      <label class="field-label">登录密码</label>
       <MyInput
         ref="inputRef"
         v-model="pass"
+        label="登录密码"
         :clearable="false"
         type="password"
+        autocomplete="current-password"
         placeholder="输入登录密码"
+        aria-describedby="password-verify-subtitle"
         @keydown.enter="submit"
       />
 
-      <div v-if="err" class="error-box">{{ err }}</div>
+      <div v-if="err" class="error-box" role="alert">{{ err }}</div>
 
       <div class="actions">
         <MyButton variant="secondary" size="small" @click="emit('close')">取消</MyButton>
@@ -91,13 +146,14 @@ async function submit(): Promise<void> {
       </div>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .overlay {
   position: fixed;
   inset: 0;
-  background: var(--bg-overlay);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -105,22 +161,39 @@ async function submit(): Promise<void> {
 }
 
 .panel {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  padding: 20px;
-  width: 360px;
-  box-shadow: var(--shadow-xl);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  animation: verify-panel-in var(--duration-normal) var(--ease-out-expo);
+}
+
+@keyframes verify-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.panel {
+  padding: 24px;
+  width: min(360px, calc(100vw - 32px));
 }
 
 .title {
-  font-size: var(--fs-md);
+  font-size: var(--fs-lg);
   font-weight: 600;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   color: var(--text-primary);
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
 }
 
 .title-icon {
@@ -128,20 +201,14 @@ async function submit(): Promise<void> {
 }
 
 .subtitle {
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
-  margin-bottom: 14px;
-}
-
-.field-label {
-  display: block;
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-bottom: 4px;
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin-bottom: 16px;
 }
 
 .error-box {
-  margin-top: 10px;
+  margin-top: 12px;
   padding: 8px 10px;
   background: var(--error-muted);
   border: 1px solid var(--error);

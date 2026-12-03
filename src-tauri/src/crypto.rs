@@ -63,8 +63,7 @@ pub fn encrypt(plaintext: &[u8], passphrase: &str) -> Result<String, String> {
     rand::thread_rng().fill_bytes(&mut nonce);
 
     let key = derive_key(passphrase, &salt);
-    let cipher =
-        Aes256Gcm::new_from_slice(&key[..]).map_err(|e| format!("AES key init: {}", e))?;
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|e| format!("AES key init: {}", e))?;
     let ciphertext = cipher
         .encrypt(&nonce.into(), plaintext)
         .map_err(|e| format!("AES encrypt: {}", e))?;
@@ -100,20 +99,14 @@ pub fn encrypt(plaintext: &[u8], passphrase: &str) -> Result<String, String> {
 /// The plaintext comes back wrapped in `Zeroizing` because for a connection
 /// dump it *is* every credential the user has. Callers that need a `String`
 /// copy it out; this buffer is scrubbed on the way.
-pub fn decrypt(
-    envelope_str: &str,
-    passphrase: &str,
-) -> Result<Zeroizing<Vec<u8>>, String> {
+pub fn decrypt(envelope_str: &str, passphrase: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let envelope: Envelope =
         serde_json::from_str(envelope_str).map_err(|e| format!("Bad envelope format: {}", e))?;
     if envelope.kdf.algorithm != "pbkdf2-hmac-sha256" {
         return Err(format!("Unsupported KDF: {}", envelope.kdf.algorithm));
     }
     if envelope.cipher.algorithm != "aes-256-gcm" {
-        return Err(format!(
-            "Unsupported cipher: {}",
-            envelope.cipher.algorithm
-        ));
+        return Err(format!("Unsupported cipher: {}", envelope.cipher.algorithm));
     }
     let salt = B64
         .decode(&envelope.kdf.salt)
@@ -133,8 +126,7 @@ pub fn decrypt(
         .map_err(|_| "Bad nonce length".to_string())?;
 
     let key = derive_key(passphrase, &salt);
-    let cipher =
-        Aes256Gcm::new_from_slice(&key[..]).map_err(|e| format!("AES key init: {}", e))?;
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|e| format!("AES key init: {}", e))?;
     cipher
         .decrypt(&nonce_arr.into(), ciphertext.as_ref())
         .map(Zeroizing::new)
@@ -208,11 +200,10 @@ pub fn encrypt_with_key(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<String,
 /// allocation to overwrite. Callers that need to keep the value (e.g. hand
 /// it to russh, or copy it into a `String` field) make their own copy; the
 /// buffer returned here is wiped as soon as it goes out of scope.
-pub fn decrypt_with_key(
-    key: &[u8; KEY_LEN],
-    blob: &str,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let raw = B64.decode(blob).map_err(|e| format!("Bad blob base64: {}", e))?;
+pub fn decrypt_with_key(key: &[u8; KEY_LEN], blob: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let raw = B64
+        .decode(blob)
+        .map_err(|e| format!("Bad blob base64: {}", e))?;
     if raw.len() < NONCE_LEN {
         return Err("Blob too short".to_string());
     }
@@ -295,7 +286,10 @@ mod tests {
         assert!(!check_verifier(&wrong, &verifier));
 
         let blob = encrypt_with_key(&key, b"hunter2").expect("encrypt");
-        assert_eq!(&decrypt_with_key(&key, &blob).expect("decrypt")[..], b"hunter2");
+        assert_eq!(
+            &decrypt_with_key(&key, &blob).expect("decrypt")[..],
+            b"hunter2"
+        );
         // 换一把钥匙必须解不出来。
         assert!(decrypt_with_key(&wrong, &blob).is_err());
     }

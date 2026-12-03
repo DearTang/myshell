@@ -1,11 +1,7 @@
 // 探针：直接挂载真实的 settings/AppearanceSection，量「配色卡片」的排版几何，
 // 验证「色板在上、名称在下、色板不顶出卡片上沿」这条修复。
 // 与主应用使用完全相同的 CSS 层叠顺序。
-import "element-plus/dist/index.css";
-import "element-plus/theme-chalk/dark/css-vars.css";
-import "myui/styles";
-import "myui/element-theme";
-import "./styles/app.css";
+import "./styles/index";
 
 import { createApp, defineComponent, h, nextTick, onMounted, ref } from "vue";
 import { applyTheme } from "./store/ui";

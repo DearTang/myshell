@@ -3,7 +3,7 @@
      左列表 / 模型管理块拆分为 AiSupplierList / AiModelManager。 -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { MyButton, MyInput, MySelect, MySlider, MySection, type SelectOption, confirmDialog, toast } from "myui";
+import { MyButton, MyInput, MySelect, MySlider, type SelectOption, confirmDialog, toast } from "myui";
 import {
   listAiModels,
   getActiveAiModelId,
@@ -318,10 +318,12 @@ const apiKeyPlaceholder = computed(() =>
 </script>
 
 <template>
-  <MySection
-    title="AI 助手"
-    description="配置 AI 供应商与模型，用于命令生成、输出诊断与服务器巡检。左侧选择供应商，右侧编辑详情。API key 经主密码库加密存储。"
-  >
+  <section class="settings-block">
+    <h2 class="block-title">供应商与模型</h2>
+    <p class="block-hint">
+      配置 AI 供应商与模型，用于命令生成、输出诊断与服务器巡检。左侧选择供应商，右侧编辑详情。API key
+      经主密码库加密存储。
+    </p>
     <div class="ai-layout">
       <!-- ── 左：供应商列表 ── -->
       <AiSupplierList
@@ -402,6 +404,7 @@ const apiKeyPlaceholder = computed(() =>
             <MyButton v-if="creating" variant="secondary" @click="cancelCreating">取消</MyButton>
             <MyButton
               variant="secondary"
+              :loading="editTesting"
               :disabled="editTesting || editSaving"
               @click="handleTestSupplier"
             >
@@ -409,6 +412,7 @@ const apiKeyPlaceholder = computed(() =>
             </MyButton>
             <MyButton
               variant="primary"
+              :loading="editSaving"
               :disabled="editSaving || editTesting"
               @click="handleSaveSupplier"
             >
@@ -425,7 +429,7 @@ const apiKeyPlaceholder = computed(() =>
         </div>
       </div>
     </div>
-  </MySection>
+  </section>
 </template>
 
 <style scoped>
@@ -446,7 +450,7 @@ const apiKeyPlaceholder = computed(() =>
   align-items: center;
   justify-content: center;
   height: 100%;
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   font-size: var(--fs-sm);
 }
 
@@ -458,27 +462,29 @@ const apiKeyPlaceholder = computed(() =>
 
 .grid-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
 .field {
+  min-width: 0;
   margin-bottom: 0;
 }
 
 .field-label {
   display: block;
-  font-size: var(--fs-xs);
-  color: var(--text-secondary);
   margin-bottom: 6px;
+  font-size: var(--fs-xs);
   font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
-  border-top: 1px solid var(--border-subtle);
   padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
 }
 </style>

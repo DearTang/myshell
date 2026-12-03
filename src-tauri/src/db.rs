@@ -1,6 +1,6 @@
-use crate::ConnectionConfig;
 use crate::crypto;
-use rusqlite::{Connection, Result, params};
+use crate::ConnectionConfig;
+use rusqlite::{params, Connection, Result};
 use std::path::PathBuf;
 
 fn db_path() -> PathBuf {
@@ -189,17 +189,26 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
     // active_model_id — points to ai_models.id; NULL means use legacy
     // ai_settings fields (backward compat with pre-multi-model installs).
     if !column_exists(&conn, "ai_settings", "active_model_id") {
-        conn.execute("ALTER TABLE ai_settings ADD COLUMN active_model_id INTEGER", [])?;
+        conn.execute(
+            "ALTER TABLE ai_settings ADD COLUMN active_model_id INTEGER",
+            [],
+        )?;
     }
     // active_model_string — the specific model_id selected within the active
     // supplier. NULL/empty = fall back to ai_models.model_id.
     if !column_exists(&conn, "ai_settings", "active_model_string") {
-        conn.execute("ALTER TABLE ai_settings ADD COLUMN active_model_string TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE ai_settings ADD COLUMN active_model_string TEXT",
+            [],
+        )?;
     }
     // is_enabled — whether this supplier is selectable in the AI chat picker.
     // Default 1 (enabled) so pre-existing suppliers stay usable.
     if !column_exists(&conn, "ai_models", "is_enabled") {
-        conn.execute("ALTER TABLE ai_models ADD COLUMN is_enabled INTEGER NOT NULL DEFAULT 1", [])?;
+        conn.execute(
+            "ALTER TABLE ai_models ADD COLUMN is_enabled INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
     }
     // command_enc / content_enc — AES-GCM ciphertext columns for stored
     // command text. Terminal commands often embed tokens or inline secrets;
@@ -207,7 +216,10 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
     // see `migrate_plaintext_history`). The plaintext `command` column stays
     // NOT NULL for schema compat but is written as ''.
     if !column_exists(&conn, "command_history", "command_enc") {
-        conn.execute("ALTER TABLE command_history ADD COLUMN command_enc TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE command_history ADD COLUMN command_enc TEXT",
+            [],
+        )?;
     }
     if !column_exists(&conn, "quick_commands", "command_enc") {
         conn.execute("ALTER TABLE quick_commands ADD COLUMN command_enc TEXT", [])?;
@@ -254,7 +266,10 @@ pub fn migrate_legacy_schema(conn: &Connection) -> Result<()> {
             [],
         )?;
         tx.execute("ALTER TABLE connections DROP COLUMN group_name", [])?;
-        tx.execute("ALTER TABLE connections RENAME COLUMN group_path_new TO group_path", [])?;
+        tx.execute(
+            "ALTER TABLE connections RENAME COLUMN group_path_new TO group_path",
+            [],
+        )?;
         log::info!("[db] migrated group_name -> group_path");
     }
 
@@ -287,19 +302,13 @@ pub fn migrate_legacy_schema(conn: &Connection) -> Result<()> {
         )?;
     }
     if !column_exists(&tx, "connections", "proxy_host_enc") {
-        tx.execute(
-            "ALTER TABLE connections ADD COLUMN proxy_host_enc TEXT",
-            [],
-        )?;
+        tx.execute("ALTER TABLE connections ADD COLUMN proxy_host_enc TEXT", [])?;
     }
     if !column_exists(&tx, "connections", "proxy_port") {
         tx.execute("ALTER TABLE connections ADD COLUMN proxy_port INTEGER", [])?;
     }
     if !column_exists(&tx, "connections", "proxy_username") {
-        tx.execute(
-            "ALTER TABLE connections ADD COLUMN proxy_username TEXT",
-            [],
-        )?;
+        tx.execute("ALTER TABLE connections ADD COLUMN proxy_username TEXT", [])?;
     }
 
     // Local terminal shell config (added for conn_type='local'). Plain
@@ -334,13 +343,22 @@ pub fn migrate_legacy_schema(conn: &Connection) -> Result<()> {
         )?;
     }
     if !column_exists(&tx, "connections", "connect_timeout_secs") {
-        tx.execute("ALTER TABLE connections ADD COLUMN connect_timeout_secs INTEGER", [])?;
+        tx.execute(
+            "ALTER TABLE connections ADD COLUMN connect_timeout_secs INTEGER",
+            [],
+        )?;
     }
     if !column_exists(&tx, "connections", "keepalive_interval_secs") {
-        tx.execute("ALTER TABLE connections ADD COLUMN keepalive_interval_secs INTEGER", [])?;
+        tx.execute(
+            "ALTER TABLE connections ADD COLUMN keepalive_interval_secs INTEGER",
+            [],
+        )?;
     }
     if !column_exists(&tx, "connections", "app_keepalive_secs") {
-        tx.execute("ALTER TABLE connections ADD COLUMN app_keepalive_secs INTEGER", [])?;
+        tx.execute(
+            "ALTER TABLE connections ADD COLUMN app_keepalive_secs INTEGER",
+            [],
+        )?;
     }
     if !column_exists(&tx, "connections", "suppress_tmout") {
         tx.execute(
@@ -421,19 +439,23 @@ pub fn migrate_to_vault(conn: &mut Connection, key: &[u8; 32]) -> Result<usize> 
         conn.execute("ALTER TABLE connections ADD COLUMN username_enc TEXT", [])?;
     }
     if !column_exists(conn, "connections", "private_key_pem_enc") {
-        conn.execute("ALTER TABLE connections ADD COLUMN private_key_pem_enc TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE connections ADD COLUMN private_key_pem_enc TEXT",
+            [],
+        )?;
     }
     if !column_exists(conn, "connections", "private_key_path_enc") {
-        conn.execute("ALTER TABLE connections ADD COLUMN private_key_path_enc TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE connections ADD COLUMN private_key_path_enc TEXT",
+            [],
+        )?;
     }
 
     // Read all plaintext rows in one pass, then write encrypted versions
     // in a single transaction. Doing it row-by-row with autocommit would
     // be O(n) fsyncs — bad for users with hundreds of connections.
     let tx = conn.transaction()?;
-    let mut select = tx.prepare(
-        "SELECT id, host, username, private_key_path FROM connections",
-    )?;
+    let mut select = tx.prepare("SELECT id, host, username, private_key_path FROM connections")?;
     // Collect strictly: a row whose columns cannot be decoded (a BLOB host, a
     // non-UTF-8 path from a Linux-era v0.2 install, any FromSqlConversionFailure)
     // must ABORT the migration, not be skipped.
@@ -481,22 +503,20 @@ pub fn migrate_to_vault(conn: &mut Connection, key: &[u8; 32]) -> Result<usize> 
         // the path itself — connection will fail at SSH time with a clear
         // "missing key" error, but the row is preserved.
         let (pem_enc, path_enc) = match key_path.as_ref() {
-            Some(p) if !p.is_empty() => {
-                match std::fs::read_to_string(p) {
-                    Ok(pem) => (
-                        crypto::encrypt_with_key(key, pem.as_bytes())
-                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
-                            .into(),
-                        None,
-                    ),
-                    Err(_) => (
-                        None,
-                        crypto::encrypt_with_key(key, p.as_bytes())
-                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
-                            .into(),
-                    ),
-                }
-            }
+            Some(p) if !p.is_empty() => match std::fs::read_to_string(p) {
+                Ok(pem) => (
+                    crypto::encrypt_with_key(key, pem.as_bytes())
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
+                        .into(),
+                    None,
+                ),
+                Err(_) => (
+                    None,
+                    crypto::encrypt_with_key(key, p.as_bytes())
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
+                        .into(),
+                ),
+            },
             _ => (None, None),
         };
 
@@ -527,10 +547,13 @@ pub fn migrate_to_vault(conn: &mut Connection, key: &[u8; 32]) -> Result<usize> 
 
 // ============ known_hosts ============
 
-pub fn get_known_host(conn: &Connection, host: &str, port: u16) -> Result<Option<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT fingerprint, key_type FROM known_hosts WHERE host = ?1 AND port = ?2",
-    )?;
+pub fn get_known_host(
+    conn: &Connection,
+    host: &str,
+    port: u16,
+) -> Result<Option<(String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT fingerprint, key_type FROM known_hosts WHERE host = ?1 AND port = ?2")?;
     let mut rows = stmt.query_map(params![host, port], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -590,41 +613,61 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
     // Own all the values up front; decrypt outside the closure.
     let rows = stmt.query_map([], |row| {
         Ok((
-            row.get::<_, String>(0)?,                       // id
-            row.get::<_, String>(1)?,                       // name
-            row.get::<_, Option<String>>(2)?,               // host_enc
-            row.get::<_, i64>(3)?,                          // port (read as i64 for u16 conversion)
-            row.get::<_, Option<String>>(4)?,               // username_enc
-            row.get::<_, String>(5)?,                       // auth_method
-            row.get::<_, Option<String>>(6)?,               // pem_enc
-            row.get::<_, String>(8)?,                       // conn_type
-            row.get::<_, String>(9)?,                       // group_path
-            row.get::<_, String>(10)?,                      // ftp_tls
-            row.get::<_, i64>(11)?,                         // ftp_passive
-            row.get::<_, String>(12)?,                      // proxy_type
-            row.get::<_, Option<String>>(13)?,              // proxy_host_enc
-            row.get::<_, Option<i64>>(14)?,                 // proxy_port
-            row.get::<_, Option<String>>(15)?,              // proxy_username
-            row.get::<_, Option<String>>(16)?,              // shell_path
-            row.get::<_, Option<String>>(17)?,              // shell_args
-            row.get::<_, Option<String>>(18)?,              // init_command
-            row.get::<_, String>(19)?,                      // created_at
-            row.get::<_, Option<String>>(20)?,              // terminal_font
-            row.get::<_, String>(21)?,                      // address_family
-            row.get::<_, Option<i64>>(22)?,                 // connect_timeout_secs
-            row.get::<_, Option<i64>>(23)?,                 // keepalive_interval_secs
-            row.get::<_, i64>(24)?,                         // suppress_tmout
+            row.get::<_, String>(0)?,          // id
+            row.get::<_, String>(1)?,          // name
+            row.get::<_, Option<String>>(2)?,  // host_enc
+            row.get::<_, i64>(3)?,             // port (read as i64 for u16 conversion)
+            row.get::<_, Option<String>>(4)?,  // username_enc
+            row.get::<_, String>(5)?,          // auth_method
+            row.get::<_, Option<String>>(6)?,  // pem_enc
+            row.get::<_, String>(8)?,          // conn_type
+            row.get::<_, String>(9)?,          // group_path
+            row.get::<_, String>(10)?,         // ftp_tls
+            row.get::<_, i64>(11)?,            // ftp_passive
+            row.get::<_, String>(12)?,         // proxy_type
+            row.get::<_, Option<String>>(13)?, // proxy_host_enc
+            row.get::<_, Option<i64>>(14)?,    // proxy_port
+            row.get::<_, Option<String>>(15)?, // proxy_username
+            row.get::<_, Option<String>>(16)?, // shell_path
+            row.get::<_, Option<String>>(17)?, // shell_args
+            row.get::<_, Option<String>>(18)?, // init_command
+            row.get::<_, String>(19)?,         // created_at
+            row.get::<_, Option<String>>(20)?, // terminal_font
+            row.get::<_, String>(21)?,         // address_family
+            row.get::<_, Option<i64>>(22)?,    // connect_timeout_secs
+            row.get::<_, Option<i64>>(23)?,    // keepalive_interval_secs
+            row.get::<_, i64>(24)?,            // suppress_tmout
         ))
     })?;
 
     let mut configs = Vec::new();
     for row in rows {
-        let (id, name, host_enc, port_i, user_enc, auth_method, pem_enc,
-             conn_type, group_path, ftp_tls, ftp_passive,
-             proxy_type, proxy_host_enc, proxy_port_i, proxy_username,
-             shell_path, shell_args, init_command, created_at, terminal_font,
-             address_family, connect_timeout_i, keepalive_interval_i,
-             suppress_tmout_i) = row?;
+        let (
+            id,
+            name,
+            host_enc,
+            port_i,
+            user_enc,
+            auth_method,
+            pem_enc,
+            conn_type,
+            group_path,
+            ftp_tls,
+            ftp_passive,
+            proxy_type,
+            proxy_host_enc,
+            proxy_port_i,
+            proxy_username,
+            shell_path,
+            shell_args,
+            init_command,
+            created_at,
+            terminal_font,
+            address_family,
+            connect_timeout_i,
+            keepalive_interval_i,
+            suppress_tmout_i,
+        ) = row?;
         let host = decrypt_field(key, host_enc)?.unwrap_or_default();
         let username = decrypt_field(key, user_enc)?.unwrap_or_default();
         // Deliberately NOT decrypted: this feeds `get_connections`, whose result
@@ -696,10 +739,10 @@ pub fn get_all_connections_plaintext(conn: &Connection) -> Result<Vec<Connection
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
-            row.get::<_, String>(0)?,       // id
-            row.get::<_, String>(1)?,       // name
-            row.get::<_, String>(2)?,       // conn_type
-            row.get::<_, String>(3)?,       // group_path
+            row.get::<_, String>(0)?, // id
+            row.get::<_, String>(1)?, // name
+            row.get::<_, String>(2)?, // conn_type
+            row.get::<_, String>(3)?, // group_path
         ))
     })?;
     let mut configs = Vec::new();
@@ -708,7 +751,7 @@ pub fn get_all_connections_plaintext(conn: &Connection) -> Result<Vec<Connection
         configs.push(ConnectionConfig {
             id,
             name,
-            host: String::new(),    // encrypted — not available without DEK
+            host: String::new(), // encrypted — not available without DEK
             port: 0,
             username: String::new(), // encrypted
             auth_method: String::new(),
@@ -819,7 +862,11 @@ pub fn save_connection(conn: &Connection, key: &[u8; 32], config: &ConnectionCon
     Ok(())
 }
 
-pub fn get_connection(conn: &Connection, key: &[u8; 32], id: &str) -> Result<Option<ConnectionConfig>> {
+pub fn get_connection(
+    conn: &Connection,
+    key: &[u8; 32],
+    id: &str,
+) -> Result<Option<ConnectionConfig>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, host_enc, port, username_enc, auth_method, private_key_pem_enc,
                 private_key_path_enc, conn_type, group_path, ftp_tls, ftp_passive,
@@ -840,27 +887,48 @@ pub fn get_connection(conn: &Connection, key: &[u8; 32], id: &str) -> Result<Opt
             row.get::<_, String>(9)?,
             row.get::<_, String>(10)?,
             row.get::<_, i64>(11)?,
-            row.get::<_, String>(12)?,                       // proxy_type
-            row.get::<_, Option<String>>(13)?,               // proxy_host_enc
-            row.get::<_, Option<i64>>(14)?,                  // proxy_port
-            row.get::<_, Option<String>>(15)?,               // proxy_username
-            row.get::<_, Option<String>>(16)?,               // shell_path
-            row.get::<_, Option<String>>(17)?,               // shell_args
-            row.get::<_, Option<String>>(18)?,               // init_command
-            row.get::<_, String>(19)?,                       // created_at
-            row.get::<_, Option<String>>(20)?,               // terminal_font
-            row.get::<_, String>(21)?,                       // address_family
-            row.get::<_, Option<i64>>(22)?,                  // connect_timeout_secs
-            row.get::<_, Option<i64>>(23)?,                  // keepalive_interval_secs
-            row.get::<_, i64>(24)?,                          // suppress_tmout
+            row.get::<_, String>(12)?,         // proxy_type
+            row.get::<_, Option<String>>(13)?, // proxy_host_enc
+            row.get::<_, Option<i64>>(14)?,    // proxy_port
+            row.get::<_, Option<String>>(15)?, // proxy_username
+            row.get::<_, Option<String>>(16)?, // shell_path
+            row.get::<_, Option<String>>(17)?, // shell_args
+            row.get::<_, Option<String>>(18)?, // init_command
+            row.get::<_, String>(19)?,         // created_at
+            row.get::<_, Option<String>>(20)?, // terminal_font
+            row.get::<_, String>(21)?,         // address_family
+            row.get::<_, Option<i64>>(22)?,    // connect_timeout_secs
+            row.get::<_, Option<i64>>(23)?,    // keepalive_interval_secs
+            row.get::<_, i64>(24)?,            // suppress_tmout
         ))
     })?;
     match rows.next() {
-        Some(Ok((id, name, host_enc, port_i, user_enc, auth_method, pem_enc,
-                 conn_type, group_path, ftp_tls, ftp_passive,
-                 proxy_type, proxy_host_enc, proxy_port_i, proxy_username,
-                 shell_path, shell_args, init_command, created_at, terminal_font,
-                 address_family, connect_timeout_i, keepalive_interval_i, suppress_tmout_i))) => {
+        Some(Ok((
+            id,
+            name,
+            host_enc,
+            port_i,
+            user_enc,
+            auth_method,
+            pem_enc,
+            conn_type,
+            group_path,
+            ftp_tls,
+            ftp_passive,
+            proxy_type,
+            proxy_host_enc,
+            proxy_port_i,
+            proxy_username,
+            shell_path,
+            shell_args,
+            init_command,
+            created_at,
+            terminal_font,
+            address_family,
+            connect_timeout_i,
+            keepalive_interval_i,
+            suppress_tmout_i,
+        ))) => {
             let host = decrypt_field(key, host_enc)?.unwrap_or_default();
             let username = decrypt_field(key, user_enc)?.unwrap_or_default();
             // Same as get_all_connections: a read path that can reach the
@@ -868,15 +936,15 @@ pub fn get_connection(conn: &Connection, key: &[u8; 32], id: &str) -> Result<Opt
             let has_private_key = pem_enc.is_some();
             let proxy_host = decrypt_field(key, proxy_host_enc)?;
             let port: u16 = port_i.try_into().map_err(|_| {
-            rusqlite::Error::FromSqlConversionFailure(
-                3,
-                rusqlite::types::Type::Integer,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "端口号超出 0..=65535 范围",
-                )),
-            )
-        })?;
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Integer,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "端口号超出 0..=65535 范围",
+                    )),
+                )
+            })?;
             let proxy_port = proxy_port_i.and_then(|p| p.try_into().ok());
             let connect_timeout_secs = connect_timeout_i.and_then(|v| v.try_into().ok());
             let keepalive_interval_secs = keepalive_interval_i.and_then(|v| v.try_into().ok());
@@ -944,7 +1012,10 @@ pub fn delete_connection(conn: &Connection, id: &str) -> Result<Vec<String>> {
     let purge_ids = collect_overflow_deleted(&tx, 30)?;
     for pid in &purge_ids {
         tx.execute("DELETE FROM connections WHERE id = ?1", params![pid])?;
-        tx.execute("DELETE FROM quick_commands WHERE connection_id = ?1", params![pid])?;
+        tx.execute(
+            "DELETE FROM quick_commands WHERE connection_id = ?1",
+            params![pid],
+        )?;
     }
     tx.commit()?;
     Ok(purge_ids)
@@ -965,7 +1036,10 @@ pub fn hard_delete_connection(conn: &Connection, id: &str) -> Result<()> {
         "DELETE FROM command_history WHERE connection_id = ?1",
         params![id],
     )?;
-    tx.execute("DELETE FROM quick_commands WHERE connection_id = ?1", params![id])?;
+    tx.execute(
+        "DELETE FROM quick_commands WHERE connection_id = ?1",
+        params![id],
+    )?;
     tx.execute("DELETE FROM connections WHERE id = ?1", params![id])?;
     tx.commit()?;
     Ok(())
@@ -989,7 +1063,10 @@ pub fn purge_all_deleted(conn: &Connection) -> Result<Vec<String>> {
             "DELETE FROM command_history WHERE connection_id = ?1",
             params![id],
         )?;
-        tx.execute("DELETE FROM quick_commands WHERE connection_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM quick_commands WHERE connection_id = ?1",
+            params![id],
+        )?;
     }
     tx.execute("DELETE FROM connections WHERE deleted_at IS NOT NULL", [])?;
     tx.commit()?;
@@ -1044,21 +1121,42 @@ pub fn get_deleted_connections(
             row.get::<_, Option<String>>(18)?,
             row.get::<_, String>(19)?,
             row.get::<_, Option<String>>(20)?,
-            row.get::<_, String>(21)?,                       // address_family
-            row.get::<_, Option<i64>>(22)?,                  // connect_timeout_secs
-            row.get::<_, Option<i64>>(23)?,                  // keepalive_interval_secs
-            row.get::<_, i64>(24)?,                          // suppress_tmout
-            row.get::<_, String>(25)?,                       // deleted_at
+            row.get::<_, String>(21)?,      // address_family
+            row.get::<_, Option<i64>>(22)?, // connect_timeout_secs
+            row.get::<_, Option<i64>>(23)?, // keepalive_interval_secs
+            row.get::<_, i64>(24)?,         // suppress_tmout
+            row.get::<_, String>(25)?,      // deleted_at
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, name, host_enc, port_i, user_enc, auth_method, pem_enc,
-             conn_type, group_path, ftp_tls, ftp_passive,
-             proxy_type, proxy_host_enc, proxy_port_i, proxy_username,
-             shell_path, shell_args, init_command, created_at, terminal_font,
-             address_family, connect_timeout_i, keepalive_interval_i,
-             suppress_tmout_i, deleted_at) = row?;
+        let (
+            id,
+            name,
+            host_enc,
+            port_i,
+            user_enc,
+            auth_method,
+            pem_enc,
+            conn_type,
+            group_path,
+            ftp_tls,
+            ftp_passive,
+            proxy_type,
+            proxy_host_enc,
+            proxy_port_i,
+            proxy_username,
+            shell_path,
+            shell_args,
+            init_command,
+            created_at,
+            terminal_font,
+            address_family,
+            connect_timeout_i,
+            keepalive_interval_i,
+            suppress_tmout_i,
+            deleted_at,
+        ) = row?;
         let host = decrypt_field(key, host_enc)?.unwrap_or_default();
         let username = decrypt_field(key, user_enc)?.unwrap_or_default();
         let has_private_key = pem_enc.is_some();
@@ -1216,10 +1314,7 @@ pub struct FolderDeleteOutcome {
 /// Every folder at/under `path` is physically dropped from the folders table.
 /// The 30-row recycle-bin cap is enforced here too: overflow connections are
 /// hard-deleted and their ids returned for keyring cleanup.
-pub fn delete_folder_recursive(
-    conn: &Connection,
-    path: &str,
-) -> Result<FolderDeleteOutcome> {
+pub fn delete_folder_recursive(conn: &Connection, path: &str) -> Result<FolderDeleteOutcome> {
     let pattern = like_prefix_pattern(path);
     let tx = conn.unchecked_transaction()?;
     let now = now_iso();
@@ -1248,7 +1343,10 @@ pub fn delete_folder_recursive(
     let purged_conn_ids = collect_overflow_deleted(&tx, 30)?;
     for pid in &purged_conn_ids {
         tx.execute("DELETE FROM connections WHERE id = ?1", params![pid])?;
-        tx.execute("DELETE FROM quick_commands WHERE connection_id = ?1", params![pid])?;
+        tx.execute(
+            "DELETE FROM quick_commands WHERE connection_id = ?1",
+            params![pid],
+        )?;
     }
 
     // Drop this folder + all descendants physically.
@@ -1413,7 +1511,7 @@ pub fn list_command_history(
              ORDER BY created_at DESC, id DESC
              LIMIT 50
          )
-         ORDER BY pinned DESC, pinned_at DESC NULLS LAST, created_at DESC, id DESC"
+         ORDER BY pinned DESC, pinned_at DESC NULLS LAST, created_at DESC, id DESC",
     )?;
     let rows = stmt.query_map(params![connection_id], |row| {
         Ok((
@@ -1432,7 +1530,12 @@ pub fn list_command_history(
     Ok(out)
 }
 
-pub fn set_command_history_pinned(conn: &Connection, id: i64, pinned: bool, pinned_at: Option<&str>) -> Result<()> {
+pub fn set_command_history_pinned(
+    conn: &Connection,
+    id: i64,
+    pinned: bool,
+    pinned_at: Option<&str>,
+) -> Result<()> {
     match pinned {
         true => conn.execute(
             "UPDATE command_history SET pinned = 1, pinned_at = ?2 WHERE id = ?1",
@@ -1451,7 +1554,11 @@ pub fn delete_command_history(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn clear_command_history(conn: &Connection, connection_id: &str, include_pinned: bool) -> Result<()> {
+pub fn clear_command_history(
+    conn: &Connection,
+    connection_id: &str,
+    include_pinned: bool,
+) -> Result<()> {
     match include_pinned {
         true => conn.execute(
             "DELETE FROM command_history WHERE connection_id = ?1",
@@ -1554,7 +1661,9 @@ pub fn list_quick_commands(
     let mut out: Vec<QuickCommandTuple> = Vec::new();
     // The two branches produce distinct closure types — collect separately.
     if scoped {
-        let rows = stmt.query_map(params![connection_id], |row| read_quick_command_row(key, row))?;
+        let rows = stmt.query_map(params![connection_id], |row| {
+            read_quick_command_row(key, row)
+        })?;
         for r in rows {
             out.push(r?);
         }
@@ -1661,11 +1770,19 @@ fn read_forward_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PortForwardRow>
         // it as an error rather than silently clamping to 0 (which would
         // become "bind an ephemeral port" — a confusing failure mode).
         bind_port: u16::try_from(row.get::<_, i64>(5)?).map_err(|_| {
-            rusqlite::Error::InvalidColumnType(5, "bind_port".into(), rusqlite::types::Type::Integer)
+            rusqlite::Error::InvalidColumnType(
+                5,
+                "bind_port".into(),
+                rusqlite::types::Type::Integer,
+            )
         })?,
         target_host: row.get(6)?,
         target_port: u16::try_from(row.get::<_, i64>(7)?).map_err(|_| {
-            rusqlite::Error::InvalidColumnType(7, "target_port".into(), rusqlite::types::Type::Integer)
+            rusqlite::Error::InvalidColumnType(
+                7,
+                "target_port".into(),
+                rusqlite::types::Type::Integer,
+            )
         })?,
         enabled: row.get::<_, i64>(8)? != 0,
         created_at: row.get(9)?,
@@ -1676,7 +1793,8 @@ const FORWARD_COLUMNS: &str = "id, name, connection_id, direction, bind_host, bi
                                target_host, target_port, enabled, created_at";
 
 pub fn list_port_forwards(conn: &Connection) -> Result<Vec<PortForwardRow>> {
-    let sql = format!("SELECT {FORWARD_COLUMNS} FROM port_forwards ORDER BY created_at ASC, id ASC");
+    let sql =
+        format!("SELECT {FORWARD_COLUMNS} FROM port_forwards ORDER BY created_at ASC, id ASC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_forward_row)?;
     let mut out = Vec::new();
@@ -1712,7 +1830,9 @@ pub fn save_port_forward(
     created_at: &str,
 ) -> Result<(), String> {
     if direction != "local" && direction != "remote" {
-        return Err(format!("未知的转发方向: {direction}（应为 local 或 remote）"));
+        return Err(format!(
+            "未知的转发方向: {direction}（应为 local 或 remote）"
+        ));
     }
     if bind_port == 0 && direction == "remote" {
         // Local rules may ask for an ephemeral port (the OS picks, and the UI
@@ -1847,16 +1967,9 @@ pub fn migrate_plaintext_history(conn: &mut Connection, key: &[u8; 32]) -> Resul
 /// `private_key_pem: None` so the PEM never crosses into the webview; this is
 /// the one place that materializes it, and callers must already have gone
 /// through `require_dek`.
-pub fn get_private_key_pem(
-    conn: &Connection,
-    key: &[u8; 32],
-    id: &str,
-) -> Result<Option<String>> {
+pub fn get_private_key_pem(conn: &Connection, key: &[u8; 32], id: &str) -> Result<Option<String>> {
     let mut stmt = conn.prepare("SELECT private_key_pem_enc FROM connections WHERE id = ?1")?;
-    let blob: Option<String> = stmt
-        .query_row(params![id], |r| r.get(0))
-        .ok()
-        .flatten();
+    let blob: Option<String> = stmt.query_row(params![id], |r| r.get(0)).ok().flatten();
     decrypt_field(key, blob)
 }
 
@@ -1867,21 +1980,24 @@ fn decrypt_field(key: &[u8; 32], blob: Option<String>) -> Result<Option<String>>
     match blob {
         None => Ok(None),
         Some(b) => {
-            let pt = crypto::decrypt_with_key(key, &b)
-                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+            let pt = crypto::decrypt_with_key(key, &b).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
                     0,
                     rusqlite::types::Type::Text,
                     Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                ))?;
+                )
+            })?;
             // 借 `pt` 的切片直接建 String：不为同一份明文多留一个
             // 裸 Vec，原始解密缓冲在离开作用域时被擦除。
             std::str::from_utf8(&pt)
                 .map(|s| Some(s.to_string()))
-                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                ))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                    )
+                })
         }
     }
 }
@@ -1970,7 +2086,8 @@ mod tests {
 
         // Without PRAGMA foreign_keys=ON this is a no-op and the child row is
         // orphaned forever — which is exactly what the audit found.
-        conn.execute("DELETE FROM ai_models WHERE id = 1", []).unwrap();
+        conn.execute("DELETE FROM ai_models WHERE id = 1", [])
+            .unwrap();
         let left: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM ai_supplier_models WHERE supplier_id = 1",
@@ -2038,7 +2155,17 @@ mod tests {
         let tmp = TempDb::new("fwd_dir");
         let conn = init_db_at(&tmp.0).expect("init");
         let res = save_port_forward(
-            &conn, "r1", "n", "c1", "sideways", "127.0.0.1", 8080, "10.0.0.1", 80, false, "now",
+            &conn,
+            "r1",
+            "n",
+            "c1",
+            "sideways",
+            "127.0.0.1",
+            8080,
+            "10.0.0.1",
+            80,
+            false,
+            "now",
         );
         assert!(res.is_err(), "非法方向被静默接受");
     }
@@ -2052,12 +2179,32 @@ mod tests {
         let tmp = TempDb::new("fwd_zero");
         let conn = init_db_at(&tmp.0).expect("init");
         let res = save_port_forward(
-            &conn, "r1", "n", "c1", "remote", "127.0.0.1", 0, "10.0.0.1", 80, false, "now",
+            &conn,
+            "r1",
+            "n",
+            "c1",
+            "remote",
+            "127.0.0.1",
+            0,
+            "10.0.0.1",
+            80,
+            false,
+            "now",
         );
         assert!(res.is_err(), "远程转发 bind_port=0 被接受");
         // 本地转发允许 0（让系统挑端口，UI 显示生效端口）。
         save_port_forward(
-            &conn, "r2", "n", "c1", "local", "127.0.0.1", 0, "10.0.0.1", 80, false, "now",
+            &conn,
+            "r2",
+            "n",
+            "c1",
+            "local",
+            "127.0.0.1",
+            0,
+            "10.0.0.1",
+            80,
+            false,
+            "now",
         )
         .expect("本地转发 bind_port=0 应被允许");
     }
@@ -2075,10 +2222,7 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(
-            list_port_forwards(&conn).is_err(),
-            "越界端口被静默钳位"
-        );
+        assert!(list_port_forwards(&conn).is_err(), "越界端口被静默钳位");
     }
 
     /// 引用的连接被删掉后，规则要能被识别出来。设置面板靠它把失效规则
@@ -2089,12 +2233,27 @@ mod tests {
         let conn = init_db_at(&tmp.0).expect("init");
         for (id, cid) in [("r1", "live"), ("r2", "gone"), ("r3", "live")] {
             save_port_forward(
-                &conn, id, "n", cid, "local", "127.0.0.1", 8080, "10.0.0.1", 80, false, "now",
+                &conn,
+                id,
+                "n",
+                cid,
+                "local",
+                "127.0.0.1",
+                8080,
+                "10.0.0.1",
+                80,
+                false,
+                "now",
             )
             .unwrap();
         }
         let orphans = orphaned_port_forwards(&conn, &["live".to_string()]).unwrap();
-        assert_eq!(orphans.len(), 1, "期望只有 r2，得到 {:?}", orphans.iter().map(|r| &r.id).collect::<Vec<_>>());
+        assert_eq!(
+            orphans.len(),
+            1,
+            "期望只有 r2，得到 {:?}",
+            orphans.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
         assert_eq!(orphans[0].id, "r2");
     }
 

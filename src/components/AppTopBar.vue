@@ -419,14 +419,10 @@ function openQuickCommands(): void {
   height: 100%;
   min-width: 0;
   overflow: hidden;
-  background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  /* 与侧栏（.side）完全同配方：侧栏右缘用的是 --glass-border + --glass-highlight，
-     顶栏此前用 --border-subtle 且无高光，两块拼成同一整排时右缘出现
-     双重边框 + 高光台阶（截图红框处的接缝）。 */
-  border-bottom: 1px solid var(--glass-border);
-  box-shadow: var(--glass-highlight);
+  /* ompDesktop 顶部菜单栏配方（.project-bar）：--glass-bg 半透明底，
+     不叠 backdrop 模糊——模糊会把壁纸糊成实板，穿透感明显变弱。 */
+  background: var(--glass-bg);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 /* ─── 左：占位 ───
@@ -518,7 +514,8 @@ function openQuickCommands(): void {
 }
 
 .tab-item.is-active {
-  background: var(--bg-base);
+  background: var(--surface-translucent-hover);
+  box-shadow: inset 0 1px 0 var(--glass-border);
   color: var(--text-primary);
   opacity: 1;
 }
@@ -582,8 +579,9 @@ function openQuickCommands(): void {
   border-radius: var(--radius-sm, 4px);
   background: color-mix(in srgb, var(--info, #3b82f6) 22%, transparent);
   color: var(--info, #3b82f6);
-  font-size: 0.85em;
+  font-size: var(--fs-2xs);
   line-height: 1.4;
+  font-variant-numeric: tabular-nums;
   vertical-align: baseline;
   white-space: nowrap;
 }
@@ -665,7 +663,7 @@ function openQuickCommands(): void {
   border-radius: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
@@ -751,7 +749,7 @@ function openQuickCommands(): void {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   height: 100%;
   padding: 0 8px;
   flex-shrink: 0;

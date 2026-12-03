@@ -1,10 +1,6 @@
 // 调试入口：复现 App.vue 五区壳层的顶栏 + 侧栏（折叠态）布局，
 // 用于在纯浏览器里检查元素几何/遮挡（配套 /debug-shell.html，IPC 已 stub）。
-import "element-plus/dist/index.css";
-import "element-plus/theme-chalk/dark/css-vars.css";
-import "myui/styles";
-import "myui/element-theme";
-import "./styles/app.css";
+import "./styles/index";
 
 import { createApp, h } from "vue";
 import { setupMyUII18n } from "myui";

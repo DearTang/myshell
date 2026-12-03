@@ -1,0 +1,50 @@
+// =============================================================================
+// SCSS 编译期常量（通过 vite additionalData 注入到每个 <style lang="scss">）
+// =============================================================================
+// 与 ompDesktop 的 src/styles/_variables.scss 同源：间距/圆角/时长/控件尺寸
+// 只在这里定义一份，SCSS 文件与组件样式共同消费。
+// CSS 自定义属性（--xxx）在 app.css 中定义。
+
+$font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+  'Helvetica Neue', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+$font-mono: 'JetBrains Mono', 'Fira Code', 'SF Mono', Consolas, 'Liberation Mono',
+  'Courier New', monospace;
+
+// 字号阶梯：值是 var()，运行期由 --fs-scale 整体缩放（真值由 myui 声明）。
+// 全仓禁止对 $fs-* 做 SCSS 算术（calc 内的 CSS 运算合法）。
+$fs-xs: var(--fs-xs, calc(12px * var(--fs-scale, 1)));
+$font-size-metadata: var(--font-size-metadata, calc(12px * var(--fs-scale, 1)));
+$fs-sm: var(--fs-sm, calc(13px * var(--fs-scale, 1)));
+$fs-md: var(--fs-md, calc(14px * var(--fs-scale, 1)));
+$fs-lg: var(--fs-lg, calc(16px * var(--fs-scale, 1)));
+$fs-xl: var(--fs-xl, calc(20px * var(--fs-scale, 1)));
+$fs-2xl: var(--fs-2xl, calc(24px * var(--fs-scale, 1)));
+$fs-3xl: var(--fs-3xl, calc(30px * var(--fs-scale, 1)));
+
+// 间距 4px 基准
+$space-1: 4px;
+$space-2: 8px;
+$space-3: 12px;
+$space-4: 16px;
+$space-5: 20px;
+$space-6: 24px;
+$space-8: 32px;
+$space-10: 40px;
+$space-12: 48px;
+
+// 圆角（ompDesktop 口径）
+$radius-sm: 6px;
+$radius-md: 8px;
+$radius-lg: 12px;
+$radius-full: 9999px;
+
+// 常用控件与图标尺寸
+$control-height-sm: 28px;
+$control-height-md: 32px;
+$icon-size: 16px;
+
+// 过渡时长
+$duration-fast: 120ms;
+$duration-base: 180ms;
+$duration-slow: 240ms;
+$ease-out: cubic-bezier(0.16, 1, 0.3, 1);

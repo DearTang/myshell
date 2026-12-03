@@ -26,6 +26,13 @@
 | React + TypeScript | Tauri 官方支持，类型安全 |
 | portable-pty | 本地终端 PTY（Win ConPTY / Unix openpty），真 PTY 让本地 shell 支持 TUI/颜色/resize |
 
+## MCP 可靠性阶段发现（阶段 268）
+- GUI 与 MCP 是两个进程，任务快照不能只保存在单一进程内存；落盘记录必须原子发布并跨进程加锁。
+- 终态和取消标记必须单调合并，否则 GUI 的迟到 running 更新会覆盖 MCP 的终态或取消请求。
+- `tokio::time::Instant` 与 `std::time::Instant` 不能混用；空闲超时需要在 `select!` 中等待并在输出时重置。
+- 外部归档路径必须逐条预校验，不能直接交给系统 `tar`；解压需在同文件系统临时目录完成后原子切换。
+- HTTP 化会改变客户端隔离边界；后续需以 `client_session_id` 替代 `client_pid`，不能直接复用现有 shell 键。
+
 ## 遇到的问题
 | 问题 | 解决方案 |
 |------|---------|

@@ -84,10 +84,7 @@ pub fn set_proxy_password(id: &str, password: &str, key: &[u8; 32]) -> Result<()
         .map_err(|e| format!("keyring set proxy: {}", e))
 }
 
-pub fn get_proxy_password(
-    id: &str,
-    key: &[u8; 32],
-) -> Result<Option<Zeroizing<String>>, String> {
+pub fn get_proxy_password(id: &str, key: &[u8; 32]) -> Result<Option<Zeroizing<String>>, String> {
     let account = proxy_account(id);
     let entry = Entry::new(SERVICE, &account).map_err(|e| format!("keyring entry: {}", e))?;
     match entry.get_password() {

@@ -1760,6 +1760,16 @@ export async function mcpExecResult(requestId: string, result: Record<string, un
   await invoke("mcp_exec_result", { requestId, result });
 }
 
+/** Forward a GUI-owned MCP task's output/state to the Rust task store. */
+export async function mcpTaskUpdate(event: Record<string, unknown>): Promise<void> {
+  await invoke("mcp_task_update", { event });
+}
+
+/** Ask the GUI to cancel the execution identified by this task id. */
+export async function mcpTaskCancel(taskId: string): Promise<boolean> {
+  return await invoke<boolean>("mcp_task_cancel", { taskId });
+}
+
 /**
  * Deliver the user's decision for an `mcp_confirm` request (the GUI-rendered
  * confirmation for destructive FILE operations: upload overwrite, remove,

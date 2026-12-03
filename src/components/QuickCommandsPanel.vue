@@ -7,7 +7,7 @@
      作用域下拉：MySelect 的 groups prop（v0.10.0）渲染「当前服务器/所有服务器」两个分组；
      「全局命令」顶项经默认插槽 el-option 保留（groups 渲染后仍渲染默认插槽，顺序不变）。 -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import {
   MyButton,
   MyDialog,
@@ -59,6 +59,7 @@ const loading = ref(false);
 const editing = ref<{ id: number | null; label: string; command: string } | null>(null);
 const saving = ref(false);
 const helpOpen = ref(false);
+const nameInputRef = ref<InstanceType<typeof MyInput> | null>(null);
 
 async function reload(): Promise<void> {
   loading.value = true;
@@ -99,14 +100,25 @@ function handleScopeChange(value: unknown): void {
   editing.value = null;
 }
 
+function openEditor(next: { id: number | null; label: string; command: string }): void {
+  helpOpen.value = false;
+  editing.value = next;
+  void nextTick(() => nameInputRef.value?.focus());
+}
+
+function closeEditor(): void {
+  editing.value = null;
+  void nextTick(() => {
+    document.querySelector<HTMLElement>(".qc-dialog .add-btn")?.focus({ preventScroll: true });
+  });
+}
+
 function startAdd(): void {
-  helpOpen.value = false; // 旧版编辑器子组件卸载重建，帮助态随之复位
-  editing.value = { id: null, label: "", command: "" };
+  openEditor({ id: null, label: "", command: "" });
 }
 
 function startEdit(item: QuickCommandItem): void {
-  helpOpen.value = false;
-  editing.value = { id: item.id, label: item.label, command: item.command };
+  openEditor({ id: item.id, label: item.label, command: item.command });
 }
 
 async function handleSave(): Promise<void> {
@@ -211,10 +223,11 @@ function lineCount(command: string): number {
 <template>
   <MyDialog
     :model-value="true"
-    title="快捷命令管理"
-    size="lg"
+    :width="640"
     align-center
     show-close
+    :close-on-press-escape="false"
+    :close-on-click-modal="false"
     hide-footer
     class="qc-dialog"
     body-class="qc-dialog-body"
@@ -254,12 +267,15 @@ function lineCount(command: string): number {
                 :variant="helpOpen ? 'primary' : 'secondary'"
                 size="small"
                 title="命令编写规则"
+                aria-label="命令编写规则"
+                :aria-expanded="helpOpen"
+                aria-controls="quick-command-help"
                 @click="helpOpen = !helpOpen"
               >
                 ?
               </MyButton>
             </div>
-            <div v-if="helpOpen" class="help-box">
+            <div v-if="helpOpen" id="quick-command-help" class="help-box">
               <div>• 每行一条命令，按顺序逐行发送到终端</div>
               <div>
                 • 以 <code class="help-code">#</code> 开头的行和空行会被跳过（注释）
@@ -273,35 +289,27 @@ function lineCount(command: string): number {
               <div>• 「设置 → 快捷命令」开启「智能等待」可自动等上一行输出静止后再发下一行（推荐）</div>
             </div>
             <div class="editor-field">
-              <label class="editor-label">
-                名称<span class="required-star">*</span>
-              </label>
               <MyInput
+                ref="nameInputRef"
                 v-model="editing.label"
-                bare
+                label="名称"
+                required
                 class="editor-input"
-                :class="{ 'field-error': !editing.label.trim() }"
                 placeholder="如：重启 nginx"
-                autofocus
               />
             </div>
             <div class="editor-field">
-              <label class="editor-label">
-                命令
-                <span class="required-star">*</span>
-                <span class="label-hint">每行一条，点标题旁 ? 查看写法</span>
-              </label>
               <MyTextArea
                 v-model="editing.command"
-                bare
+                label="命令（每行一条，点标题旁 ? 查看写法）"
+                required
                 class="editor-textarea"
-                :class="{ 'field-error': !editing.command.trim() }"
                 :placeholder="'sudo systemctl restart nginx\n# 清理 7 天前的日志\nfind /var/log -mtime +7 -delete\n\n# 需要等待交互提示时，用 ##delay:N 插入延迟：\n# mysql -u root -p\n# ##delay:800\n# mypassword'"
                 :rows="8"
               />
             </div>
             <div class="editor-actions">
-              <MyButton variant="secondary" @click="editing = null">取消</MyButton>
+              <MyButton variant="secondary" @click="closeEditor">取消</MyButton>
               <MyButton
                 variant="primary"
                 :disabled="!canSave"
@@ -315,7 +323,8 @@ function lineCount(command: string): number {
         </template>
         <template v-else>
           <MyButton variant="ghost" size="small" class="add-btn" @click="startAdd">
-            + 新增快捷命令
+            <MyIcon :size="14" name="Plus" aria-hidden="true" />
+            新增快捷命令
           </MyButton>
 
           <div v-if="loading" class="body-hint">加载中...</div>
@@ -365,15 +374,13 @@ function lineCount(command: string): number {
 </template>
 
 <style scoped>
-/* ── MyDialog 壳适配（class 经 attrs 透传到 el-dialog 根元素，故用 :global） ──
-   旧版 .body 是滚动区域（面板 max-height 88vh）；等价改为弹窗限高 + body 滚动。 */
-:global(.qc-dialog.el-dialog) {
-  display: flex;
-  flex-direction: column;
-  max-height: 88vh;
+/* MyDialog 自绘壳：弹窗限高，body 内部滚动。 */
+:global(html .qc-dialog.my-dialog) {
+  max-height: min(88dvh, 880px);
+  padding: 16px;
 }
 
-:global(.qc-dialog-body) {
+:global(html .qc-dialog-body.my-dialog__body) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -384,9 +391,7 @@ function lineCount(command: string): number {
   align-items: center;
   justify-content: space-between;
   border-bottom: 1px solid var(--border-default);
-  /* 左右负边距横贯弹窗全宽（抵消 .el-dialog 根元素 16px 内边距），内容保持 20px 缩进 */
-  margin: 0 calc(var(--el-dialog-padding-primary) * -1);
-  padding: 0 20px;
+  padding: 0 0 12px;
 }
 
 .header-title {
@@ -402,7 +407,7 @@ function lineCount(command: string): number {
 }
 
 .scope-row {
-  padding: 14px 20px;
+  padding: 12px 0;
   border-bottom: 1px solid var(--border-default);
   display: flex;
   align-items: center;
@@ -419,15 +424,14 @@ function lineCount(command: string): number {
 }
 
 .body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 12px 20px 20px;
+  min-height: 0;
+  padding: 16px 0 0;
 }
 
 .body-hint {
   padding: 24px;
   text-align: center;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--fs-sm);
 }
 
@@ -437,14 +441,14 @@ function lineCount(command: string): number {
 
 .add-btn {
   width: 100%;
-  padding: 10px;
-  background: var(--accent-primary-muted);
+  min-height: 36px;
+  gap: 8px;
+  padding: 8px 12px;
   color: var(--accent-primary);
   border: 1px dashed var(--border-accent);
   border-radius: var(--radius-md);
   font-size: var(--fs-sm);
   font-weight: 600;
-  cursor: pointer;
   margin-bottom: 12px;
 }
 
@@ -455,10 +459,10 @@ function lineCount(command: string): number {
 }
 
 .command-row {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
+  background: var(--surface-translucent);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 10px 12px;
+  padding: 12px;
 }
 
 .command-head {
@@ -480,26 +484,24 @@ function lineCount(command: string): number {
 
 .command-lines {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
 }
 
 .row-btn {
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  font-size: var(--fs-md);
-  cursor: pointer;
-  opacity: 0.8;
-  padding: 2px 4px;
-}
-
-.row-btn:hover:not(:disabled) {
-  opacity: 1;
+  min-width: 24px;
+  min-height: 24px;
+  color: var(--text-secondary);
 }
 
 .row-btn:disabled {
   cursor: not-allowed;
   opacity: 0.3;
+}
+
+.row-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .row-btn.danger {
@@ -569,59 +571,27 @@ function lineCount(command: string): number {
   color: var(--text-primary);
 }
 
-.editor-field {
-  display: flex;
-  flex-direction: column;
-}
-
-.editor-label {
-  font-size: var(--fs-xs);
-  color: var(--text-secondary);
-  margin-bottom: 4px;
-}
-
-.required-star {
-  color: var(--error);
-  margin-left: 3px;
-  font-weight: 700;
-}
-
-.label-hint {
-  color: var(--text-muted);
-  font-weight: 400;
-  margin-left: 6px;
-  font-size: var(--fs-2xs);
-}
-
 .editor-input,
 .editor-textarea {
   width: 100%;
-  background: var(--bg-input);
-  color: var(--text-primary);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  padding: 8px 10px;
-  font-size: var(--fs-sm);
-  outline: none;
-}
-
-/* 旧版 onFocus 逻辑：仅在有内容时高亮（等价的纯 CSS 写法） */
-.editor-input:not(:placeholder-shown):focus,
-.editor-textarea:not(:placeholder-shown):focus {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 3px var(--accent-primary-muted);
-}
-
-/* 旧版 global.css 的 field-error：必填项为空时红框，修正后消失 */
-.field-error {
-  border-color: var(--error) !important;
-  box-shadow: 0 0 0 3px var(--error-muted) !important;
 }
 
 .editor-textarea {
-  font-family: "Cascadia Code", "Fira Code", "JetBrains Mono", monospace;
+  font-family: "Cascadia Code", "Fira Code", monospace;
   resize: vertical;
   line-height: 1.5;
+}
+
+.editor-input :deep(.my-input__wrapper),
+.editor-textarea :deep(.my-textarea) {
+  background: var(--surface-translucent);
+  box-shadow: 0 0 0 1px var(--glass-border) inset;
+}
+
+.editor-input :deep(.my-input__wrapper):focus-within,
+.editor-textarea :deep(.my-textarea):focus-visible {
+  box-shadow: 0 0 0 1px var(--accent) inset, 0 0 0 3px var(--accent-primary-muted);
+  outline: none;
 }
 
 .editor-actions {

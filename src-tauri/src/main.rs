@@ -5,11 +5,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use myshell_core::*;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Listener, Manager, State};
-use rand::RngCore;
 use zeroize::Zeroizing;
 
 // ============ Tauri EventSink adapter ============
@@ -33,10 +33,88 @@ impl EventSink for WindowSink {
 // We use oneshot channels keyed by request_id to connect the waiting IPC
 // thread to the Tauri command handler.
 use tokio::sync::oneshot;
-type PendingExecMap = std::sync::Mutex<std::collections::HashMap<String, oneshot::Sender<serde_json::Value>>>;
-static PENDING_EXEC: std::sync::LazyLock<PendingExecMap> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(std::collections::HashMap::new())
-});
+type PendingExecMap =
+    std::sync::Mutex<std::collections::HashMap<String, oneshot::Sender<serde_json::Value>>>;
+static PENDING_EXEC: std::sync::LazyLock<PendingExecMap> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static MCP_TASKS: std::sync::LazyLock<mcp_tasks::TaskStore> =
+    std::sync::LazyLock::new(mcp_tasks::TaskStore::default);
+
+static CONNECTION_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Frontend → Rust task events. Output is base64 so chunk boundaries cannot
+/// corrupt UTF-8 and no remote bytes ever pass through a shell.
+#[tauri::command]
+fn mcp_task_update(event: serde_json::Value) -> Result<(), String> {
+    let id = event["task_id"].as_str().ok_or("missing task_id")?;
+    crate::path_safety::validate_component(id).map_err(|e| format!("invalid task_id: {e}"))?;
+    if let Some(chunk) = event["output_b64"].as_str() {
+        use base64::Engine as _;
+        let cleaned: String = chunk.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| format!("invalid output_b64: {e}"))?;
+        MCP_TASKS.append_output(id, event["stream"].as_str() == Some("stderr"), &bytes)?;
+    }
+    if let Some(status) = event["status"].as_str() {
+        let status = match status {
+            "running" => mcp_tasks::TaskStatus::Running,
+            "confirming" => mcp_tasks::TaskStatus::Confirming,
+            "succeeded" => mcp_tasks::TaskStatus::Succeeded,
+            "failed" => mcp_tasks::TaskStatus::Failed,
+            "cancelled" => mcp_tasks::TaskStatus::Cancelled,
+            "timed_out" => mcp_tasks::TaskStatus::TimedOut,
+            _ => mcp_tasks::TaskStatus::Unknown,
+        };
+        let result = event
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let error = event["error"].as_str().map(str::to_string);
+        let remote = event["possible_remote_still_running"]
+            .as_bool()
+            .unwrap_or(false);
+        let phase = event["phase"].as_str().unwrap_or("running").to_string();
+        if MCP_TASKS.get(id).is_ok() {
+            MCP_TASKS.patch(id, |r| {
+                r.status = status;
+                r.phase = phase;
+                r.result = result;
+                r.error = error;
+                r.possible_remote_still_running = remote;
+            })?;
+        } else {
+            let connection = event["connection"].as_str().unwrap_or("gui").to_string();
+            let mut record =
+                mcp_tasks::TaskRecord::new(id.to_string(), "exec_gui", connection, &phase);
+            record.connection_id = event["connection_id"].as_str().map(str::to_string);
+            record.session_id = event["session_id"].as_str().map(str::to_string);
+            record.tab_id = event["tab_id"].as_str().map(str::to_string);
+            record.status = status;
+            record.result = result;
+            record.error = error;
+            record.possible_remote_still_running = remote;
+            MCP_TASKS.put(record)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn mcp_task_cancel(app: tauri::AppHandle, task_id: String) -> Result<bool, String> {
+    MCP_TASKS.patch(&task_id, |r| r.cancel_requested = true)?;
+    let record = MCP_TASKS.get(&task_id)?;
+    if let Some(conn_id) = record.connection_id.as_ref() {
+        let _ = app.emit(
+            "mcp-gui-command",
+            serde_json::json!({
+                "action": "cancel_task", "connection_id": conn_id, "task_id": task_id
+            }),
+        );
+    }
+    Ok(true)
+}
 
 // ============ Connection Management Commands ============
 
@@ -85,7 +163,9 @@ fn save_connection(state: State<AppState>, mut config: ConnectionConfig) -> Resu
     }
 
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db::save_connection(&db, &key, &config).map_err(|e| e.to_string())
+    db::save_connection(&db, &key, &config).map_err(|e| e.to_string())?;
+    CONNECTION_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -99,10 +179,18 @@ fn delete_connection(state: State<AppState>, id: String) -> Result<(), String> {
     let purged_ids = db::delete_connection(&db, &id).map_err(|e| e.to_string())?;
     for pid in &purged_ids {
         if let Err(e) = secrets::delete_password(pid) {
-            log::warn!("[delete_connection] keyring purge password failed for {}: {}", pid, e);
+            log::warn!(
+                "[delete_connection] keyring purge password failed for {}: {}",
+                pid,
+                e
+            );
         }
         if let Err(e) = secrets::delete_proxy_password(pid) {
-            log::warn!("[delete_connection] keyring purge proxy password failed for {}: {}", pid, e);
+            log::warn!(
+                "[delete_connection] keyring purge proxy password failed for {}: {}",
+                pid,
+                e
+            );
         }
     }
     log::info!(
@@ -110,6 +198,7 @@ fn delete_connection(state: State<AppState>, id: String) -> Result<(), String> {
         id,
         purged_ids.len()
     );
+    CONNECTION_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
@@ -316,7 +405,6 @@ fn export_connections(
     })
 }
 
-
 /// Import connections + folders from an encrypted dump at `path`. Each
 /// imported connection gets a fresh UUID to avoid colliding with existing
 /// entries (so re-importing the same file is idempotent at the file level
@@ -337,7 +425,11 @@ fn import_connections(
 
     const MAX_IMPORT: usize = 5000;
     if dump.connections.len() > MAX_IMPORT {
-        return Err(format!("导入条目过多（{} > {}）", dump.connections.len(), MAX_IMPORT));
+        return Err(format!(
+            "导入条目过多（{} > {}）",
+            dump.connections.len(),
+            MAX_IMPORT
+        ));
     }
     if dump.folders.len() > 1000 {
         return Err("文件夹数量过多".to_string());
@@ -403,12 +495,11 @@ struct VaultStatus {
 #[tauri::command]
 fn vault_status(state: State<AppState>) -> VaultStatus {
     let initialized = vault::is_initialized();
-    let unlocked = state
-        .dek
-        .lock()
-        .map(|k| k.is_some())
-        .unwrap_or(false);
-    VaultStatus { initialized, unlocked }
+    let unlocked = state.dek.lock().map(|k| k.is_some()).unwrap_or(false);
+    VaultStatus {
+        initialized,
+        unlocked,
+    }
 }
 
 /// First-time setup:
@@ -617,7 +708,10 @@ fn verify_master_password_inner(passphrase: &str) -> Result<(), String> {
     // record_failure always returns Err with a friendly message — covers
     // both the "this attempt failed" case and the lockout / daily-limit
     // caps. We surface it so the UI can show "locked for N seconds".
-    Err(lockout.record_failure().err().unwrap_or_else(|| "密码错误".to_string()))
+    Err(lockout
+        .record_failure()
+        .err()
+        .unwrap_or_else(|| "密码错误".to_string()))
 }
 
 /// Verify login password (for the UI's inline password-check dialog).
@@ -794,17 +888,20 @@ struct BackupInfoUi {
 #[tauri::command]
 fn list_backups() -> Result<Vec<BackupInfoUi>, String> {
     let backups = backup::list_backups()?;
-    Ok(backups.into_iter().map(|b| {
-        let datetime = chrono::DateTime::from_timestamp(b.timestamp as i64, 0)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_else(|| b.timestamp.to_string());
-        BackupInfoUi {
-            version: b.version,
-            timestamp: b.timestamp,
-            files: b.files,
-            timestamp_str: datetime,
-        }
-    }).collect())
+    Ok(backups
+        .into_iter()
+        .map(|b| {
+            let datetime = chrono::DateTime::from_timestamp(b.timestamp as i64, 0)
+                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| b.timestamp.to_string());
+            BackupInfoUi {
+                version: b.version,
+                timestamp: b.timestamp,
+                files: b.files,
+                timestamp_str: datetime,
+            }
+        })
+        .collect())
 }
 
 /// Schedule a rollback to a specific version. The restore is applied at the
@@ -1019,9 +1116,7 @@ async fn check_for_updates() -> UpdateInfo {
     // creation-order or "latest" marker — both have been observed wrong.
     let releases = match json.as_array() {
         Some(arr) if !arr.is_empty() => arr,
-        _ => {
-            return update_info_error(&current_version, "未找到任何发布版本".to_string())
-        }
+        _ => return update_info_error(&current_version, "未找到任何发布版本".to_string()),
     };
     let latest_json = releases
         .iter()
@@ -1089,9 +1184,7 @@ async fn check_for_updates() -> UpdateInfo {
         .and_then(|v| v.as_array())
         .and_then(|arr| {
             arr.iter().find_map(|asset| {
-                let url = asset
-                    .get("browser_download_url")
-                    .and_then(|v| v.as_str())?;
+                let url = asset.get("browser_download_url").and_then(|v| v.as_str())?;
                 if !asset_suffix.is_empty() {
                     // Match by suffix (case-insensitive) so we pick the
                     // right-platform installer when a release carries both
@@ -1268,8 +1361,10 @@ fn get_feedback_log() -> Result<FeedbackLogInfo, String> {
         while !combined.is_char_boundary(start) {
             start += 1;
         }
-        combined = format!("[…earlier log truncated, showing last {} KiB…]\n", MAX_BYTES / 1024)
-            + &combined[start..];
+        combined = format!(
+            "[…earlier log truncated, showing last {} KiB…]\n",
+            MAX_BYTES / 1024
+        ) + &combined[start..];
     }
 
     // Defence-in-depth scrub: mask any IP / user@host that slipped through.
@@ -1294,14 +1389,11 @@ fn get_feedback_log() -> Result<FeedbackLogInfo, String> {
 #[cfg(target_os = "windows")]
 fn try_focus_existing_explorer(target: &std::path::Path) -> bool {
     use winapi::um::winuser::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
     };
 
-    let folder_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let folder_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
     if folder_name.is_empty() {
         return false;
@@ -1320,7 +1412,10 @@ fn try_focus_existing_explorer(target: &std::path::Path) -> bool {
         found: 0,
     };
 
-    extern "system" fn enum_proc(hwnd: winapi::shared::windef::HWND, lparam: winapi::shared::minwindef::LPARAM) -> winapi::shared::minwindef::BOOL {
+    extern "system" fn enum_proc(
+        hwnd: winapi::shared::windef::HWND,
+        lparam: winapi::shared::minwindef::LPARAM,
+    ) -> winapi::shared::minwindef::BOOL {
         unsafe {
             // Only consider visible windows.
             if IsWindowVisible(hwnd) == 0 {
@@ -1467,8 +1562,7 @@ fn save_feedback_zip(filename: String, data: Vec<u8>) -> Result<String, String> 
         .parent() // …/myshell/  (logs/ is one level down)
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("feedback");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("创建反馈目录失败: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建反馈目录失败: {e}"))?;
 
     // Disambiguate collisions with a counter.
     let mut path = dir.join(&safe_name);
@@ -1497,8 +1591,7 @@ fn clear_feedback_dir() -> Result<(), String> {
         return Ok(());
     }
 
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|e| format!("读取反馈目录失败: {e}"))?;
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("读取反馈目录失败: {e}"))?;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1531,7 +1624,11 @@ struct DownloadProgress {
 /// prior partial download. No signature verification (that'd require the full
 /// tauri-plugin-updater pipeline) — trust is HTTPS + explicit user consent.
 #[tauri::command]
-async fn download_update(app: tauri::AppHandle, window: tauri::WebviewWindow, url: String) -> Result<String, String> {
+async fn download_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<String, String> {
     let lower = url.trim().to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err("仅支持 http(s) 链接".to_string());
@@ -1591,15 +1688,14 @@ async fn download_update(app: tauri::AppHandle, window: tauri::WebviewWindow, ur
         if downloaded - last_emitted >= 32 * 1024 || total == 0 {
             let _ = window.emit(
                 "update_download_progress",
-                DownloadProgress {
-                    downloaded,
-                    total,
-                },
+                DownloadProgress { downloaded, total },
             );
             last_emitted = downloaded;
         }
     }
-    file.flush().await.map_err(|e| format!("写入文件失败: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("写入文件失败: {e}"))?;
     drop(file);
 
     // Final 100% event so the UI flips to "ready" even if the last chunk was
@@ -1660,17 +1756,20 @@ fn install_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
         // NUL-terminated wide strings; null_mut() for unused optional params.
         let ret = unsafe {
             ShellExecuteW(
-                null_mut(),        // hwnd
-                verb.as_ptr(),     // lpOperation = "runas" (elevate)
-                path_wide.as_ptr(),// lpFile = the installer exe
-                empty.as_ptr(),    // lpParameters = none
-                empty.as_ptr(),    // lpDirectory = none
-                SW_SHOWNORMAL,     // nShowCmd
+                null_mut(),         // hwnd
+                verb.as_ptr(),      // lpOperation = "runas" (elevate)
+                path_wide.as_ptr(), // lpFile = the installer exe
+                empty.as_ptr(),     // lpParameters = none
+                empty.as_ptr(),     // lpDirectory = none
+                SW_SHOWNORMAL,      // nShowCmd
             )
         };
         // ShellExecuteW returns a value > 32 on success, <= 32 on failure.
         if ret as usize <= 32 {
-            return Err(format!("启动安装器失败 (ShellExecuteW code: {})", ret as usize));
+            return Err(format!(
+                "启动安装器失败 (ShellExecuteW code: {})",
+                ret as usize
+            ));
         }
     }
 
@@ -1810,8 +1909,8 @@ fn set_app_settings(settings: AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("序列化设置失败: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(&settings).map_err(|e| format!("序列化设置失败: {e}"))?;
     std::fs::write(&path, json).map_err(|e| format!("写入设置失败: {e}"))?;
     Ok(())
 }
@@ -1844,12 +1943,14 @@ fn set_attachment_dir(dir: String) -> Result<String, String> {
     // that doesn't work.
     let p = std::path::Path::new(&dir);
     std::fs::create_dir_all(p).map_err(|e| format!("创建目录失败: {e}"))?;
-    let canonical = p.canonicalize()
+    let canonical = p
+        .canonicalize()
         .map_err(|e| format!("无法解析目录路径: {e}"))?
         .to_string_lossy()
         .to_string();
     // Persist the canonical path.
-    let setting_path = attachment_dir_setting_path().ok_or_else(|| "无法定位配置目录".to_string())?;
+    let setting_path =
+        attachment_dir_setting_path().ok_or_else(|| "无法定位配置目录".to_string())?;
     if let Some(parent) = setting_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
@@ -1873,7 +1974,11 @@ fn set_attachment_dir(dir: String) -> Result<String, String> {
 ///
 /// Returns the absolute path of the saved file.
 #[tauri::command]
-fn save_screenshot(data_url: String, connection_name: String, label: Option<String>) -> Result<String, String> {
+fn save_screenshot(
+    data_url: String,
+    connection_name: String,
+    label: Option<String>,
+) -> Result<String, String> {
     use base64::Engine as _;
 
     // Strip the `data:image/png;base64,` prefix.
@@ -1885,8 +1990,9 @@ fn save_screenshot(data_url: String, connection_name: String, label: Option<Stri
         .map_err(|e| format!("base64 解码失败: {e}"))?;
 
     // Resolve the attachment dir.
-    let dir_str = get_attachment_dir()
-        .ok_or_else(|| "未配置附件目录。请在「设置 → MCP 支持」中配置附件目录后重试。".to_string())?;
+    let dir_str = get_attachment_dir().ok_or_else(|| {
+        "未配置附件目录。请在「设置 → MCP 支持」中配置附件目录后重试。".to_string()
+    })?;
     let dir = std::path::Path::new(&dir_str);
     std::fs::create_dir_all(dir).map_err(|e| format!("附件目录不存在且无法创建: {e}"))?;
 
@@ -1969,8 +2075,8 @@ fn set_command_rules(rules: myshell_core::command_rules::CommandRules) -> Result
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(&rules)
-        .map_err(|e| format!("序列化命令规则失败: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(&rules).map_err(|e| format!("序列化命令规则失败: {e}"))?;
     // tmp + rename: a crash mid-write must not leave truncated JSON behind,
     // which would make every later load fail and (before this fix) silently
     // downgrade to the built-in defaults.
@@ -2177,10 +2283,16 @@ fn show_in_folder(path: String) -> Result<(), String> {
     {
         use std::process::Command;
         // xdg-open only opens directories, not "reveal file", so open the parent.
-        let target = if p.is_dir() { path.clone() } else {
-            p.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| path.clone())
+        let target = if p.is_dir() {
+            path.clone()
+        } else {
+            p.parent()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.clone())
         };
-        Command::new("xdg-open").arg(&target).spawn()
+        Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
             .map_err(|e| format!("无法打开文件管理器: {e}"))?;
         Ok(())
     }
@@ -2249,8 +2361,7 @@ fn apply_gpu_pref_if_disabled() {
         // the environment (e.g. a proxy flag set externally) and just tack
         // --disable-gpu on if it isn't already present.
         const FLAG: &str = "--disable-gpu";
-        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-            .unwrap_or_default();
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
         let merged = if existing.split_whitespace().any(|f| f == FLAG) {
             existing
         } else if existing.trim().is_empty() {
@@ -2458,10 +2569,18 @@ fn delete_folder(state: State<AppState>, path: String) -> Result<String, String>
     let outcome = db::delete_folder_recursive(&db, &trimmed).map_err(|e| e.to_string())?;
     for pid in &outcome.purged_conn_ids {
         if let Err(e) = secrets::delete_password(pid) {
-            log::warn!("[delete_folder] keyring purge password failed for {}: {}", pid, e);
+            log::warn!(
+                "[delete_folder] keyring purge password failed for {}: {}",
+                pid,
+                e
+            );
         }
         if let Err(e) = secrets::delete_proxy_password(pid) {
-            log::warn!("[delete_folder] keyring purge proxy password failed for {}: {}", pid, e);
+            log::warn!(
+                "[delete_folder] keyring purge proxy password failed for {}: {}",
+                pid,
+                e
+            );
         }
     }
     Ok(format!(
@@ -2495,7 +2614,9 @@ fn get_deleted_connections(state: State<AppState>) -> Result<Vec<DeletedConnecti
 #[tauri::command]
 fn restore_connection(state: State<AppState>, id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db::restore_connection(&db, &id).map_err(|e| e.to_string())
+    db::restore_connection(&db, &id).map_err(|e| e.to_string())?;
+    CONNECTION_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// Permanently delete a single recycled connection (from the RecycleDialog's
@@ -2506,10 +2627,18 @@ fn purge_connection(state: State<AppState>, id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db::hard_delete_connection(&db, &id).map_err(|e| e.to_string())?;
     if let Err(e) = secrets::delete_password(&id) {
-        log::warn!("[purge_connection] keyring purge password failed for {}: {}", id, e);
+        log::warn!(
+            "[purge_connection] keyring purge password failed for {}: {}",
+            id,
+            e
+        );
     }
     if let Err(e) = secrets::delete_proxy_password(&id) {
-        log::warn!("[purge_connection] keyring purge proxy password failed for {}: {}", id, e);
+        log::warn!(
+            "[purge_connection] keyring purge proxy password failed for {}: {}",
+            id,
+            e
+        );
     }
     Ok(())
 }
@@ -2522,21 +2651,25 @@ fn purge_all_deleted_connections(state: State<AppState>) -> Result<(), String> {
     let ids = db::purge_all_deleted(&db).map_err(|e| e.to_string())?;
     for id in &ids {
         if let Err(e) = secrets::delete_password(id) {
-            log::warn!("[purge_all_deleted_connections] keyring purge password failed for {}: {}", id, e);
+            log::warn!(
+                "[purge_all_deleted_connections] keyring purge password failed for {}: {}",
+                id,
+                e
+            );
         }
         if let Err(e) = secrets::delete_proxy_password(id) {
-            log::warn!("[purge_all_deleted_connections] keyring purge proxy password failed for {}: {}", id, e);
+            log::warn!(
+                "[purge_all_deleted_connections] keyring purge proxy password failed for {}: {}",
+                id,
+                e
+            );
         }
     }
     Ok(())
 }
 
 #[tauri::command]
-fn rename_connection(
-    state: State<AppState>,
-    id: String,
-    new_name: String,
-) -> Result<(), String> {
+fn rename_connection(state: State<AppState>, id: String, new_name: String) -> Result<(), String> {
     let trimmed = new_name.trim().to_string();
     if trimmed.is_empty() {
         return Err("名称不能为空".to_string());
@@ -2546,11 +2679,7 @@ fn rename_connection(
 }
 
 #[tauri::command]
-fn rename_folder(
-    state: State<AppState>,
-    old_path: String,
-    new_path: String,
-) -> Result<(), String> {
+fn rename_folder(state: State<AppState>, old_path: String, new_path: String) -> Result<(), String> {
     let old = normalize_folder_path(&old_path);
     let new = normalize_folder_path(&new_path);
     if old == "/" || new == "/" {
@@ -2639,11 +2768,7 @@ fn list_command_history(
 }
 
 #[tauri::command]
-fn set_command_history_pinned(
-    state: State<AppState>,
-    id: i64,
-    pinned: bool,
-) -> Result<(), String> {
+fn set_command_history_pinned(state: State<AppState>, id: i64, pinned: bool) -> Result<(), String> {
     let pinned_at = if pinned {
         Some(
             std::time::SystemTime::now()
@@ -2698,7 +2823,9 @@ fn add_quick_command(
         .map_err(|e| e.to_string())?;
     log::info!(
         "[quick-cmd] added id={} label={:?} scope={:?}",
-        new_id, label, connection_id
+        new_id,
+        label,
+        connection_id
     );
     Ok(new_id)
 }
@@ -2710,8 +2837,8 @@ fn list_quick_commands(
 ) -> Result<Vec<QuickCommandItem>, String> {
     let key = require_dek(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let rows = db::list_quick_commands(&db, &key, connection_id.as_deref())
-        .map_err(|e| e.to_string())?;
+    let rows =
+        db::list_quick_commands(&db, &key, connection_id.as_deref()).map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
         .map(|(id, cid, label, command, sort_order)| QuickCommandItem {
@@ -2871,8 +2998,8 @@ fn is_protected_write_path(path: &str) -> bool {
 
     // Unix system locations.
     let unix_blocks = [
-        "/etc/", "/usr/", "/boot/", "/bin/", "/sbin/", "/lib/", "/lib64/",
-        "/proc/", "/sys/", "/dev/",
+        "/etc/", "/usr/", "/boot/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/proc/", "/sys/",
+        "/dev/",
     ];
     for b in unix_blocks {
         if p.starts_with(b) {
@@ -2893,7 +3020,9 @@ async fn ssh_connect(
     let target = format!("{}@{}:{}", config.username, config.host, config.port);
     log::info!(
         "[ssh] connect requested: {} (auth={}, proxy={})",
-        target, config.auth_method, config.proxy_type
+        target,
+        config.auth_method,
+        config.proxy_type
     );
     // Resolve password from keyring here, not in ssh.rs, so the SSH module
     // doesn't need to know about the vault. Key auth uses private_key_pem
@@ -2933,7 +3062,7 @@ async fn ssh_connect(
     if config.proxy_type != "none" && config.proxy_password.is_none() {
         let key = require_dek(&state)?;
         config.proxy_password =
-        secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
+            secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
     }
     // hold_startup=true: GUI tab — the reader holds the login banner until
     // the frontend's ssh_output listener is attached (see ssh_ready).
@@ -2946,7 +3075,11 @@ async fn ssh_connect(
 }
 
 #[tauri::command]
-async fn ssh_send(state: State<'_, AppState>, session_id: String, data: String) -> Result<(), String> {
+async fn ssh_send(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
     // Cap per-call input. Normal typing is a few bytes; even a deliberate
     // paste is rarely >64 KiB. A 100 MB blob from a compromised renderer
     // would otherwise sit in the unbounded command channel and balloon
@@ -3015,10 +3148,7 @@ async fn ssh_send_zmodem_abort(
 /// Frontend signals the ZMODEM session is over (zmodem.js parsed ZFIN or user
 /// aborted). Switches the reader task back to Normal mode authoritatively.
 #[tauri::command]
-async fn ssh_zmodem_finish(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), String> {
+async fn ssh_zmodem_finish(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     ssh::zmodem_finish(&state, &session_id).await
 }
 
@@ -3060,7 +3190,8 @@ async fn local_connect(
 ) -> Result<String, String> {
     log::info!(
         "[local] connect requested: name={} shell={:?}",
-        config.name, config.shell_path
+        config.name,
+        config.shell_path
     );
     // No DEK/keyring resolution — a local shell has no credentials. The vault
     // must still be unlocked to list the connection row (enforced by
@@ -3100,10 +3231,7 @@ async fn local_resize(
 }
 
 #[tauri::command]
-async fn local_disconnect(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), String> {
+async fn local_disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     log::info!("[local:{}] disconnect requested", session_id);
     match local::disconnect(&state, &session_id).await {
         Ok(()) => {
@@ -3305,7 +3433,7 @@ async fn test_connection(
     {
         let key = require_dek(&state)?;
         config.proxy_password =
-        secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
+            secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
     }
 
     // ── 2. Dispatch under a 15s timeout ──
@@ -3319,9 +3447,7 @@ async fn test_connection(
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), probe)
         .await
-        .map_err(|_| {
-            "连接测试超时（15s）— 通常网络不可达、防火墙拦截、或服务未运行".to_string()
-        })?
+        .map_err(|_| "连接测试超时（15s）— 通常网络不可达、防火墙拦截、或服务未运行".to_string())?
 }
 
 /// Test the AI provider config with a minimal non-streaming request. Accepts
@@ -3547,10 +3673,7 @@ fn forward_list_rules(state: State<'_, AppState>) -> Result<Vec<ForwardRuleView>
 /// Create or update a rule. `id` empty means "new" (a UUID is minted here);
 /// a non-empty id updates in place, which is how the edit dialog works.
 #[tauri::command]
-fn forward_save_rule(
-    state: State<'_, AppState>,
-    rule: ForwardRuleView,
-) -> Result<String, String> {
+fn forward_save_rule(state: State<'_, AppState>, rule: ForwardRuleView) -> Result<String, String> {
     let id = if rule.id.is_empty() {
         uuid::Uuid::new_v4().to_string()
     } else {
@@ -3634,7 +3757,8 @@ async fn forward_start(state: State<'_, AppState>, id: String) -> Result<u16, St
     if config.conn_type != "local" && config.password.is_none() {
         config.password = secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
     }
-    if config.conn_type != "local" && config.proxy_password.is_none() && config.proxy_type != "none" {
+    if config.conn_type != "local" && config.proxy_password.is_none() && config.proxy_type != "none"
+    {
         config.proxy_password =
             secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
     }
@@ -3669,14 +3793,18 @@ async fn forward_start(state: State<'_, AppState>, id: String) -> Result<u16, St
     }
 
     let port = match rule.direction.as_str() {
-        "remote" => state
-            .port_forwards
-            .start_remote(&rule, &handle, &session_id)
-            .await?,
-        _ => state
-            .port_forwards
-            .start_local(&rule, &handle, &session_id)
-            .await?,
+        "remote" => {
+            state
+                .port_forwards
+                .start_remote(&rule, &handle, &session_id)
+                .await?
+        }
+        _ => {
+            state
+                .port_forwards
+                .start_local(&rule, &handle, &session_id)
+                .await?
+        }
     };
     log::info!(
         "[fwd:{}] {} tunnel up on {}:{} → {}:{}",
@@ -3931,7 +4059,11 @@ fn parse_server_info(raw: &str) -> ServerInfo {
         rest[..end].trim_end_matches('\r')
     }
 
-    let os_pretty = section(raw, "=OS=").lines().next().unwrap_or("").to_string();
+    let os_pretty = section(raw, "=OS=")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
     let kernel = section(raw, "=K=").lines().next().unwrap_or("").to_string();
     let cpu_cores = section(raw, "=C=")
         .lines()
@@ -4029,20 +4161,20 @@ fn parse_server_info(raw: &str) -> ServerInfo {
 
     // =DT= is two columns (total used) per partition in raw bytes; we sum
     // them for the aggregate disk usage number.
-    let (disk_total, disk_used) = section(raw, "=DT=").lines().fold(
-        (0u64, 0u64),
-        |(t, u), line| {
-            let v: Vec<&str> = line.split_whitespace().collect();
-            if v.len() >= 2 {
-                (
-                    t.saturating_add(v[0].parse::<u64>().unwrap_or(0)),
-                    u.saturating_add(v[1].parse::<u64>().unwrap_or(0)),
-                )
-            } else {
-                (t, u)
-            }
-        },
-    );
+    let (disk_total, disk_used) =
+        section(raw, "=DT=")
+            .lines()
+            .fold((0u64, 0u64), |(t, u), line| {
+                let v: Vec<&str> = line.split_whitespace().collect();
+                if v.len() >= 2 {
+                    (
+                        t.saturating_add(v[0].parse::<u64>().unwrap_or(0)),
+                        u.saturating_add(v[1].parse::<u64>().unwrap_or(0)),
+                    )
+                } else {
+                    (t, u)
+                }
+            });
 
     // =DM= is the per-partition `df -h` view: "dev size used use% mount".
     // Pick the busiest partition and keep its human-readable size/used.
@@ -4126,8 +4258,12 @@ fn rate_pair(s1: &str, s2: &str) -> (u64, u64) {
         }
         Some((v[0].parse().ok()?, v[1].parse().ok()?))
     };
-    let Some((a1, b1)) = parse(s1) else { return (0, 0) };
-    let Some((a2, b2)) = parse(s2) else { return (0, 0) };
+    let Some((a1, b1)) = parse(s1) else {
+        return (0, 0);
+    };
+    let Some((a2, b2)) = parse(s2) else {
+        return (0, 0);
+    };
     (a2.saturating_sub(a1), b2.saturating_sub(b1))
 }
 
@@ -4140,7 +4276,10 @@ fn cpu_busy_pct(s1: &str, s2: &str) -> f32 {
         if v.len() < 5 || v[0] != "cpu" {
             return None;
         }
-        let nums: Vec<u64> = v[1..].iter().filter_map(|x| x.parse::<u64>().ok()).collect();
+        let nums: Vec<u64> = v[1..]
+            .iter()
+            .filter_map(|x| x.parse::<u64>().ok())
+            .collect();
         if nums.len() < 4 {
             return None;
         }
@@ -4240,7 +4379,8 @@ mod server_info_tests {
     /// corrected "-/+ buffers/cache:" row, not Mem:'s inflated used.
     #[test]
     fn mem_usage_legacy_uses_buffers_cache_row() {
-        let raw = "=M=\n             total       used       free     shared    buffers     cached\n\
+        let raw =
+            "=M=\n             total       used       free     shared    buffers     cached\n\
                    Mem:       8192000000 7000000000 1192000000          0  500000000 3500000000\n\
                    -/+ buffers/cache: 3000000000 5192000000\n\
                    Swap:      4095996000          0 4095996000\n";
@@ -4367,7 +4507,10 @@ mod secret_path_tests {
         // exercises the walk-up branch without touching real secret files.
         let dir = dirs::config_dir().expect("config dir");
         let f = dir.join("myshell").join("no_such_dir_9f2c").join("f.bin");
-        assert!(is_secret_path(&f), "not-yet-created file inside <config>/myshell must be denied");
+        assert!(
+            is_secret_path(&f),
+            "not-yet-created file inside <config>/myshell must be denied"
+        );
     }
 
     #[test]
@@ -4477,9 +4620,10 @@ async fn sftp_upload(
     let sink = WindowSink(window);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()).insert(request_id.clone(), cancel.clone());
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(request_id.clone(), cancel.clone());
     let result = sftp::upload(
         &state,
         &session_id,
@@ -4491,9 +4635,10 @@ async fn sftp_upload(
     )
     .await;
     state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request_id);
     result
 }
 
@@ -4552,9 +4697,10 @@ async fn sftp_download(
     let sink = Arc::new(WindowSink(window));
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()).insert(request_id.clone(), cancel.clone());
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(request_id.clone(), cancel.clone());
     let result = sftp::download(
         &state,
         &session_id,
@@ -4567,9 +4713,10 @@ async fn sftp_download(
     )
     .await;
     state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request_id);
     result
 }
 
@@ -4582,9 +4729,9 @@ async fn sftp_cancel_transfer(
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     let cancels = state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match cancels.get(&request_id) {
         Some(flag) => {
             flag.store(true, Ordering::Relaxed);
@@ -4601,12 +4748,19 @@ async fn sftp_cancel_transfer(
 // surface by passing `source: "ftp"`.
 
 #[tauri::command]
-async fn ftp_connect(mut config: ConnectionConfig, state: State<'_, AppState>) -> Result<String, String> {
+async fn ftp_connect(
+    mut config: ConnectionConfig,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     let port = if config.port == 0 { 21 } else { config.port };
     log::info!(
         "[ftp] connect requested: {}@{}:{} (tls={}, passive={}, proxy={})",
-        config.username, config.host, port,
-        config.ftp_tls, config.ftp_passive, config.proxy_type
+        config.username,
+        config.host,
+        port,
+        config.ftp_tls,
+        config.ftp_passive,
+        config.proxy_type
     );
     // Resolve password from keyring here (same pattern as ssh_connect).
     if config.password.is_none() {
@@ -4616,7 +4770,7 @@ async fn ftp_connect(mut config: ConnectionConfig, state: State<'_, AppState>) -
     if config.proxy_type != "none" && config.proxy_password.is_none() {
         let key = require_dek(&state)?;
         config.proxy_password =
-        secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
+            secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
     }
     let target = format!("{}@{}:{}", config.username, config.host, port);
     let result = ftp::connect(&config).await;
@@ -4725,9 +4879,10 @@ async fn ftp_upload(
     )
     .await;
     state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request_id);
     result
 }
 
@@ -4764,23 +4919,21 @@ async fn ftp_download(
     )
     .await;
     state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request_id);
     result
 }
 
 /// Cancel an in-flight FTP transfer — same cancel table as SFTP transfers.
 #[tauri::command]
-async fn ftp_cancel_transfer(
-    request_id: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+async fn ftp_cancel_transfer(request_id: String, state: State<'_, AppState>) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     let cancels = state
-                        .transfer_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+        .transfer_cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match cancels.get(&request_id) {
         Some(flag) => {
             flag.store(true, Ordering::Relaxed);
@@ -4966,7 +5119,10 @@ struct ZmodemWriteOpenResult {
 ///   5. Uniform error strings — no path or OS-error echo, so this can't
 ///      serve as a write-target oracle.
 #[tauri::command]
-fn sz_open_write(path: String, state: State<'_, AppState>) -> Result<ZmodemWriteOpenResult, String> {
+fn sz_open_write(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<ZmodemWriteOpenResult, String> {
     // (0) Vault must be unlocked — same posture as the read side.
     require_dek(&state)?;
     if path.bytes().any(|b| b == 0) || path.len() > 4096 {
@@ -5049,7 +5205,9 @@ fn sz_write_chunk(
     if bytes.len() > MAX_CHUNK_BYTES {
         return Err("数据块过大".to_string());
     }
-    let end = offset.checked_add(bytes.len() as u64).ok_or("offset 溢出")?;
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or("offset 溢出")?;
     if end > MAX_TOTAL_BYTES {
         return Err("超过最大文件大小".to_string());
     }
@@ -5072,38 +5230,38 @@ fn sz_write_chunk(
 
 /// Close and flush a write handle.
 #[tauri::command]
-	fn sz_close(id: String, state: State<'_, AppState>) -> Result<(), String> {
-	    let mut files = state.zmodem_files.lock().map_err(|e| e.to_string())?;
-	    files.remove(&id);
-	    Ok(())
-	}
+fn sz_close(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let mut files = state.zmodem_files.lock().map_err(|e| e.to_string())?;
+    files.remove(&id);
+    Ok(())
+}
 
-	// ============ MCP Server Management ============
+// ============ MCP Server Management ============
 
-	/// Get the absolute path to myshell-mcp.exe.
-	#[tauri::command]
-	fn mcp_get_binary_path() -> Result<String, String> {
-	    mcp_tools::mcp_binary_path()
-	}
+/// Get the absolute path to myshell-mcp.exe.
+#[tauri::command]
+fn mcp_get_binary_path() -> Result<String, String> {
+    mcp_tools::mcp_binary_path()
+}
 
-	/// Detect installed AI tools and whether they have myshell configured.
-	#[tauri::command]
-	fn mcp_detect_tools() -> Vec<mcp_tools::AiToolInfo> {
-	    mcp_tools::mcp_detect_tools()
-	}
+/// Detect installed AI tools and whether they have myshell configured.
+#[tauri::command]
+fn mcp_detect_tools() -> Vec<mcp_tools::AiToolInfo> {
+    mcp_tools::mcp_detect_tools()
+}
 
-	/// Write myshell MCP config to a specific tool. Returns true if written, false if already configured.
-	#[tauri::command]
-	fn mcp_write_config(tool_id: String) -> Result<bool, String> {
-	    let binary_path = mcp_tools::mcp_binary_path()?;
-	    mcp_tools::mcp_write_config(&tool_id, &binary_path)
-	}
+/// Write myshell MCP config to a specific tool. Returns true if written, false if already configured.
+#[tauri::command]
+fn mcp_write_config(tool_id: String) -> Result<bool, String> {
+    let binary_path = mcp_tools::mcp_binary_path()?;
+    mcp_tools::mcp_write_config(&tool_id, &binary_path)
+}
 
-	/// Remove myshell from a tool's MCP config.
-	#[tauri::command]
-	fn mcp_remove_config(tool_id: String) -> Result<(), String> {
-	    mcp_tools::mcp_remove_config(&tool_id)
-	}
+/// Remove myshell from a tool's MCP config.
+#[tauri::command]
+fn mcp_remove_config(tool_id: String) -> Result<(), String> {
+    mcp_tools::mcp_remove_config(&tool_id)
+}
 
 // ============ Main ============
 
@@ -5147,12 +5305,14 @@ fn setup_file_logging() {
     // in the freshly opened daily file, not the pre-redirect stderr).
     let mut pruned = 0u32;
     if let Ok(entries) = std::fs::read_dir(&log_dir) {
-        let cutoff = std::time::SystemTime::now()
-            - std::time::Duration::from_secs(60 * 60 * 24 * 7);
+        let cutoff =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 24 * 7);
         for entry in entries.flatten() {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(mt) = meta.modified() {
-                    if mt < cutoff && entry.path().extension().and_then(|e| e.to_str()) == Some("log") {
+                    if mt < cutoff
+                        && entry.path().extension().and_then(|e| e.to_str()) == Some("log")
+                    {
                         if std::fs::remove_file(entry.path()).is_ok() {
                             pruned += 1;
                         }
@@ -5256,8 +5416,7 @@ fn set_windows_app_user_model_id() {}
 // re-publishing the file while ExitRequested deletes it. Otherwise the
 // watchdog can win the race and leave a stale port behind that outlives the
 // process.
-static GUI_SHUTTING_DOWN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static GUI_SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 //
 // Detect a running MyShell GUI at startup, before any window/DB work. If one
@@ -5286,7 +5445,7 @@ fn acquire_single_instance_lock() -> Result<bool, String> {
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::synchapi::{CreateMutexW, WaitForSingleObject};
     use winapi::um::winbase::{WAIT_ABANDONED, WAIT_OBJECT_0};
-    use winapi::um::winuser::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MessageBoxW};
+    use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL};
 
     const MUTEX_NAME: &str = "Global\\MyShellSingleInstanceMutex";
 
@@ -5386,8 +5545,10 @@ fn acquire_single_instance_lock() -> Result<bool, String> {
         // another session and we lack PROCESS_TERMINATE rights). Tell the
         // user and bail — starting anyway would corrupt the single-instance
         // invariant.
-        let msg = wide("无法结束已运行的 MyShell 实例（可能权限不足或进程无响应）。\n\
-                       请手动在任务管理器中结束 myshell.exe 后重试。");
+        let msg = wide(
+            "无法结束已运行的 MyShell 实例（可能权限不足或进程无响应）。\n\
+                       请手动在任务管理器中结束 myshell.exe 后重试。",
+        );
         MessageBoxW(
             std::ptr::null_mut(),
             msg.as_ptr(),
@@ -5598,7 +5759,9 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// through to the force-kill fallback — the caller re-checks the mutex.
 #[cfg(windows)]
 fn shutdown_existing_via_ipc() {
-    let Some(dir) = dirs::config_dir() else { return };
+    let Some(dir) = dirs::config_dir() else {
+        return;
+    };
     let port_file = dir.join("myshell").join("gui-ipc-port");
     let Ok(raw) = std::fs::read_to_string(&port_file) else {
         log::warn!("[single-instance] 无 gui-ipc-port 文件，跳过优雅退出");
@@ -5615,7 +5778,10 @@ fn shutdown_existing_via_ipc() {
         return;
     };
     let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        log::warn!("[single-instance] IPC 端口 {} 连接失败（stale port file?）", port);
+        log::warn!(
+            "[single-instance] IPC 端口 {} 连接失败（stale port file?）",
+            port
+        );
         return;
     };
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
@@ -5814,15 +5980,20 @@ pub fn run() {
         upload_caps: Arc::new(Mutex::new(HashMap::new())),
     };
 
+    let _ = MCP_TASKS.reconcile_kind("exec_gui", "GUI 已重启，无法确认此前任务是否仍在运行");
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
+        .manage(MCP_TASKS.clone())
         .manage(PendingConfirm {
             map: std::sync::Mutex::new(HashMap::new()),
             busy: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            mcp_task_update,
+            mcp_task_cancel,
             vault_status,
             setup_vault,
             unlock_vault,
@@ -6225,6 +6396,70 @@ pub fn run() {
                 });
             }
 
+fn ipc_connection_metadata(
+    state: &AppState,
+    key: &[u8; 32],
+    action: &str,
+    cmd: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let connections = db::get_all_connections(&db, &key).map_err(|e| e.to_string())?;
+    let revision = CONNECTION_REVISION.load(std::sync::atomic::Ordering::SeqCst);
+    let metadata = |c: &ConnectionConfig| {
+        serde_json::json!({
+            "connection_id": c.id,
+            "name": c.name,
+            "conn_type": c.conn_type,
+            "group_path": c.group_path,
+        })
+    };
+
+    if action == "connection_list" {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "connection_revision": revision,
+            "connections": connections.iter().map(metadata).collect::<Vec<_>>(),
+        }));
+    }
+
+    let query = cmd["query"].as_str().unwrap_or("").trim();
+    if query.is_empty() {
+        return Ok(serde_json::json!({"ok": false, "error": "missing query"}));
+    }
+    let expected_type = cmd["expected_type"].as_str().filter(|t| !t.is_empty());
+    let type_ok = |c: &ConnectionConfig| expected_type.map_or(true, |t| c.conn_type == t);
+    let path_matches = |c: &ConnectionConfig| {
+        format!("{}/{}", c.group_path.trim_end_matches('/'), c.name) == query
+    };
+
+    // Name and group-path matches are exact; host matching is case-insensitive.
+    for matches in [
+        connections.iter().filter(|c| c.name == query && type_ok(c)).collect::<Vec<_>>(),
+        connections.iter().filter(|c| path_matches(c) && type_ok(c)).collect(),
+        connections.iter().filter(|c| c.host.eq_ignore_ascii_case(query) && type_ok(c)).collect(),
+    ] {
+        if matches.len() == 1 {
+            let mut result = metadata(matches[0]);
+            result["ok"] = serde_json::Value::Bool(true);
+            result["connection_revision"] = serde_json::json!(revision);
+            return Ok(result);
+        }
+        if matches.len() > 1 {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "error": "ambiguous connection query",
+                "connection_revision": revision,
+                "candidates": matches.iter().map(|c| metadata(c)).collect::<Vec<_>>(),
+            }));
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": false,
+        "error": "connection not found",
+        "connection_revision": revision,
+    }))
+}
+
 /// Handle ONE localhost IPC connection end-to-end: bounded request read,
 /// JSON parse, token auth, action dispatch. Runs on its own thread so a slow
 /// client or a long exec_in_tab wait never stalls the accept loop.
@@ -6270,6 +6505,43 @@ fn handle_ipc_connection(
     }
 
     match action {
+                            "health_info" => {
+                                let response = serde_json::json!({
+                                    "ok": true,
+                                    "gui_version": env!("CARGO_PKG_VERSION"),
+                                    "connection_revision": CONNECTION_REVISION.load(std::sync::atomic::Ordering::SeqCst),
+                                    "capabilities": ["connection_list", "resolve_connection"],
+                                });
+                                let _ = writeln!(reader.get_mut(), "{}", response);
+                            }
+                            "connection_list" | "resolve_connection" => {
+                                let state = ipc_handle.state::<AppState>();
+                                let response = match require_dek(&state) {
+                                    Err(error) => serde_json::json!({
+                                        "ok": false,
+                                        "error_kind": "vault_locked",
+                                        "error": error,
+                                    }),
+                                    Ok(key) => match ipc_connection_metadata(&state, &key, action, &cmd) {
+                                        Ok(value) => value,
+                                        Err(error) => serde_json::json!({"ok": false, "error": error}),
+                                    },
+                                };
+                                let _ = writeln!(reader.get_mut(), "{}", response);
+                            }
+                            "mcp_task_cancel" => {
+                                let task_id = cmd["task_id"].as_str().unwrap_or("").to_string();
+                                let store = ipc_handle.state::<mcp_tasks::TaskStore>();
+                                match store.patch(&task_id, |r| r.cancel_requested = true) {
+                                    Ok(record) => {
+                                        if let Some(conn_id) = record.connection_id {
+                                            let _ = ipc_handle.emit("mcp-gui-command", serde_json::json!({"action": "cancel_task", "task_id": task_id, "connection_id": conn_id}));
+                                        }
+                                        let _ = writeln!(reader.get_mut(), "{{\"ok\":true,\"termination_requested\":true}}");
+                                    }
+                                    Err(e) => { let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":{}}}", serde_json::to_string(&e).unwrap()); }
+                                }
+                            }
                             // MyShell asks us to exit so it can take over.
                             // app.exit(0) flows through RunEvent::ExitRequested
                             // (drain_all_sessions + port-file cleanup). Ack
@@ -6327,6 +6599,27 @@ fn handle_ipc_connection(
                                     return;
                                 }
 
+                                let task_id = cmd["task_id"].as_str().filter(|s| !s.is_empty());
+                                if let Some(task_id) = task_id {
+                                    // Acknowledged immediately: the frontend owns the
+                                    // execution lifetime and streams task updates via
+                                    // mcp_task_update, so IPC teardown cannot orphan it.
+                                    if let Err(e) = ipc_handle.emit("mcp-gui-command", serde_json::json!({
+                                        "action": "exec_in_tab", "request_id": format!("task-{}", uuid::Uuid::new_v4()),
+                                        "connection_id": conn_id, "command": command,
+                                        "timeout": timeout_secs, "task_id": task_id,
+                                        "max_runtime_secs": cmd["max_runtime_secs"].as_u64().unwrap_or(86400),
+                                        "idle_timeout_secs": cmd["idle_timeout_secs"].as_u64().unwrap_or(0),
+                                        "hard_timeout_secs": cmd["timeout"].as_u64().unwrap_or(30),
+                                        "session_allowed": cmd["session_allowed"].as_bool().unwrap_or(false),
+                                        "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                    })) {
+                                        let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"emit failed\"}}");
+                                        return;
+                                    }
+                                    let _ = writeln!(reader.get_mut(), "{{\"ok\":true,\"accepted\":true,\"task_id\":{}}}", serde_json::to_string(task_id).unwrap());
+                                    return;
+                                }
                                 // Generate a unique request_id for this exec.
                                 let request_id = uuid::Uuid::new_v4().to_string();
 
@@ -6892,19 +7185,13 @@ fn drain_all_sessions(app_handle: &tauri::AppHandle) {
         let Ok(sessions) = state.ssh_sessions.lock() else {
             return;
         };
-        sessions
-            .values()
-            .map(|s| s.command_tx.clone())
-            .collect()
+        sessions.values().map(|s| s.command_tx.clone()).collect()
     };
     let local_senders: Vec<_> = {
         let Ok(sessions) = state.local_sessions.lock() else {
             return;
         };
-        sessions
-            .values()
-            .map(|s| s.command_tx.clone())
-            .collect()
+        sessions.values().map(|s| s.command_tx.clone()).collect()
     };
     let ftp_count = {
         let Ok(mut sessions) = state.ftp_sessions.lock() else {

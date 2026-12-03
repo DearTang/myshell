@@ -9,10 +9,9 @@
      deleteConnection + copyConnection + saveFolder + deleteFolder + renameFolder +
      renameConnection(@/api) 后 reloadConnections()。 -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, defineComponent, h, onMounted, ref, watch } from "vue";
 import { ElMessageBox } from "element-plus";
 import {
-  MyBadge,
   MyDialog,
   MyDropdown,
   MyEmpty,
@@ -22,6 +21,7 @@ import {
   MyStatusDot,
   toast,
   type MyDropdownItem,
+  registerIcon,
 } from "myui";
 import {
   type ConnectionConfig,
@@ -42,8 +42,34 @@ import { useConnectionDrag } from "@/composables/useConnectionDrag";
 
 defineOptions({ name: "AppSidebar" });
 
-/** 侧栏是否处于收起态。由壳层（App.vue）传入 —— 折叠入口在顶栏与侧栏顶排
- *  两处（侧栏隐藏时顶栏那枚才可达），状态本身仍归 ui store。 */
+// OMP Desktop 的细描边图标，统一覆盖在 myui 内置粗线图标之上。
+const ompIcon = (...paths: string[]) =>
+  defineComponent({
+    render() {
+      return h(
+        "svg",
+        {
+          viewBox: "0 0 24 24",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": 1.5,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          width: "1em",
+          height: "1em",
+          "aria-hidden": "true",
+        },
+        paths.map((d) => h("path", { d })),
+      );
+    },
+  });
+
+registerIcon("OmpArrowRight", ompIcon("m9 6 6 6-6 6"));
+registerIcon("OmpArrowDown", ompIcon("m6 9 6 6 6-6"));
+registerIcon("Move", ompIcon("M5 12h14m-6-6 6 6-6 6"));
+registerIcon("MoreVertical", ompIcon("M12 6h.01M12 12h.01M12 18h.01"));
+
+/** 侧栏是否处于收起态。由壳层（App.vue）传入，宽度规则由 app.css 接管。 */
 const props = defineProps<{
   collapsed?: boolean;
 }>();
@@ -174,7 +200,7 @@ const menu = ref<CtxMenu | null>(null);
 const searchQuery = ref("");
 
 // 主题切换（主题所有权在新壳层 store/ui；持久化 key 由 store 管理）
-const isDark = computed(() => ui.themeChoice === "dark");
+const isDark = computed(() => ui.isDark);
 function toggleTheme(): void {
   setThemeChoice(isDark.value ? "light" : "dark");
 }
@@ -194,24 +220,24 @@ const ROW_MENU_ITEMS: MyDropdownItem[] = [
   { command: "edit", label: "编辑", name: "EditPen" },
   { command: "rename", label: "重命名", name: "EditPen" },
   { command: "copy", label: "复制", name: "CopyDocument" },
+  { command: "move", label: "移动到文件夹…", name: "Move" },
   { command: "delete", label: "删除", name: "Delete", danger: true },
 ];
 
-function rowMenuItems(): MyDropdownItem[] {
-  return ROW_MENU_ITEMS.map((it) => ({ ...it }));
+function rowMenuItems(disabled = false): MyDropdownItem[] {
+  return ROW_MENU_ITEMS.map((it) => ({
+    ...it,
+    disabled: disabled || (it.command === "move" && (searchQuery.value.trim().length > 0 || connectionsStore.folders.length === 0)),
+  }));
 }
 
 // ── 长按拖拽移动到文件夹 ─────────────────────────────────────────────────────
 // 拖拽期间列表切换为 folders-only 视图（全部展开），避免为够到目标文件夹而
 // 滚过一长串连接。onMoved 自动展开目标文件夹并刷新；onMoveError 弹错误提示。
-const { dragState, beginDrag } = useConnectionDrag({
-  onMoved: (targetFolderPath) => {
-    expanded.value = new Set((() => {
-      const next = new Set(expanded.value);
-      next.add(targetFolderPath);
-      return next;
-    })());
-    void reloadConnections();
+const { dragState, beginDrag, moveToFolder, moveInFlight } = useConnectionDrag({
+  onMoved: async (targetFolderPath) => {
+    expanded.value = new Set([...expanded.value, targetFolderPath]);
+    await reloadConnections();
   },
   onMoveError: (connId, err) => {
     toast(`移动失败: ${err}`, { type: "error" });
@@ -219,6 +245,49 @@ const { dragState, beginDrag } = useConnectionDrag({
   },
 });
 const isDragging = computed(() => dragState.value !== null);
+
+// ── 键盘可达的「移动到文件夹…」对话框 ───────────────────────────────────────
+const movePickerOpen = ref(false);
+const movePickerConnId = ref("");
+const moveError = ref("");
+const movePickerConnections = computed(() =>
+  connectionsStore.connections
+    .filter((conn) => !searchQuery.value.trim() || filteredConnections.value.some((item) => item.id === conn.id))
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name, "zh")),
+);
+const movePickerConn = computed(
+  () => movePickerConnections.value.find((conn) => conn.id === movePickerConnId.value) ?? null,
+);
+const folderChoices = computed(() => [
+  { path: "/", label: "根目录" },
+  ...connectionsStore.folders
+    .filter((path) => path !== "/")
+    .map((path) => ({ path, label: path.replace(/^\/+/, "") })),
+]);
+
+function openConnectionMovePicker(): void {
+  movePickerConnId.value = movePickerConnections.value[0]?.id ?? "";
+  selectedMoveFolder.value = "/";
+  moveError.value = "";
+  movePickerOpen.value = true;
+}
+
+async function confirmMoveTarget(): Promise<void> {
+  const conn = movePickerConn.value;
+  const folderPath = selectedMoveFolder.value;
+  if (!conn || !folderPath || moveInFlight || isDragging) return;
+  moveError.value = "";
+  try {
+    await moveToFolder(conn.id, folderPath);
+    movePickerOpen.value = false;
+  } catch (err) {
+    // onMoveError also toasts; keep the reason in the dialog for retry.
+    moveError.value = String(err);
+  }
+}
+
+const selectedMoveFolder = ref("/");
 
 // ── 搜索过滤 ────────────────────────────────────────────────────────────────
 const filteredConnections = computed<ConnectionConfig[]>(() => {
@@ -444,6 +513,13 @@ function onRowMenuCommand(item: MyDropdownItem, conn: ConnectionConfig): void {
     case "copy":
       rowMenuCopy(conn);
       break;
+    case "move":
+      if (searchQuery.value.trim() || connectionsStore.folders.length === 0 || moveInFlight) return;
+      movePickerConnId.value = conn.id;
+      selectedMoveFolder.value = "/";
+      moveError.value = "";
+      movePickerOpen.value = true;
+      break;
     case "delete":
       rowMenuDelete(conn);
       break;
@@ -466,7 +542,7 @@ const ROW_INTERACTIVE_SELECTOR =
 
 /** 连接行 pointerdown 入口：长按拖拽仅树形视图可用（搜索平铺行不可拖，与旧版一致）。 */
 function onConnPointerDown(conn: ConnectionConfig, noDrag: boolean, e: PointerEvent): void {
-  if (noDrag) return;
+  if (noDrag || isDragging.value || movePickerOpen.value) return;
   const target = e.target;
   if (target instanceof Element && target.closest(ROW_INTERACTIVE_SELECTOR)) return;
   beginDrag(conn, e);
@@ -502,6 +578,10 @@ function ctxDeleteFolder(): void {
   if (p) handleDeleteFolder(p);
   closeMenu();
 }
+function ctxMoveConnection(): void {
+  closeMenu();
+  openConnectionMovePicker();
+}
 // 行内 ⋯ 菜单：菜单项的 command 直接带连接对象，MyDropdown 点击后收起。
 function rowMenuConnect(c: ConnectionConfig): void {
   handleConnect(c);
@@ -529,11 +609,16 @@ function openFeedback(): void {
   ui.showFeedback = true;
 }
 
-// 拖拽提示里的当前目标（去掉根斜杠再展示）
+// 根目录在文件夹树中不单独渲染，命中它等同于空白落点。
 const dragHintTarget = computed<string | null>(() => {
   const p = dragState.value?.hoverFolderPath ?? null;
   return p && p !== "/" ? (p.startsWith("/") ? p.slice(1) : p) : null;
 });
+
+const dragPreviewStyle = computed(() => ({
+  left: `${Math.min((dragState.value?.pointerX ?? 0) + 14, window.innerWidth - 224)}px`,
+  top: `${Math.min((dragState.value?.pointerY ?? 0) + 14, window.innerHeight - 52)}px`,
+}));
 </script>
 
 <template>
@@ -574,6 +659,15 @@ const dragHintTarget = computed<string | null>(() => {
              重复（同一视觉行出现两次，用户实报），删除以换顶排宽度。 -->
         <!-- 设置入口只在顶栏（右上角），此处不再重复，避免头部一行过挤 -->
         <MyIconButton
+          v-if="connectionsStore.folders.length > 0 && !searchQuery"
+          title="移动连接"
+          class="icon-btn"
+          label="移动连接"
+          size="15"
+          name="Move"
+          @click="openConnectionMovePicker"
+        />
+        <MyIconButton
           title="刷新"
           class="icon-btn"
           label="刷新"
@@ -608,15 +702,13 @@ const dragHintTarget = computed<string | null>(() => {
       </div>
 
       <!-- 右：侧栏收起/展开（与 ompDesktop 同构：常规动作贴最左，折叠钮单独靠右）。
-           这一枚是**唯一**的折叠入口 —— 侧栏折叠态改为宽度归零而非 display:none
-           （见 app.css 的 .app-shell.sidebar-collapsed），所以折叠后它仍然可点，
-           不需要顶栏兜底钮，也不需要在壳层左缘埋 hover 热区。 -->
+           折叠后只留窄条里的这枚按钮，连接树与常规动作隐藏。 -->
       <MyIconButton
         :title="props.collapsed ? '显示侧栏' : '隐藏侧栏'"
         class="icon-btn"
         :label="props.collapsed ? '显示侧栏' : '隐藏侧栏'"
         size="15"
-        :name="props.collapsed ? 'Expand' : 'Fold'"
+        :name="props.collapsed ? 'PanelLeftOpen' : 'PanelLeftClose'"
         :aria-expanded="!props.collapsed"
         @click="emit('toggle-collapse')"
       />
@@ -640,7 +732,7 @@ const dragHintTarget = computed<string | null>(() => {
     <!-- 连接列表：树形（分组层级 + 徽标 + 拖拽）。列表/网格两种平铺视图已移除
          —— 用户要求侧栏只走树形；平铺在连接量大时丢掉分组语义，且树形本身
          已支持折叠/展开，覆盖了那两种视图的使用场景。 -->
-    <div class="list" @contextmenu="onBlankContext">
+    <div class="list" @click="closeMenu" @contextmenu="onBlankContext">
       <!-- 拖拽横幅：说明手势语义 + 当前落点，用户永远不必猜 -->
       <div v-if="isDragging" class="drag-hint">
         <span class="drag-hint-title">正在移动「{{ dragState?.connName ?? "" }}」</span>
@@ -661,30 +753,26 @@ const dragHintTarget = computed<string | null>(() => {
           @click="toggle(row.node.path)"
           @contextmenu="onFolderContext(row.node, $event)"
         >
-          <!-- 展开指示：myui MyIcon 箭头。折叠=ArrowRight、展开=ArrowDown，
-               两个独立图标（非旋转同一图标），方向语义更直白。
-               注：ArrowRight 需 myui ≥0.27（0.18 无此图标名，会渲染成 Unknown）。 -->
-          <MyIcon class="chevron" :name="row.isOpen ? 'ArrowDown' : 'ArrowRight'" :size="14" />
+          <!-- OMP Desktop 细描边箭头：折叠向右、展开向下。 -->
+          <MyIcon class="chevron" :name="row.isOpen ? 'OmpArrowDown' : 'OmpArrowRight'" :size="14" />
           <!-- 颜色交给 CSS（.folder-emoji / .folder-emoji.open / :hover），
                内联 :color 会挡住悬停变色（内联优先级高于类选择器） -->
           <span class="folder-emoji" :class="{ open: row.isOpen }">
             <MyIcon :size="14" :icon="row.isOpen ? 'FolderOpened' : 'Folder'" />
           </span>
           <span class="folder-name" :title="row.node.name">{{ row.node.name }}</span>
-          <MyBadge
-        v-if="row.node.totalConns > 0"
-        class="folder-count"
-        type="info"
-        :value="row.node.totalConns"
-        :title="`本文件夹及其子文件夹共 ${row.node.totalConns} 个连接`"
-      />
+          <span
+            v-if="row.node.totalConns > 0"
+            class="folder-count"
+            :title="`本文件夹及其子文件夹共 ${row.node.totalConns} 个连接`"
+          >{{ row.node.totalConns }}</span>
         </div>
 
         <!-- 连接行：双击/回车连接；长按拖拽移动；右键仅抑制系统菜单（动作在 ⋯ 菜单） -->
         <div
           v-else
           class="conn-row"
-          :class="{ 'is-dragged': dragState?.connId === row.conn.id }"
+          :class="{ 'is-dragged': dragState?.connId === row.conn.id, 'no-drag': row.noDrag || isDragging }"
           :style="{ paddingLeft: `${12 + row.depth * 12}px` }"
           tabindex="0"
           @pointerdown="onConnPointerDown(row.conn, row.noDrag, $event)"
@@ -692,6 +780,16 @@ const dragHintTarget = computed<string | null>(() => {
           @keydown.enter="handleConnect(row.conn)"
           @contextmenu.prevent
         >
+          <button
+            v-if="!row.noDrag && !movePickerOpen && !moveInFlight"
+            type="button"
+            class="conn-drag-handle"
+            :disabled="isDragging"
+            :aria-label="`拖动「${row.conn.name}」移动到文件夹`"
+            title="按住并拖到文件夹以移动"
+            @pointerdown.stop.prevent="beginDrag(row.conn, $event, 0)"
+            @click.stop
+          ><MyIcon :size="14" name="Grip" /></button>
           <ConnIcon class="conn-icon" :type="connTypeOf(row.conn)" :size="16" />
           <div
             class="conn-main"
@@ -705,18 +803,19 @@ const dragHintTarget = computed<string | null>(() => {
             <span v-if="row.showGroupPath" class="conn-host">{{ row.conn.host }}:{{ row.conn.port }}</span>
           </div>
           <MyDropdown
-          trigger="click"
-          placement="bottom-end"
-          :items="rowMenuItems()"
-          @command="(item) => onRowMenuCommand(item, row.conn)"
-        >
+            trigger="click"
+            placement="bottom-end"
+            :items="rowMenuItems(row.noDrag || isDragging)"
+            :disabled="isDragging"
+            @command="(item) => onRowMenuCommand(item, row.conn)"
+          >
           <!-- MyDropdown 的 default 插槽**就是触发元素**（EP ElDropdown 把它当
                reference）。迁移时只写了 items/trigger/@command 而漏了这个插槽，
                等于一个触发点都没有 —— 菜单永远弹不出来，表现为「⋯ 点不动」。
                这里用 MyIconButton 补回触发钮，与行内其他动作钮同一套观感。 -->
-          <MyIconButton
-            title="更多操作" class="conn-more" label="更多操作" size="15" name="More" />
-        </MyDropdown>
+            <MyIconButton
+              title="更多操作" class="conn-more" label="更多操作" size="15" name="MoreVertical" />
+          </MyDropdown>
         </div>
       </template>
 
@@ -742,6 +841,18 @@ const dragHintTarget = computed<string | null>(() => {
       />
     </div>
 
+    <!-- 玻璃浮卡跟随指针；pointer-events:none 保证 elementFromPoint 穿过浮卡命中文件夹。 -->
+    <div
+      v-if="isDragging"
+      class="drag-preview"
+      :style="dragPreviewStyle"
+      aria-hidden="true"
+    >
+      <ConnIcon :type="dragState?.connType ?? 'ssh'" :size="16" />
+      <span class="drag-preview-name">{{ dragState?.connName ?? "" }}</span>
+      <MyIcon :size="13" name="Grip" />
+    </div>
+
     <!-- 版本页脚：点版本打开关于；💬 反馈阻止冒泡。更新点出现时贴右缘。 -->
     <div
       v-if="ui.appVersion"
@@ -758,25 +869,29 @@ const dragHintTarget = computed<string | null>(() => {
         glow
         aria-label="发现新版本"
       />
-      <span
+      <button
+        type="button"
         class="feedback-icon"
         :class="{ 'no-push': !updateAvailable }"
         title="反馈与建议"
+        aria-label="反馈与建议"
         @click.stop="openFeedback"
-      ><MyIcon :size="13" name="Message" /></span>
+      ><MyIcon :size="13" name="Message" /></button>
     </div>
 
     <!-- 空白区右键菜单 -->
     <div v-if="menu" class="ctx-menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop>
       <template v-if="menu.kind === 'blank'">
-        <div class="menu-item" @click="ctxNewConnection"><span class="menu-ico"><MyIcon :size="13" name="Plus" /></span>新建连接</div>
-        <div class="menu-item" @click="ctxNewFolder"><span class="menu-ico"><MyIcon :size="13" name="FolderAdd" /></span>新建文件夹</div>
+        <button type="button" class="menu-item" @click="ctxNewConnection"><span class="menu-ico"><MyIcon :size="13" name="Plus" /></span>新建连接</button>
+        <button type="button" class="menu-item" @click="ctxNewFolder"><span class="menu-ico"><MyIcon :size="13" name="FolderAdd" /></span>新建文件夹</button>
+        <button v-if="connectionsStore.folders.length > 0" type="button" class="menu-item" @click="ctxMoveConnection"><span class="menu-ico"><MyIcon :size="13" name="Move" /></span>移动连接…</button>
       </template>
       <template v-else>
-        <div class="menu-item" @click="ctxNewConnectionInFolder"><span class="menu-ico"><MyIcon :size="13" name="Plus" /></span>新建连接</div>
-        <div class="menu-item" @click="ctxNewSubFolder"><span class="menu-ico"><MyIcon :size="13" name="FolderAdd" /></span>新建子文件夹</div>
-        <div class="menu-item" @click="ctxRenameFolder"><span class="menu-ico"><MyIcon :size="13" name="EditPen" /></span>重命名</div>
-        <div class="menu-item danger" @click="ctxDeleteFolder"><span class="menu-ico"><MyIcon :size="13" name="Delete" /></span>删除</div>
+        <button type="button" class="menu-item" @click="ctxNewConnectionInFolder"><span class="menu-ico"><MyIcon :size="13" name="Plus" /></span>新建连接</button>
+        <button type="button" class="menu-item" @click="ctxNewSubFolder"><span class="menu-ico"><MyIcon :size="13" name="FolderAdd" /></span>新建子文件夹</button>
+        <button type="button" class="menu-item" @click="ctxRenameFolder"><span class="menu-ico"><MyIcon :size="13" name="EditPen" /></span>重命名</button>
+        <button type="button" class="menu-item" @click="ctxMoveConnection"><span class="menu-ico"><MyIcon :size="13" name="Move" /></span>移动连接…</button>
+        <button type="button" class="menu-item danger" @click="ctxDeleteFolder"><span class="menu-ico"><MyIcon :size="13" name="Delete" /></span>删除</button>
       </template>
     </div>
 
@@ -806,6 +921,49 @@ const dragHintTarget = computed<string | null>(() => {
         </div>
       </template>
       <div class="confirm-msg">{{ `确定删除连接「${deleteConnConfirm.conn.name}」？\n删除后可在「设置 → 找回连接」中恢复。` }}</div>
+    </MyDialog>
+
+    <!-- 移动到文件夹：拖动的单指针替代入口，键盘可通过 ⋯ 菜单完整操作。 -->
+    <MyDialog
+      v-if="movePickerOpen"
+      :model-value="true"
+      size="sm"
+      title="移动到文件夹"
+      confirm-text="移动"
+      cancel-text="取消"
+      :error="moveError"
+      :confirm-loading="moveInFlight"
+      manual-close
+      :confirm-disabled="!movePickerConn || moveInFlight || isDragging"
+      :dismissable="!moveInFlight"
+      :close-on-click-modal="!moveInFlight"
+      :close-on-press-escape="!moveInFlight"
+      :show-close="!moveInFlight"
+      @confirm="confirmMoveTarget"
+      @cancel="movePickerOpen = false"
+    >
+      <div class="move-form">
+        <label class="move-label" for="move-connection-target">连接</label>
+        <select
+          id="move-connection-target"
+          v-model="movePickerConnId"
+          class="move-select"
+          :disabled="moveInFlight"
+        >
+          <option v-if="!movePickerConnections.length" value="" disabled>没有可移动的连接</option>
+          <option v-for="conn in movePickerConnections" :key="conn.id" :value="conn.id">{{ conn.name }}</option>
+        </select>
+        <label class="move-label" for="move-folder-target">目标文件夹</label>
+        <select
+          id="move-folder-target"
+          v-model="selectedMoveFolder"
+          class="move-select"
+          :disabled="moveInFlight"
+        >
+          <option v-for="folder in folderChoices" :key="folder.path" :value="folder.path">{{ folder.label }}</option>
+        </select>
+        <p class="move-help">拖动连接行手柄也可移动到文件夹。</p>
+      </div>
     </MyDialog>
 
     <!-- 删除文件夹确认模态：按内容分三档提示，含连接时红色强调计数（富文本原样保留） -->
@@ -844,19 +1002,16 @@ const dragHintTarget = computed<string | null>(() => {
 /* ── 容器：毛玻璃（与框架顶栏同配方——半透明面 + backdrop 模糊 + 玻璃描边） ── */
 .side {
   position: relative;
-  background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  border-right: 1px solid var(--glass-border);
-  /* 与顶栏同款顶部高光：整排由「侧栏顶排 + 顶栏」拼成，缺一侧会让接缝处
-     出现半条亮边。 */
-  box-shadow: var(--glass-highlight);
+  /* ompDesktop 侧栏配方（.wb-sidebar）：--glass-bg 半透明底、不叠 backdrop
+     模糊，壁纸/光晕原样透出。 */
+  background: var(--glass-bg);
+  border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
 }
 /* ── 顶排（与顶栏拼成连续 44px 一整排） ── */
 .side-header {
-  /* 横向 padding 收窄（16→8）：侧栏最窄 200px 时 6 个 28px 图标 + gap2
+  /* 横向 padding 收窄（16→8）：侧栏最窄 200px 时动作图标 + gap2
      恰好单行（194px），不再溢出/换行 */
   flex-shrink: 0;
   height: var(--chrome-top-height);
@@ -868,7 +1023,7 @@ const dragHintTarget = computed<string | null>(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
 }
 .header-title {
   font-size: var(--fs-2xs);
@@ -879,7 +1034,7 @@ const dragHintTarget = computed<string | null>(() => {
 }
 .header-actions {
   display: flex;
-  gap: 1px;
+  gap: 2px;
   align-items: center;
   /* 不换行（用户实报：拉宽 30px 后顶排仍折成两行）。放不下时靠按钮
      压缩吸收；min-width:0 + flex:1 让本容器优先吃掉全部收缩，右侧
@@ -899,8 +1054,8 @@ const dragHintTarget = computed<string | null>(() => {
      5 钮 + 间隙 + 折叠钮 + 内边距 ≈ 165px 仍单行；再窄由图标微缩吸收
      而不是换行。折叠钮（.side-header 直接子项）另见 .side-header 里的
      flex-shrink:0 —— 它永不压缩，压缩全由 .header-actions 吸收。 */
-  flex: 0 1 28px;
-  min-width: 24px;
+  flex: 0 1 26px;
+  min-width: 22px;
   height: 28px;
   color: var(--text-primary);
 }
@@ -984,7 +1139,10 @@ const dragHintTarget = computed<string | null>(() => {
    否则折叠项悬停时与展开项同色，层级线索就废了 */
 .folder-row.drop-target {
   background: var(--accent-primary-muted);
-  box-shadow: inset 0 0 0 1px var(--border-accent);
+  box-shadow: inset 0 0 0 1px var(--accent-primary);
+  color: var(--text-primary);
+}
+.folder-row.drop-target .folder-name {
   color: var(--text-primary);
 }
 /* 展开箭头（MyIcon 箭头图标）：
@@ -1024,12 +1182,24 @@ const dragHintTarget = computed<string | null>(() => {
   font-weight: 500;
 }
 .folder-count {
-  /* 文件夹内连接数徽标：外观与配色由 MyBadge 承担，这里只压一下字号
-     （侧栏密度高于通用场景）并靠右推。原先手搓的版本是 muted 色压在
-     surface 上只有 ~1.8:1，徽标几乎不可见 —— 这类可读性判断随组件走。 */
+  /* 对齐 ompDesktop 的分组计数：独立小框、等宽数字、钉在行尾。 */
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 16px;
+  padding: 0 5px;
   margin-left: auto;
-  transform: scale(0.88);
-  transform-origin: right center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  user-select: none;
 }
 
 /* 连接行。
@@ -1050,10 +1220,10 @@ const dragHintTarget = computed<string | null>(() => {
      树形视图下连接行是**单行**（`.conn-host` 受 `v-if="showGroupPath"` 控制，
      只有搜索结果才显示 IP 副标题）。 */
   padding: 5px 2px 5px 12px;
-  cursor: grab;
+  cursor: default;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   font-size: var(--fs-sm);
   color: var(--text-primary);
   outline: none;
@@ -1065,10 +1235,13 @@ const dragHintTarget = computed<string | null>(() => {
      再用 600 字重把它从"目录标题"里拎出来 */
   font-weight: 600;
 }
-.conn-row:not(.is-dragged):hover {
+.conn-row:not(.is-dragged):not(.no-drag):hover {
   background: var(--bg-surface-hover);
   /* 左侧强调条：悬停行在长列表里更好定位 */
   box-shadow: inset 2px 0 0 0 var(--accent-primary);
+}
+.conn-row.no-drag {
+  cursor: default;
 }
 .conn-row:focus-visible {
   box-shadow: inset 0 0 0 1px var(--border-accent);
@@ -1121,6 +1294,39 @@ const dragHintTarget = computed<string | null>(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 可见拖动手柄：真实 button，24×24 命中区与行高一致。 */
+.conn-drag-handle {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: grab;
+  touch-action: none;
+  transition: background var(--duration-fast) var(--ease-in-out), color var(--duration-fast) var(--ease-in-out);
+}
+.conn-drag-handle:hover:not(:disabled) {
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
+}
+.conn-drag-handle:active:not(:disabled) {
+  cursor: grabbing;
+}
+.conn-drag-handle:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+.conn-drag-handle:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* 连接行「⋯」触发钮：盒子与焦点环由 MyIconButton 承担，这里只保留
    静止态次级色与「悬停转强调色」的项目惯例（库默认悬停是中性底）。
    宽度收到 24px：MyIconButton 默认 36px 盒、字形居中，光是盒子自身就在
@@ -1136,11 +1342,48 @@ const dragHintTarget = computed<string | null>(() => {
      后按钮随行高收缩，"⋯" 的可点区从 36×24 变为 23×24 ——
      横向未变，纵向随行高收紧，是这次降低密度的必要代价。 */
   height: auto;
+  min-height: 24px;
 }
 
 .conn-more:hover {
   background: var(--accent-primary-muted);
   color: var(--accent-primary);
+}
+.conn-more:focus-visible,
+.conn-drag-handle:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+/* 指针浮卡：玻璃配方与弹层一致，绝不能参与命中测试。 */
+.drag-preview {
+  position: fixed;
+  z-index: 1100;
+  max-width: 210px;
+  min-height: 40px;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur));
+  pointer-events: none;
+  user-select: none;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  animation: fadeIn var(--duration-fast) var(--ease-out-expo);
+}
+.drag-preview-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 拖拽横幅 */
@@ -1215,15 +1458,30 @@ const dragHintTarget = computed<string | null>(() => {
   margin-left: auto;
 }
 .feedback-icon {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   font-size: var(--fs-sm);
   line-height: 1;
   cursor: pointer;
-  padding: 0 2px;
-  color: var(--text-tertiary);
+  padding: 0;
+  color: var(--text-secondary);
   transition: color var(--duration-fast) var(--ease-in-out);
 }
-.feedback-icon:hover {
+.feedback-icon:hover,
+.feedback-icon:focus-visible {
   color: var(--accent-primary);
+  background: var(--accent-primary-muted);
+}
+
+.feedback-icon:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
 }
 /* 没有更新点占据右缘时，反馈图标自己贴右 */
 .feedback-icon.no-push {
@@ -1233,34 +1491,49 @@ const dragHintTarget = computed<string | null>(() => {
 /* ── 右键/⋯ 菜单 ── */
 .ctx-menu {
   position: fixed;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-emphasis);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
   padding: 6px;
   z-index: 1000;
-  min-width: 160px;
-  box-shadow: var(--shadow-xl);
-  backdrop-filter: blur(var(--glass-blur));
+  min-width: 180px;
+  box-shadow: var(--glass-highlight), var(--shadow-xl);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 .menu-item {
+  width: 100%;
+  min-height: 32px;
   padding: 8px 14px;
   font-size: var(--fs-xs);
+  text-align: left;
   cursor: pointer;
+  border: none;
+  background: transparent;
   border-radius: var(--radius-md);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   color: var(--text-primary);
   transition: background var(--duration-fast) var(--ease-in-out);
 }
-.menu-item:hover {
-  background: var(--bg-surface-hover);
+.menu-item:hover,
+.menu-item:focus-visible {
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
+}
+
+.menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .menu-item.danger {
   color: var(--error);
 }
-.menu-item.danger:hover {
+.menu-item.danger:hover,
+.menu-item.danger:focus-visible {
   background: var(--error-muted);
+  color: var(--error);
 }
 .menu-ico {
   font-size: var(--fs-md);
@@ -1270,6 +1543,46 @@ const dragHintTarget = computed<string | null>(() => {
   position: fixed;
   inset: 0;
   z-index: 999;
+}
+
+/* ── 移动到文件夹表单 ── */
+.move-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.move-label {
+  color: var(--text-primary);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.move-select {
+  width: 100%;
+  min-height: 32px;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  color: var(--text-primary);
+  background: var(--surface-translucent);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+.move-select:hover {
+  border-color: var(--border-accent);
+}
+.move-select:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+.move-select:disabled {
+  opacity: 0.6;
+}
+.move-help {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--fs-2xs);
+  line-height: 1.6;
 }
 
 /* ── 删除确认模态（MyDialog 壳；confirmDialog 不支持富文本强调，故用插槽内容） ── */

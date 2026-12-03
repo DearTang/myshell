@@ -604,34 +604,38 @@ Enter 发送 ● Shift+Enter 换行"
             <div class="picker-dropdown">
               <!-- Left: supplier column -->
               <div class="supplier-col">
-                <div
+                <button
                   v-for="(m, idx) in enabledModels"
                   :key="m.id"
+                  type="button"
                   class="supplier-row"
                   :class="{ chosen: idx === safeIdx, active: m.id === aiActiveId }"
+                  :aria-pressed="idx === safeIdx"
                   @click="selectedSupplierIdx = idx"
                 >
                   <span class="supplier-name">{{ m.name }}</span>
                   <span v-if="!m.hasKey" class="need-key">需</span>
-                </div>
+                </button>
               </div>
               <!-- Right: model column -->
               <div class="model-col">
                 <div v-if="!pickerSupplier" class="model-empty">请先选择供应商</div>
                 <div v-else-if="!pickerModelList || pickerModelList.length === 0" class="model-empty">该供应商暂无额外模型</div>
                 <template v-else>
-                  <div
+                  <button
                     v-for="sm in pickerModelList"
                     :key="sm.id || sm.modelId"
+                    type="button"
                     class="model-row"
                     :class="{ active: modelRowActive(sm) }"
+                    :aria-pressed="modelRowActive(sm)"
                     :title="sm.modelId"
                     @click="onSelectModel(pickerSupplier.id, sm.modelId)"
                   >
                     <span class="model-name">{{ sm.label ?? sm.modelId }}</span>
                     <span v-if="sm.label" class="model-id">{{ sm.modelId }}</span>
                     <MyIcon v-if="modelRowActive(sm)" class="model-check" :size="12" name="Check" />
-                  </div>
+                  </button>
                 </template>
               </div>
             </div>
@@ -721,12 +725,10 @@ Enter 发送 ● Shift+Enter 换行"
 }
 
 .close-btn {
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: var(--fs-lg);
-  line-height: 1;
-  padding: 4px 8px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-sm);
 }
 
 /* ── Messages ── */
@@ -740,7 +742,11 @@ Enter 发送 ● Shift+Enter 换行"
 }
 
 .empty-hint {
-  color: var(--text-tertiary);
+  padding: 16px;
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--glass-bg);
+  color: var(--text-secondary);
   font-size: var(--fs-sm);
   line-height: 1.7;
 }
@@ -756,10 +762,11 @@ Enter 发送 ● Shift+Enter 换行"
 
 .bubble {
   max-width: 92%;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--shadow-xs);
   color: var(--text-primary);
   font-size: var(--fs-sm);
   line-height: 1.6;
@@ -769,8 +776,9 @@ Enter 发送 ● Shift+Enter 换行"
 }
 
 .bubble.is-user {
-  padding: 8px 12px;
+  padding: 10px 14px;
   background: var(--accent-primary-muted);
+  border-color: var(--border-accent);
 }
 
 .bubble.is-error {
@@ -808,7 +816,7 @@ Enter 发送 ● Shift+Enter 换行"
 }
 
 .thinking {
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 /* markdown 正文：旧版依赖 global.css 的 `* { margin:0; padding:0 }` 全局重置，
@@ -829,7 +837,7 @@ Enter 发送 ● Shift+Enter 换行"
 .ai-markdown :deep(.ai-code-block) {
   position: relative;
   margin: 8px 0;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   border: 1px solid var(--border-default);
 }
@@ -870,6 +878,7 @@ Enter 发送 ● Shift+Enter 换行"
 .input-bar {
   padding: 12px;
   border-top: 1px solid var(--border-default);
+  background: var(--glass-bg);
   flex-shrink: 0;
 }
 
@@ -957,7 +966,7 @@ Enter 发送 ● Shift+Enter 换行"
   flex: 1;
   min-width: 0;
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1019,12 +1028,14 @@ Enter 发送 ● Shift+Enter 换行"
    长模型名（如「MiniMax M3 / MiniMax-M3 OpenAI兼容」）会把右列撑得极宽、
    整块浮层视觉上像「模型列掉到下一行」。两列级联要的是稳定的左右两栏。 */
 .picker-dropdown {
-  width: 340px;
+  width: min(340px, calc(100vw - 32px));
   max-height: 280px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-md);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   display: flex;
   overflow: hidden;
 }
@@ -1034,17 +1045,36 @@ Enter 发送 ● Shift+Enter 换行"
   flex-shrink: 0;
   overflow-y: auto;
   border-right: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: transparent;
 }
 
 .supplier-row {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 8px;
+  min-height: 32px;
+  padding: 6px 10px;
   cursor: pointer;
   background: transparent;
+  border: none;
   border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  transition:
+    background var(--duration-fast) var(--ease-in-out),
+    color var(--duration-fast) var(--ease-in-out);
+}
+
+.supplier-row:hover,
+.supplier-row:focus-visible {
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
+}
+
+.supplier-row:focus-visible,
+.model-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .supplier-row.active {
@@ -1083,17 +1113,31 @@ Enter 发送 ● Shift+Enter 换行"
 .model-empty {
   padding: 12px;
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .model-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
   cursor: pointer;
   background: transparent;
+  border: none;
   border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  transition:
+    background var(--duration-fast) var(--ease-in-out),
+    color var(--duration-fast) var(--ease-in-out);
+}
+
+.model-row:hover,
+.model-row:focus-visible {
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
 }
 
 .model-row.active {
@@ -1116,7 +1160,7 @@ Enter 发送 ● Shift+Enter 换行"
 
 .model-id {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   max-width: 80px;
   overflow: hidden;
   text-overflow: ellipsis;

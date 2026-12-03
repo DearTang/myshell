@@ -16,7 +16,11 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "myshell-cli", version, about = "MyShell CLI — SSH/SFTP from the command line")]
+#[command(
+    name = "myshell-cli",
+    version,
+    about = "MyShell CLI — SSH/SFTP from the command line"
+)]
 struct Cli {
     /// Master password for vault unlock (prefer MYSHELL_PASSPHRASE env var)
     #[arg(long, global = true)]
@@ -175,7 +179,10 @@ impl EventSink for CliSink {
         match event {
             "ssh_output" => {
                 if let Some(data) = payload.get("data").and_then(|d| d.as_array()) {
-                    let bytes: Vec<u8> = data.iter().filter_map(|b| b.as_u64().map(|v| v as u8)).collect();
+                    let bytes: Vec<u8> = data
+                        .iter()
+                        .filter_map(|b| b.as_u64().map(|v| v as u8))
+                        .collect();
                     use std::io::Write;
                     let _ = std::io::stdout().write_all(&bytes);
                     let _ = std::io::stdout().flush();
@@ -258,8 +265,7 @@ fn find_connection(state: &AppState, name: &str) -> Result<ConnectionConfig, Str
     connections
         .into_iter()
         .find(|c| {
-            c.name == name
-                || format!("{}/{}", c.group_path.trim_end_matches('/'), c.name) == name
+            c.name == name || format!("{}/{}", c.group_path.trim_end_matches('/'), c.name) == name
         })
         .ok_or_else(|| format!("未找到连接: {}（使用 myshell-cli list 查看可用连接）", name))
 }
@@ -271,14 +277,18 @@ fn resolve_secrets(state: &AppState, config: &mut ConnectionConfig) -> Result<()
         config.password = secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
     }
     if config.auth_method == "password"
-        && config.password.as_deref().map(str::is_empty).unwrap_or(true)
+        && config
+            .password
+            .as_deref()
+            .map(str::is_empty)
+            .unwrap_or(true)
     {
         return Err("未找到保存的密码，请在 GUI 中重新编辑该连接并输入密码".to_string());
     }
     if config.proxy_type != "none" && config.proxy_password.is_none() {
         let key = require_dek(state)?;
         config.proxy_password =
-        secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
+            secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
     }
     // Key auth: `get_all_connections` deliberately never returns the PEM (see
     // `ConnectionConfig::private_key_pem` — it must not reach a UI), so the CLI
@@ -406,9 +416,11 @@ async fn main() {
     let result = match cli.command {
         Commands::List => cmd_list(&state, cli.json).await,
         Commands::Test { connection } => cmd_test(&state, &connection, cli.json).await,
-        Commands::Exec { connection, command, timeout } => {
-            cmd_exec(&state, &connection, &command, timeout, cli.json, cli.yes).await
-        }
+        Commands::Exec {
+            connection,
+            command,
+            timeout,
+        } => cmd_exec(&state, &connection, &command, timeout, cli.json, cli.yes).await,
         Commands::Ssh { connection } => cmd_ssh(&state, &connection).await,
         Commands::Sftp { action } => cmd_sftp(&state, action, cli.json, cli.yes).await,
         Commands::Vault { action } => match action {
@@ -544,14 +556,18 @@ async fn cmd_forward(state: &AppState, action: ForwardAction, json: bool) -> Res
                 created_at: row.created_at,
             };
             let port = match row.direction.as_str() {
-                "remote" => state
-                    .port_forwards
-                    .start_remote(&rule, &handle, &session_id)
-                    .await?,
-                _ => state
-                    .port_forwards
-                    .start_local(&rule, &handle, &session_id)
-                    .await?,
+                "remote" => {
+                    state
+                        .port_forwards
+                        .start_remote(&rule, &handle, &session_id)
+                        .await?
+                }
+                _ => {
+                    state
+                        .port_forwards
+                        .start_local(&rule, &handle, &session_id)
+                        .await?
+                }
             };
             if json {
                 println!(
@@ -569,7 +585,11 @@ async fn cmd_forward(state: &AppState, action: ForwardAction, json: bool) -> Res
             } else {
                 println!(
                     "隧道已建立：{} {}:{} → {}:{}（按 Ctrl+C 停止）",
-                    if row.direction == "remote" { "远程" } else { "本地" },
+                    if row.direction == "remote" {
+                        "远程"
+                    } else {
+                        "本地"
+                    },
                     row.bind_host,
                     port,
                     row.target_host,
@@ -645,7 +665,10 @@ async fn cmd_list(state: &AppState, json: bool) -> Result<(), String> {
             println!("（无已保存的连接）");
             return Ok(());
         }
-        println!("{:<20} {:<25} {:<6} {:<8} {}", "名称", "主机", "端口", "类型", "分组");
+        println!(
+            "{:<20} {:<25} {:<6} {:<8} {}",
+            "名称", "主机", "端口", "类型", "分组"
+        );
         println!("{}", "─".repeat(75));
         for c in &connections {
             println!(
@@ -696,7 +719,10 @@ async fn cmd_exec(
     resolve_secrets(state, &mut config)?;
 
     if config.conn_type != "ssh" && config.conn_type != "sftp" && !config.conn_type.is_empty() {
-        return Err(format!("exec 仅支持 SSH 连接（当前类型: {}）", config.conn_type));
+        return Err(format!(
+            "exec 仅支持 SSH 连接（当前类型: {}）",
+            config.conn_type
+        ));
     }
 
     // Connect (no PTY, no session registration — just dial + auth)
@@ -789,9 +815,7 @@ async fn cmd_exec(
             if !stderr_str.is_empty() {
                 eprint!("{}", stderr_str);
             }
-            eprintln!(
-                "远端未返回退出码：连接中断或进程被信号终止，结果未知（不能视为成功）。"
-            );
+            eprintln!("远端未返回退出码：连接中断或进程被信号终止，结果未知（不能视为成功）。");
         }
         std::process::exit(255);
     };
@@ -880,7 +904,9 @@ async fn cmd_sftp(
             let sftp = open_sftp(&handle).await?;
 
             let entries = sftp_list(&sftp, &path).await?;
-            let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries).unwrap());
@@ -892,21 +918,31 @@ async fn cmd_sftp(
             }
             Ok(())
         }
-        SftpAction::Get { connection, remote, local } => {
+        SftpAction::Get {
+            connection,
+            remote,
+            local,
+        } => {
             let mut config = find_connection(state, &connection)?;
             resolve_secrets(state, &mut config)?;
             let handle = ssh::dial_and_authenticate(state, &config, false).await?;
             let sftp = open_sftp(&handle).await?;
 
             sftp_download_file(&sftp, &remote, &local).await?;
-            let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
 
             if !json {
                 println!("✓ 已下载: {} → {}", remote, local);
             }
             Ok(())
         }
-        SftpAction::Put { connection, local, remote } => {
+        SftpAction::Put {
+            connection,
+            local,
+            remote,
+        } => {
             // Matches the MCP policy: file tools ALWAYS require human
             // acknowledgement regardless of the command rules. On a terminal
             // that acknowledgement is the explicit `--yes` flag.
@@ -921,7 +957,9 @@ async fn cmd_sftp(
             let sftp = open_sftp(&handle).await?;
 
             sftp_upload_file(&sftp, &local, &remote).await?;
-            let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
 
             if !json {
                 println!("✓ 已上传: {} → {}", local, remote);
@@ -934,8 +972,12 @@ async fn cmd_sftp(
             let handle = ssh::dial_and_authenticate(state, &config, false).await?;
             let sftp = open_sftp(&handle).await?;
 
-            sftp.create_dir(&path).await.map_err(|e| format!("创建目录失败: {}", e))?;
-            let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+            sftp.create_dir(&path)
+                .await
+                .map_err(|e| format!("创建目录失败: {}", e))?;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
 
             if !json {
                 println!("✓ 已创建目录: {}", path);
@@ -962,14 +1004,20 @@ async fn cmd_sftp(
                     format!("删除失败: 删文件失败({file_err})，删目录失败({dir_err})")
                 })?;
             }
-            let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
 
             if !json {
                 println!("✓ 已删除: {}", path);
             }
             Ok(())
         }
-        SftpAction::Rename { connection, old, new } => {
+        SftpAction::Rename {
+            connection,
+            old,
+            new,
+        } => {
             if !yes {
                 return Err(format!(
                     "⛔ sftp rename 会覆盖远端路径，必须显式确认。\n  原路径: {old}\n  新路径: {new}\n确认无误请加 --yes 重试。"
@@ -980,8 +1028,12 @@ async fn cmd_sftp(
             let handle = ssh::dial_and_authenticate(state, &config, false).await?;
             let sftp = open_sftp(&handle).await?;
 
-            sftp.rename(&old, &new).await.map_err(|e| format!("重命名失败: {}", e))?;
-            let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+            sftp.rename(&old, &new)
+                .await
+                .map_err(|e| format!("重命名失败: {}", e))?;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                .await;
 
             if !json {
                 println!("✓ 已重命名: {} → {}", old, new);

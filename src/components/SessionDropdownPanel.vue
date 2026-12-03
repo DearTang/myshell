@@ -92,6 +92,9 @@ export const DropdownTrigger = defineComponent({
             { "is-active": props.active, "is-accent": props.accent, "is-hover": hover.value },
           ],
           title: props.title,
+          "aria-label": props.title,
+          "aria-haspopup": "dialog",
+          "aria-expanded": props.active,
           onClick: () => emit("click"),
           onMouseenter: () => {
             hover.value = true;
@@ -150,8 +153,9 @@ export const DropdownTrigger = defineComponent({
 </script>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref as shallowRef } from "vue";
 import ConnIcon from "./ConnIcon.vue";
+import { isFocusInOverlayDialog } from "@/utils/dialogLayers";
 
 defineOptions({ name: "SessionDropdownPanel" });
 
@@ -199,15 +203,52 @@ const props = withDefaults(
   { disconnectedCount: 0, broadcastCount: 0 },
 );
 
-const panelRef = ref<HTMLDivElement | null>(null);
+const panelRef = shallowRef<HTMLDivElement | null>(null);
+const previousFocus = shallowRef<HTMLElement | null>(null);
 
 // Esc 关闭；点外关闭（overlay 也兜底，但这里覆盖父组件没有渲染全屏
 // 拦截层的情形）。
 function onKey(e: KeyboardEvent): void {
-  if (e.key === "Escape") props.onClose();
+  if (e.key === "Escape") {
+    if (e.defaultPrevented || isFocusInOverlayDialog()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    props.onClose();
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const controls = Array.from(
+    panelRef.value?.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    ) ?? [],
+  ).filter((el) => el.getClientRects().length > 0);
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  if (!first) {
+    e.preventDefault();
+    panelRef.value?.focus();
+  } else if (e.shiftKey && (document.activeElement === first || document.activeElement === panelRef.value)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
 }
-onMounted(() => document.addEventListener("keydown", onKey));
-onUnmounted(() => document.removeEventListener("keydown", onKey));
+function onPanelFocusOut(e: FocusEvent): void {
+  if (!e.relatedTarget || (!panelRef.value?.contains(e.relatedTarget as Node) && !isFocusInOverlayDialog(e.relatedTarget))) {
+    panelRef.value?.focus();
+  }
+}
+onMounted(() => {
+  previousFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  document.addEventListener("keydown", onKey, true);
+  void nextTick(() => panelRef.value?.focus());
+});
+onUnmounted(() => {
+  document.removeEventListener("keydown", onKey, true);
+  previousFocus.value?.focus({ preventScroll: true });
+});
 
 const PANEL_WIDTH = 320;
 const GAP = 6;
@@ -251,12 +292,18 @@ function handleRowClick(row: DropdownRow): void {
     <div
       ref="panelRef"
       class="ddp-panel"
+      role="dialog"
+      aria-modal="false"
+      :aria-label="title"
+      tabindex="-1"
       :style="{ left: panelLeft, top: panelTop }"
       @click.stop
+      @focusout="onPanelFocusOut"
     >
     <!-- 标题行 -->
     <div class="ddp-header">
-      <span class="ddp-header-icon"><MyIcon :size="14" :icon="DROPDOWN_ICONS[iconName]" /></span>
+      <span class="ddp-header-icon" aria-hidden="true"><MyIcon :size="14" :icon="DROPDOWN_ICONS[iconName]" /></span>
+      <span class="ddp-title">{{ title }}</span>
       <MyButton
         v-if="onCloseDisconnected && disconnectedCount > 0"
         class="ddp-btn"
@@ -264,6 +311,7 @@ function handleRowClick(row: DropdownRow): void {
         outline
         size="small"
         :title="`批量关闭 ${disconnectedCount} 个掉线的会话`"
+        :aria-label="`批量关闭 ${disconnectedCount} 个掉线的会话`"
         @click.stop="onCloseDisconnected()"
       >
         清理掉线 × {{ disconnectedCount }}
@@ -280,11 +328,12 @@ function handleRowClick(row: DropdownRow): void {
       >
         {{ action.label }}
       </MyButton>
-      <span class="ddp-count">{{ rows.length }}</span>
+      <span class="ddp-count" :aria-label="`${rows.length} 个会话`">{{ rows.length }}</span>
       <span
         v-if="broadcastCount > 0"
         class="ddp-bcast"
         :title="`${broadcastCount} 个标签页在广播组中，广播命令会发往这 ${broadcastCount} 个会话`"
+        :aria-label="`${broadcastCount} 个标签页在广播组中`"
       >
         <MyIcon :size="11" name="Promotion" />
         {{ broadcastCount }}
@@ -319,34 +368,39 @@ function handleRowClick(row: DropdownRow): void {
           />
 
           <template #actions>
-            <!-- 行内次操作（如广播切换）与行尾主操作（关闭/退出）。
-                 两者原本各写一句 @click.stop 防冒泡到行；MyListRow 的
-                 closestInteractiveControl 只认原生交互控件与 ARIA widget 角色，
-                 这两个是 <span>，故按 myui 文档用 data-list-row-stop 显式豁免。 -->
-            <span
+            <!-- 行内次操作（如广播切换）与行尾主操作（关闭/退出）保持原生按钮语义；
+                 data-list-row-stop 同时阻止行点击与按钮 Enter/Space 被行重复处理。 -->
+            <MyButton
               v-if="row.secondary"
               class="ddp-row-secondary"
               :class="{ 'is-on': row.secondary.active }"
+              :variant="row.secondary.active ? 'ghost-success' : 'ghost'"
+              size="small"
               data-list-row-stop
               :title="row.secondary.title"
-              @click="onRowSecondaryAction?.(row.tab)"
+              :aria-label="row.secondary.title"
+              :aria-pressed="row.secondary.active"
+              @click.stop="onRowSecondaryAction?.(row.tab)"
             >
               <MyIcon v-if="row.secondary.iconName" :size="12" :icon="DROPDOWN_ICONS[row.secondary.iconName]" />
               <template v-else>{{ row.secondary.label }}</template>
-            </span>
-            <span
+            </MyButton>
+            <MyButton
               v-if="row.onAction && row.actionLabel"
               class="ddp-row-action"
+              variant="ghost"
+              size="small"
               data-list-row-stop
               :title="row.actionTitle"
-              @click="row.onAction(row.tab)"
+              :aria-label="row.actionTitle"
+              @click.stop="row.onAction(row.tab)"
             >
               {{ row.actionLabel }}
-            </span>
+            </MyButton>
           </template>
         </MyListRow>
-      </template>
-      </div>
+        </template>
+    </div>
     </div>
   </Teleport>
 </template>
@@ -360,62 +414,71 @@ function handleRowClick(row: DropdownRow): void {
 
 .ddp-panel {
   position: fixed;
-  width: 320px;
-  max-height: 420px;
+  width: min(320px, calc(100vw - 16px));
+  max-height: min(420px, calc(100dvh - 64px));
   z-index: 1100;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-emphasis);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-xl);
-  backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transform-origin: top right;
-  animation: ddp-scale-in var(--duration-normal) var(--ease-out-back);
+  animation: ddp-fade-in var(--duration-normal) var(--ease-out-expo);
 }
 
-@keyframes ddp-scale-in {
-  from {
-    opacity: 0;
-    transform: scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
+.ddp-panel:focus {
+  outline: none;
+}
+
+.ddp-panel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@keyframes ddp-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 /* ─── 标题行 ─── */
 /* 合并「广播」面板后批量动作最多可达 4 枚（全部重连 / 全部广播 / 退出全部广播 /
    清理掉线），320px 宽放不下时换行而不是溢出裁切。 */
 .ddp-header {
-  padding: 11px 14px;
+  padding: 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 8px;
+  gap: 8px;
   font-size: var(--fs-xs);
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .ddp-header-icon {
-  font-size: var(--fs-md);
+  display: inline-flex;
+  color: var(--text-secondary);
+}
+
+.ddp-title {
+  margin-right: auto;
+  font-weight: 600;
 }
 
 /* 批量操作钮改用 MyButton + outline：描边、配色、hover 反色全部交给
    myui（危险那枚是 danger 变体，hover 自动实心化，与迁移前一致）。
    这里只留标题行里的外距与不换行。 */
 .ddp-btn {
-  margin-right: 4px;
   white-space: nowrap;
 }
 
 .ddp-count {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
   background: var(--bg-surface);
   padding: 1px 8px;
   border-radius: var(--radius-full);
@@ -437,25 +500,22 @@ function handleRowClick(row: DropdownRow): void {
 
 /* ─── 列表 ─── */
 .ddp-list {
+  min-height: 0;
   overflow-y: auto;
-  padding: 6px;
+  padding: 4px;
 }
 
 .ddp-empty {
   padding: 24px 12px;
   text-align: center;
   font-size: var(--fs-xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.6;
 }
 
 .ddp-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
+  min-height: 36px;
   border-radius: var(--radius-md);
-  cursor: pointer;
   background: transparent;
   transition: background var(--duration-fast) var(--ease-in-out);
 }
@@ -509,34 +569,33 @@ function handleRowClick(row: DropdownRow): void {
 
 .ddp-row-secondary {
   flex-shrink: 0;
-  font-size: var(--fs-xs);
-  cursor: pointer;
-  padding: 1px 4px;
-  color: var(--text-muted);
-  opacity: 0.5;
-  transition: opacity var(--duration-fast) var(--ease-in-out);
-}
-
-.ddp-row-secondary.is-on {
-  color: var(--success);
-  opacity: 1;
+  min-width: 24px;
+  min-height: 24px;
+  color: var(--text-secondary);
 }
 
 .ddp-row-action {
   flex-shrink: 0;
+  min-width: 24px;
+  min-height: 24px;
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 2px 5px;
-  border-radius: var(--radius-sm);
-  line-height: 1;
-  transition: all var(--duration-fast) var(--ease-in-out);
-  min-width: 18px;
-  text-align: center;
+  color: var(--text-secondary);
 }
 
-.ddp-row-action:hover {
+.ddp-row-action:hover:not(:disabled) {
   color: var(--error);
   background: var(--error-muted);
+}
+
+.ddp-row-action:focus-visible,
+.ddp-row-secondary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ddp-panel {
+    animation: none;
+  }
 }
 </style>

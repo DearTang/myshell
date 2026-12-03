@@ -117,7 +117,9 @@ pub async fn connect_via_proxy(
 
     let handshake = async {
         match proxy {
-            ProxyConfig::Socks5 { username, password, .. } => {
+            ProxyConfig::Socks5 {
+                username, password, ..
+            } => {
                 socks5_connect(
                     (proxy_host.as_str(), proxy_port),
                     target_host,
@@ -127,7 +129,9 @@ pub async fn connect_via_proxy(
                 )
                 .await
             }
-            ProxyConfig::HttpConnect { username, password, .. } => {
+            ProxyConfig::HttpConnect {
+                username, password, ..
+            } => {
                 let stream = TcpStream::connect((proxy_host.as_str(), proxy_port))
                     .await
                     .map_err(|e| {
@@ -222,24 +226,18 @@ async fn http_connect_handshake(
         auth = auth_header,
     );
 
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| {
-            log::warn!("[proxy] HTTP CONNECT write failed → {}: {}", target, e);
-            format!("HTTP CONNECT 写入失败: {}", e)
-        })?;
+    stream.write_all(request.as_bytes()).await.map_err(|e| {
+        log::warn!("[proxy] HTTP CONNECT write failed → {}: {}", target, e);
+        format!("HTTP CONNECT 写入失败: {}", e)
+    })?;
 
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     loop {
-        let n = stream
-            .read(&mut byte)
-            .await
-            .map_err(|e| {
-                log::warn!("[proxy] HTTP CONNECT read failed → {}: {}", target, e);
-                format!("HTTP CONNECT 读取失败: {}", e)
-            })?;
+        let n = stream.read(&mut byte).await.map_err(|e| {
+            log::warn!("[proxy] HTTP CONNECT read failed → {}: {}", target, e);
+            format!("HTTP CONNECT 读取失败: {}", e)
+        })?;
         if n == 0 {
             log::warn!("[proxy] HTTP CONNECT proxy closed early → {}", target);
             return Err("HTTP CONNECT 代理提前关闭连接".to_string());
@@ -257,8 +255,16 @@ async fn http_connect_handshake(
     let status_line = response.lines().next().unwrap_or("");
     let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
     if status_code != "200" {
-        log::warn!("[proxy] HTTP CONNECT failed ({}) → {}: {}", status_code, target, status_line);
-        return Err(format!("HTTP CONNECT 失败 ({}): {}", status_code, status_line));
+        log::warn!(
+            "[proxy] HTTP CONNECT failed ({}) → {}: {}",
+            status_code,
+            target,
+            status_line
+        );
+        return Err(format!(
+            "HTTP CONNECT 失败 ({}): {}",
+            status_code, status_line
+        ));
     }
 
     Ok(stream)

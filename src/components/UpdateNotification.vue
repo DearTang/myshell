@@ -140,7 +140,7 @@ function openBrowser(): void {
 </script>
 
 <template>
-  <div v-if="visible" class="update-card animate-scale-in">
+  <section v-if="visible" class="update-card animate-scale-in" role="region" aria-label="MyShell 更新通知">
     <!-- Header -->
     <div class="header">
       <div class="icon-circle">
@@ -162,14 +162,24 @@ function openBrowser(): void {
         }}
       </template>
       <template v-else-if="phase === 'downloading'">
-        {{ pct !== null ? `正在下载… ${pct}%` : "正在下载…" }}
+        <span role="status" aria-live="polite">
+          {{ pct !== null ? `正在下载… ${pct}%` : "正在下载…" }}
+        </span>
       </template>
       <template v-else-if="phase === 'ready'">下载完成，点击安装并重启应用</template>
       <template v-else>{{ error || "下载出现问题" }}</template>
     </div>
 
     <!-- Progress bar -->
-    <div v-if="phase === 'downloading'" class="progress-track">
+    <div
+      v-if="phase === 'downloading'"
+      class="progress-track"
+      role="progressbar"
+      aria-label="更新下载进度"
+      :aria-valuenow="pct ?? undefined"
+      :aria-valuemin="0"
+      :aria-valuemax="100"
+    >
       <div class="progress-fill" :style="{ width: pct !== null ? `${pct}%` : '0%' }"></div>
     </div>
 
@@ -189,28 +199,23 @@ function openBrowser(): void {
         <MyButton variant="primary" class="grow full" @click="handleInstall">安装并重启</MyButton>
       </template>
       <template v-else>
+        <div class="error-text" role="alert">{{ error || "下载出现问题" }}</div>
         <MyButton variant="primary" class="grow" @click="openBrowser">浏览器下载</MyButton>
         <MyButton variant="ghost" class="grow" @click="handleUpdate">重试</MyButton>
       </template>
     </div>
-  </div>
+  </section>
 </template>
 
 <style scoped>
 /* 旧版 global.css 的 animate-scale-in 在新版基样式中不存在，本地补齐 */
 @keyframes scale-in {
-  from {
-    opacity: 0;
-    transform: scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .animate-scale-in {
-  animation: scale-in var(--duration-normal) var(--ease-out-back);
+  animation: scale-in var(--duration-normal) var(--ease-out-expo);
 }
 
 /* 左下角浮层卡片（按旧 App.tsx 设计注释与迁移指令；旧实现为全屏遮罩，
@@ -220,12 +225,13 @@ function openBrowser(): void {
   left: 16px;
   bottom: calc(var(--ui-statusbar-h) + 16px);
   z-index: 1500;
-  width: 400px;
-  max-width: 90vw;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-emphasis);
+  width: min(400px, calc(100vw - 32px));
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-xl);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   overflow: hidden;
 }
 
@@ -274,9 +280,9 @@ function openBrowser(): void {
 .subtitle {
   text-align: center;
   font-size: var(--fs-sm);
-  color: var(--text-tertiary);
-  line-height: 1.5;
-  padding: 14px 24px 0;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  padding: 16px 24px 0;
 }
 
 .progress-track {
@@ -291,13 +297,25 @@ function openBrowser(): void {
   height: 100%;
   background: var(--accent-primary);
   border-radius: var(--radius-full);
-  transition: width 150ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: width var(--duration-normal) var(--ease-in-out);
 }
 
 .actions {
   display: flex;
-  gap: 10px;
-  padding: 20px 24px 24px;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px 24px 24px;
+}
+
+.error-text {
+  flex: 1 1 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--error);
+  border-radius: var(--radius-sm);
+  background: var(--error-muted);
+  color: var(--error);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
 }
 
 .actions .grow {
@@ -312,7 +330,14 @@ function openBrowser(): void {
   flex: 1;
   text-align: center;
   font-size: var(--fs-xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
   padding: 8px 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-scale-in {
+    animation: none;
+  }
 }
 </style>

@@ -18,8 +18,8 @@
 //! re-encrypts the verifier + DEK under a freshly-derived 600k key and
 //! writes `vault.kdf`. From then on it always uses 600k.
 
-use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 const SALT_FILE: &str = "vault.salt";
 const VERIFIER_FILE: &str = "vault.verifier";
@@ -29,9 +29,9 @@ const BUNDLE_FILE: &str = "vault.bundle";
 const LOCKOUT_FILE: &str = "lockout.json";
 
 // Lockout policy constants
-pub const MAX_FAILED_ATTEMPTS: u32 = 3;        // Lock after 3 failed attempts
-pub const LOCKOUT_DURATION_SECS: u64 = 300;    // 5 minutes
-pub const MAX_DAILY_ATTEMPTS: u32 = 30;        // Max 30 failures per day
+pub const MAX_FAILED_ATTEMPTS: u32 = 3; // Lock after 3 failed attempts
+pub const LOCKOUT_DURATION_SECS: u64 = 300; // 5 minutes
+pub const MAX_DAILY_ATTEMPTS: u32 = 30; // Max 30 failures per day
 
 /// Bounds for the on-disk PBKDF2 iteration count (see [`clamp_kdf`]).
 /// The floor is the legacy count so old vaults still open; the ceiling keeps a
@@ -115,11 +115,15 @@ pub fn write_vault_bundle(
         dek_enc: dek_enc.map(|s| s.to_string()),
         kdf: kdf.clone(),
     };
-    let json =
-        serde_json::to_string_pretty(&bundle).map_err(|e| format!("serialize vault bundle: {}", e))?;
+    let json = serde_json::to_string_pretty(&bundle)
+        .map_err(|e| format!("serialize vault bundle: {}", e))?;
     // Unique tmp name so two concurrent writers can't rename each other's
     // staging file out from under itself (same hazard as LockoutState::save).
-    let tmp = dir.join(format!(".{}.{:016x}.tmp", BUNDLE_FILE, rand::random::<u64>()));
+    let tmp = dir.join(format!(
+        ".{}.{:016x}.tmp",
+        BUNDLE_FILE,
+        rand::random::<u64>()
+    ));
     std::fs::write(&tmp, json).map_err(|e| format!("write vault bundle tmp: {}", e))?;
     std::fs::rename(&tmp, bundle_path()).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -241,8 +245,8 @@ fn clamp_kdf(meta: KdfMeta) -> KdfMeta {
 pub fn write_kdf_meta(meta: &KdfMeta) -> Result<(), String> {
     let dir = vault_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
-    let json = serde_json::to_string_pretty(meta)
-        .map_err(|e| format!("serialize kdf meta: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(meta).map_err(|e| format!("serialize kdf meta: {}", e))?;
     let tmp = dir.join(format!("{}.tmp", KDF_FILE));
     std::fs::write(&tmp, json).map_err(|e| format!("write kdf tmp: {}", e))?;
     std::fs::rename(&tmp, kdf_path()).map_err(|e| format!("rename kdf: {}", e))
@@ -389,8 +393,8 @@ impl LockoutState {
     pub fn save(&self) -> Result<(), String> {
         let dir = vault_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("serialize lockout: {}", e))?;
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize lockout: {}", e))?;
         // Atomic write (tmp + rename): a plain fs::write that crashes
         // mid-write leaves a truncated lockout.json that parses as default
         // and silently resets the brute-force counter — an attacker who can
@@ -578,4 +582,3 @@ mod tests {
         assert!(!ancient.is_supported_version());
     }
 }
-

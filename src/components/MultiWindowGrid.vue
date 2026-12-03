@@ -73,7 +73,7 @@ const layout = computed<{ actualRows: number; actualCols: number }>(() => {
 // 网格内联样式（旧版 style 对象）：行高用 1fr 而非基于 100vh 的固定像素，
 // 使其始终匹配容器真实尺寸（无论侧栏/AI 面板/最大化状态）。
 const gridStyle = computed(() => ({
-  gridTemplateColumns: `repeat(${layout.value.actualCols}, minmax(280px, 1fr))`,
+  gridTemplateColumns: `repeat(${layout.value.actualCols}, minmax(min(280px, 100%), 1fr))`,
   gridTemplateRows: `repeat(${layout.value.actualRows}, 1fr)`,
 }));
 
@@ -181,7 +181,7 @@ function onOpenQuickCommandsManage(connectionId: string): void {
 }
 
 .toolbar {
-  height: 36px;
+  height: 40px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -191,8 +191,7 @@ function onOpenQuickCommandsManage(connectionId: string): void {
   /* 与壳层同档玻璃：此前用 --bg-surface 实色，壁纸/主题色光晕完全透不出来，
      与单窗口工作区（--glass-bg）观感割裂。 */
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
+  box-shadow: var(--glass-highlight);
 }
 
 .toolbar-title {
@@ -221,8 +220,8 @@ function onOpenQuickCommandsManage(connectionId: string): void {
   display: grid;
   /* 每行高度由 :style 绑定注入（gridTemplateRows: repeat(N, 1fr)） */
   grid-auto-rows: 1fr;
-  gap: 6px;
-  padding: 6px;
+  gap: 8px;
+  padding: 8px;
   /* 透明：让 .shell-work 的玻璃与壁纸透出。此前是 --bg-base 实色，
      多窗口模式整块糊成一张实底色面板，与单窗口完全两个世界。 */
   background: transparent;
@@ -231,21 +230,19 @@ function onOpenQuickCommandsManage(connectionId: string): void {
 .cell {
   display: flex;
   flex-direction: column;
-  /* strong 档玻璃：格子是浮在工作区之上的卡片，比壳层实一档才压得住终端内容，
-     又不必像弹层那么实。 */
-  background: var(--glass-bg-strong);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
+  /* 与单窗口会话框同源（--surface-translucent，不加模糊）：格子就是一场
+     独立会话，叠在工作区同档面上约 0.80，仍压得住终端内容。 */
+  background: var(--surface-translucent);
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
   box-shadow: var(--glass-highlight);
   overflow: hidden;
-  min-width: 320px;
+  min-width: min(320px, 100%);
   min-height: 160px;
 }
 
 .cell-titlebar {
-  height: 28px;
+  height: 32px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -253,14 +250,14 @@ function onOpenQuickCommandsManage(connectionId: string): void {
   padding: 0 8px;
   /* 与格子同档玻璃的一层薄面：标题条自身不铺底就会露出 .grid 的透明，
      文字直接压在终端画布上。 */
-  background: var(--glass-bg-strong);
+  background: var(--surface-translucent);
   border-bottom: 1px solid var(--glass-border);
   color: var(--text-tertiary);
 }
 
 .cell-title {
   font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -269,8 +266,8 @@ function onOpenQuickCommandsManage(connectionId: string): void {
 .cell-remove {
   background: transparent;
   border: none;
-  /* --text-muted 在玻璃面上只有 ~2:1，几乎看不见；提到 tertiary（~3.8:1）。 */
-  color: var(--text-tertiary);
+  /* 次级文字色在玻璃标题条上保持足够对比度。 */
+  color: var(--text-secondary);
   cursor: pointer;
   font-size: var(--fs-md);
   padding: 0 4px;
@@ -282,5 +279,19 @@ function onOpenQuickCommandsManage(connectionId: string): void {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+@media (max-width: 640px) {
+  .toolbar {
+    height: auto;
+    min-height: 40px;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+
+  .grid {
+    grid-auto-rows: minmax(180px, 1fr);
+  }
 }
 </style>

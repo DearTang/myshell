@@ -80,9 +80,9 @@ fn ftps_connector() -> Result<AsyncRustlsConnector, String> {
         .map_err(|e| format!("FTPS TLS 配置失败: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(AsyncRustlsConnector::from(tokio_rustls::TlsConnector::from(
-        Arc::new(config),
-    )))
+    Ok(AsyncRustlsConnector::from(
+        tokio_rustls::TlsConnector::from(Arc::new(config)),
+    ))
 }
 
 /// Login + binary transfer type for an already-established (possibly TLS)
@@ -111,12 +111,14 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<FtpSession, String> {
     let implicit = cfg.ftp_tls == "implicit";
     let explicit = cfg.ftp_tls == "explicit";
     if (implicit || explicit) && cfg.proxy_type != "none" {
-        return Err(
-            "FTPS 暂不支持经代理连接，请改用直连，或选择「不加密 (FTP)」。".to_string(),
-        );
+        return Err("FTPS 暂不支持经代理连接，请改用直连，或选择「不加密 (FTP)」。".to_string());
     }
     let default_port = if implicit { 990 } else { 21 };
-    let port = if cfg.port == 0 { default_port } else { cfg.port };
+    let port = if cfg.port == 0 {
+        default_port
+    } else {
+        cfg.port
+    };
     let addr = format!("{}:{}", cfg.host, port);
 
     let password = cfg.password.clone().unwrap_or_default();
@@ -131,14 +133,13 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<FtpSession, String> {
             port
         );
         let connector = ftps_connector()?;
-        let mut stream =
-            ImplAsyncFtpStream::<AsyncRustlsStream>::connect_secure_implicit(
-                addr.as_str(),
-                connector,
-                &cfg.host,
-            )
-            .await
-            .map_err(|e| format!("FTPS (implicit) connect failed: {}", e))?;
+        let mut stream = ImplAsyncFtpStream::<AsyncRustlsStream>::connect_secure_implicit(
+            addr.as_str(),
+            connector,
+            &cfg.host,
+        )
+        .await
+        .map_err(|e| format!("FTPS (implicit) connect failed: {}", e))?;
         if !cfg.ftp_passive {
             stream = stream.active_mode(Duration::from_secs(10));
         }
@@ -183,23 +184,27 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<FtpSession, String> {
 
     // ── Plain TCP connect (proxy or direct). ──
     let mut stream = match proxy::ProxyConfig::from_config(cfg)? {
-            Some(proxy_cfg) => {
-                log::info!(
-                    "[ftp] connecting via {} proxy {}:{} → {}:{}",
-                    cfg.proxy_type,
-                    crate::redact::host(proxy_cfg.host()),
-                    proxy_cfg.port(),
-                    crate::redact::host(&cfg.host),
-                    port
-                );
-                let stream = proxy::connect_via_proxy(&proxy_cfg, &cfg.host, port).await?;
-                AsyncFtpStream::connect_with_stream(stream)
-                    .await
-                    .map_err(|e| format!("FTP connect via proxy failed: {}", e))?
-            }
-            None => {
-                log::info!("[ftp] connecting to {}:{}", crate::redact::host(&cfg.host), port);
-                AsyncFtpStream::connect(addr.as_str())
+        Some(proxy_cfg) => {
+            log::info!(
+                "[ftp] connecting via {} proxy {}:{} → {}:{}",
+                cfg.proxy_type,
+                crate::redact::host(proxy_cfg.host()),
+                proxy_cfg.port(),
+                crate::redact::host(&cfg.host),
+                port
+            );
+            let stream = proxy::connect_via_proxy(&proxy_cfg, &cfg.host, port).await?;
+            AsyncFtpStream::connect_with_stream(stream)
+                .await
+                .map_err(|e| format!("FTP connect via proxy failed: {}", e))?
+        }
+        None => {
+            log::info!(
+                "[ftp] connecting to {}:{}",
+                crate::redact::host(&cfg.host),
+                port
+            );
+            AsyncFtpStream::connect(addr.as_str())
                     .await
                     .map_err(|e| {
                         // 10060 = WSAETIMEDOUT on Windows: TCP connect timed out.
@@ -219,7 +224,7 @@ pub async fn connect(cfg: &ConnectionConfig) -> Result<FtpSession, String> {
                             format!("FTP connect failed: {}", raw)
                         }
                     })?
-            }
+        }
     };
 
     // ── Plain FTP. ──
@@ -249,9 +254,9 @@ pub async fn list_dir(s: &mut FtpSession, path: &str) -> Result<Vec<FileEntry>, 
     // MLSD is the modern machine-readable listing. Fall back to LIST (POSIX)
     // for servers that don't support it. Both commands return raw lines —
     // ListParser turns them into typed File structs.
-    let lines: Vec<String> = match ftp_dispatch!(s.stream, mlsd (Some(path))) {
+    let lines: Vec<String> = match ftp_dispatch!(s.stream, mlsd(Some(path))) {
         Ok(v) if !v.is_empty() => v,
-        _ => ftp_dispatch!(s.stream, list (Some(path)))
+        _ => ftp_dispatch!(s.stream, list(Some(path)))
             .map_err(|e| format!("FTP list failed: {}", e))?,
     };
 
@@ -294,7 +299,7 @@ pub async fn list_dir(s: &mut FtpSession, path: &str) -> Result<Vec<FileEntry>, 
 /// file from a directory when expanding a download selection.
 async fn remote_size(s: &mut FtpSession, path: &str) -> Option<u64> {
     validate_ftp_arg("路径", path).ok()?;
-    match ftp_dispatch!(s.stream, size (path)) {
+    match ftp_dispatch!(s.stream, size(path)) {
         Ok(n) => Some(n as u64),
         Err(_) => None,
     }
@@ -302,15 +307,15 @@ async fn remote_size(s: &mut FtpSession, path: &str) -> Option<u64> {
 
 pub async fn mkdir(s: &mut FtpSession, path: &str) -> Result<(), String> {
     validate_ftp_arg("路径", path)?;
-    ftp_dispatch!(s.stream, mkdir (path)).map_err(|e| format!("FTP mkdir failed: {}", e))
+    ftp_dispatch!(s.stream, mkdir(path)).map_err(|e| format!("FTP mkdir failed: {}", e))
 }
 
 pub async fn remove(s: &mut FtpSession, path: &str, is_dir: bool) -> Result<(), String> {
     validate_ftp_arg("路径", path)?;
     let r = if is_dir {
-        ftp_dispatch!(s.stream, rmdir (path))
+        ftp_dispatch!(s.stream, rmdir(path))
     } else {
-        ftp_dispatch!(s.stream, rm (path))
+        ftp_dispatch!(s.stream, rm(path))
     };
     r.map_err(|e| format!("FTP remove failed: {}", e))
 }
@@ -318,13 +323,12 @@ pub async fn remove(s: &mut FtpSession, path: &str, is_dir: bool) -> Result<(), 
 pub async fn rename(s: &mut FtpSession, from: &str, to: &str) -> Result<(), String> {
     validate_ftp_arg("源路径", from)?;
     validate_ftp_arg("目标路径", to)?;
-    ftp_dispatch!(s.stream, rename (from, to))
-        .map_err(|e| format!("FTP rename failed: {}", e))
+    ftp_dispatch!(s.stream, rename(from, to)).map_err(|e| format!("FTP rename failed: {}", e))
 }
 
 pub async fn disconnect(s: &mut FtpSession) -> Result<(), String> {
     // quit sends QUIT command and closes — best-effort, ignore errors.
-    let _ = ftp_dispatch!(s.stream, quit ());
+    let _ = ftp_dispatch!(s.stream, quit());
     Ok(())
 }
 
@@ -386,7 +390,15 @@ pub async fn upload(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut session = take(state, session_id)?;
-    let result = upload_impl(&mut session, sink.as_ref(), request_id, local_paths, remote_dest_dir, &cancel).await;
+    let result = upload_impl(
+        &mut session,
+        sink.as_ref(),
+        request_id,
+        local_paths,
+        remote_dest_dir,
+        &cancel,
+    )
+    .await;
     put_back(state, session_id, session);
     result
 }
@@ -426,11 +438,31 @@ async fn upload_impl(
         let name = basename(lp);
         let remote_path = join_remote(remote_dest_dir, &name);
         let mut last_emit = Instant::now();
-        emit_transfer_progress(sink, request_id, "upload", &name, i, file_count, bytes_done, bytes_total);
-        let res = dispatch_transfer(s, sink, TransferOp::Put {
-            local_path: lp.clone(),
-            remote_path,
-        }, request_id, i, file_count, bytes_total, &mut bytes_done, &mut last_emit, cancel)
+        emit_transfer_progress(
+            sink,
+            request_id,
+            "upload",
+            &name,
+            i,
+            file_count,
+            bytes_done,
+            bytes_total,
+        );
+        let res = dispatch_transfer(
+            s,
+            sink,
+            TransferOp::Put {
+                local_path: lp.clone(),
+                remote_path,
+            },
+            request_id,
+            i,
+            file_count,
+            bytes_total,
+            &mut bytes_done,
+            &mut last_emit,
+            cancel,
+        )
         .await;
         if let Err(e) = res {
             errors.push(e);
@@ -440,7 +472,16 @@ async fn upload_impl(
         }
     }
 
-    emit_transfer_progress(sink, request_id, "upload", "", file_count, file_count, bytes_done, bytes_total);
+    emit_transfer_progress(
+        sink,
+        request_id,
+        "upload",
+        "",
+        file_count,
+        file_count,
+        bytes_done,
+        bytes_total,
+    );
     sink.emit(
         "sftp_transfer_done",
         &TransferDonePayload {
@@ -538,12 +579,32 @@ async fn download_impl(
         };
         let mut last_emit = Instant::now();
         let name = basename(&task.remote_path);
-        emit_transfer_progress(sink, request_id, "download", &name, i, file_count, bytes_done, bytes_total);
-        let res = dispatch_transfer(s, sink, TransferOp::Get {
-            remote_path: task.remote_path.clone(),
-            local_path,
-            size: task.size,
-        }, request_id, i, file_count, bytes_total, &mut bytes_done, &mut last_emit, cancel)
+        emit_transfer_progress(
+            sink,
+            request_id,
+            "download",
+            &name,
+            i,
+            file_count,
+            bytes_done,
+            bytes_total,
+        );
+        let res = dispatch_transfer(
+            s,
+            sink,
+            TransferOp::Get {
+                remote_path: task.remote_path.clone(),
+                local_path,
+                size: task.size,
+            },
+            request_id,
+            i,
+            file_count,
+            bytes_total,
+            &mut bytes_done,
+            &mut last_emit,
+            cancel,
+        )
         .await;
         if let Err(e) = res {
             errors.push(e);
@@ -557,7 +618,16 @@ async fn download_impl(
     }
 
     let bytes_done_now = bytes_done;
-    emit_transfer_progress(sink, request_id, "download", "", file_count, file_count, bytes_done_now, bytes_total);
+    emit_transfer_progress(
+        sink,
+        request_id,
+        "download",
+        "",
+        file_count,
+        file_count,
+        bytes_done_now,
+        bytes_total,
+    );
     sink.emit(
         "sftp_transfer_done",
         &TransferDonePayload {
@@ -622,7 +692,13 @@ async fn expand_download(
         let child_rel = format!("{}/{}", rel, e.name);
         if e.is_dir {
             Box::pin(expand_download(
-                s, &e.path, &child_rel, tasks, dirs, errors, depth + 1,
+                s,
+                &e.path,
+                &child_rel,
+                tasks,
+                dirs,
+                errors,
+                depth + 1,
             ))
             .await;
         } else {
@@ -678,10 +754,34 @@ async fn dispatch_transfer(
 ) -> Result<(), String> {
     match &mut s.stream {
         FtpStream::Plain(st) => {
-            run_transfer_op(st, sink, op, request_id, file_index, file_count, bytes_total, bytes_done, last_emit, cancel).await
+            run_transfer_op(
+                st,
+                sink,
+                op,
+                request_id,
+                file_index,
+                file_count,
+                bytes_total,
+                bytes_done,
+                last_emit,
+                cancel,
+            )
+            .await
         }
         FtpStream::Tls(st) => {
-            run_transfer_op(st, sink, op, request_id, file_index, file_count, bytes_total, bytes_done, last_emit, cancel).await
+            run_transfer_op(
+                st,
+                sink,
+                op,
+                request_id,
+                file_index,
+                file_count,
+                bytes_total,
+                bytes_done,
+                last_emit,
+                cancel,
+            )
+            .await
         }
     }
 }

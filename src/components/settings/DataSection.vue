@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { MyButton, MyDialog, MyIcon, MyInput, MySection, confirmDialog } from "myui";
+import { MyButton, MyCheckbox, MyDialog, MyIcon, MyInput, confirmDialog } from "myui";
 import {
   exportConnections,
   importConnections,
@@ -289,55 +289,64 @@ async function handleRollback(version: string): Promise<void> {
 
 <template>
   <!-- 导入导出 -->
-  <MySection title="配置导入导出" description="导出连接配置到加密文件，或从文件导入">
-    <div v-if="ioErr" class="msg-box error">
+  <section class="settings-block">
+    <h2 class="block-title">配置导入导出</h2>
+    <div v-if="ioErr" class="msg-box error" role="alert">
       <MyIcon :size="14" name="CircleClose" />
       {{ ioErr }}
     </div>
-
-    <div class="io-row">
-      <MyButton
-        variant="secondary"
-        class="io-btn"
-        :disabled="exportBusy || importBusy"
-        @click="startExport"
-      >
-        <MyIcon :size="14" name="Upload" />
-        导出配置
-      </MyButton>
-      <MyButton
-        variant="secondary"
-        class="io-btn"
-        :disabled="exportBusy || importBusy"
-        @click="startImport"
-      >
-        <MyIcon :size="14" name="Download" />
-        导入配置
-      </MyButton>
-      <MyButton
-        variant="secondary"
-        class="io-btn"
-        :disabled="exportBusy || importBusy"
-        title="从 OpenSSH / PuTTY / MobaXterm / SecureCRT / CSV 迁移连接"
-        @click="startExternalImport"
-      >
-        <MyIcon :size="14" name="Connection" />
-        从外部工具导入
-      </MyButton>
+    <div class="field-row">
+      <span class="field-label">配置操作</span>
+      <div class="field-control io-row">
+        <MyButton
+          variant="secondary"
+          class="io-btn"
+          :loading="exportBusy"
+          :disabled="exportBusy || importBusy"
+          @click="startExport"
+        >
+          <MyIcon :size="14" name="Upload" />
+          导出配置
+        </MyButton>
+        <MyButton
+          variant="secondary"
+          class="io-btn"
+          :loading="importBusy"
+          :disabled="exportBusy || importBusy"
+          @click="startImport"
+        >
+          <MyIcon :size="14" name="Download" />
+          导入配置
+        </MyButton>
+        <MyButton
+          variant="secondary"
+          class="io-btn"
+          :loading="extBusy"
+          :disabled="exportBusy || importBusy || extBusy"
+          title="从 OpenSSH / PuTTY / MobaXterm / SecureCRT / CSV 迁移连接"
+          @click="startExternalImport"
+        >
+          <MyIcon :size="14" name="Connection" />
+          从外部工具导入
+        </MyButton>
+      </div>
     </div>
-    <div class="count-hint">当前共有 {{ connectionCount }} 个连接</div>
-
-    <!-- 回收站入口 — 恢复或彻底清除软删除的连接。 -->
-    <MyButton variant="secondary" class="recycle-btn" @click="ui.showRecycle = true">
-      <MyIcon :size="14" name="TrashRecycle" />
-      找回连接 / 回收站
-    </MyButton>
-  </MySection>
-
-  <div class="divider" />
+    <div class="field-row">
+      <span class="field-label">回收站</span>
+      <div class="field-control">
+        <MyButton variant="secondary" size="small" @click="ui.showRecycle = true">
+          <MyIcon :size="14" name="TrashRecycle" />
+          找回连接 / 回收站
+        </MyButton>
+      </div>
+    </div>
+    <p class="block-hint">导出连接配置到加密文件，或从文件导入。当前共有 {{ connectionCount }} 个连接。</p>
+  </section>
 
   <!-- 备份 -->
-  <MySection title="版本备份与回退" description="升级时自动备份配置，支持回退到旧版本">
+  <section class="settings-block">
+    <h2 class="block-title">版本备份与回退</h2>
+    <p class="block-hint">升级时自动备份配置，支持回退到旧版本。</p>
     <div class="version-card">
       <span class="version-icon">
         <MyIcon :size="16" name="PriceTag" />
@@ -350,6 +359,7 @@ async function handleRollback(version: string): Promise<void> {
 
     <div
       v-if="rollbackResult"
+      role="status"
       class="rollback-result"
       :class="rollbackResult.includes('失败') ? 'error' : 'success'"
     >
@@ -360,6 +370,7 @@ async function handleRollback(version: string): Promise<void> {
       v-if="previousVersion"
       variant="ghost"
       class="quick-rollback"
+      :loading="rollbackBusy"
       :disabled="rollbackBusy"
       @click="handleRollback(previousVersion)"
     >
@@ -386,6 +397,7 @@ async function handleRollback(version: string): Promise<void> {
           v-if="backup.version !== appVersion"
           variant="ghost"
           size="small"
+          :loading="rollbackBusy"
           :disabled="rollbackBusy"
           @click="handleRollback(backup.version)"
         >
@@ -394,8 +406,8 @@ async function handleRollback(version: string): Promise<void> {
       </div>
     </div>
 
-    <div v-if="backups.length === 0" class="backup-empty">暂无备份记录</div>
-  </MySection>
+    <p v-if="backups.length === 0" class="block-hint">暂无备份记录。</p>
+  </section>
 
   <!-- 导出密码对话框。宽度走 myui v1.9.7 的档位契约：单字段表单弹窗用
        size="sm"（420），不再手写 400 这类中间值。 -->
@@ -421,6 +433,7 @@ async function handleRollback(version: string): Promise<void> {
       <MyButton variant="secondary" @click="closeExportDialog">取消</MyButton>
       <MyButton
         variant="primary"
+        :loading="exportBusy"
         :disabled="exportPass.length < MIN_LEN || exportBusy"
         @click="handleExport"
       >
@@ -443,7 +456,7 @@ async function handleRollback(version: string): Promise<void> {
       已从 <b>{{ extFileName }}</b> 解析出下列连接。勾选要导入的条目，确认后写入连接列表。
       密码与私钥不会从外部文件带入，导入后请逐个连接补填凭据。
     </div>
-    <div v-if="extParseErrors.length > 0" class="ext-errors">
+    <div v-if="extParseErrors.length > 0" class="ext-errors" role="alert">
       <div class="ext-errors-title">{{ extParseErrors.length }} 条未能解析：</div>
       <div v-for="(e, i) in extParseErrors" :key="i" class="ext-error-row">
         <b>{{ e.source }}</b> — {{ e.reason }}
@@ -451,7 +464,7 @@ async function handleRollback(version: string): Promise<void> {
     </div>
     <div class="ext-list">
       <label v-for="(d, i) in extDrafts" :key="i" class="ext-row">
-        <input v-model="d._checked" type="checkbox" />
+        <MyCheckbox v-model="d._checked" bare @click.stop />
         <span class="ext-name">{{ d.name }}</span>
         <span class="ext-host">{{ d.username }}@{{ d.host }}:{{ d.port }}</span>
         <span class="ext-type">{{ d.conn_type }}</span>
@@ -489,6 +502,7 @@ async function handleRollback(version: string): Promise<void> {
       <MyButton variant="secondary" @click="closeImportDialog">取消</MyButton>
       <MyButton
         variant="primary"
+        :loading="importBusy"
         :disabled="importPass.length < MIN_LEN || importBusy"
         @click="handleImport"
       >
@@ -500,6 +514,7 @@ async function handleRollback(version: string): Promise<void> {
 
 <style scoped>
 .msg-box {
+  overflow-wrap: anywhere;
   margin-bottom: 12px;
   padding: 10px 14px;
   border-radius: var(--radius-md);
@@ -516,50 +531,32 @@ async function handleRollback(version: string): Promise<void> {
 }
 
 .io-row {
-  display: flex;
-  gap: 10px;
-}
-
-.io-btn {
-  flex: 1;
+  gap: 8px;
 }
 
 .count-hint {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-top: 10px;
-  text-align: center;
-}
-
-.recycle-btn {
-  width: 100%;
-  margin-top: 12px;
-}
-
-.divider {
-  height: 1px;
-  background: var(--border-subtle);
-  margin: 20px 0;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .version-card {
-  padding: 10px 14px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  margin-bottom: 12px;
   display: flex;
   align-items: center;
   gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
 }
 
 .version-icon {
   font-size: var(--fs-lg);
-  color: var(--accent-primary);
+  color: var(--accent);
 }
 
 .version-label {
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   color: var(--text-tertiary);
 }
 
@@ -589,23 +586,22 @@ async function handleRollback(version: string): Promise<void> {
 }
 
 .quick-rollback {
-  width: 100%;
   margin-bottom: 12px;
-  color: var(--accent-primary);
+  color: var(--accent);
 }
 
 .backup-list {
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-lg);
   overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
 }
 
 .backup-head {
   padding: 10px 14px;
-  background: var(--bg-surface);
-  font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
   border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .backup-row {
@@ -613,6 +609,8 @@ async function handleRollback(version: string): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .backup-row:hover {
@@ -640,21 +638,14 @@ async function handleRollback(version: string): Promise<void> {
 }
 
 .backup-meta {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.backup-empty {
   font-size: var(--fs-xs);
-  color: var(--text-muted);
-  text-align: center;
-  padding: 24px;
+  color: var(--text-tertiary);
+  margin-top: 2px;
 }
 
 .dialog-intro {
   font-size: var(--fs-xs);
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   margin-bottom: 14px;
 }
 
@@ -672,6 +663,7 @@ async function handleRollback(version: string): Promise<void> {
 
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 20px;
   justify-content: flex-end;
@@ -710,6 +702,7 @@ async function handleRollback(version: string): Promise<void> {
 .ext-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 10px;
   font-size: var(--fs-xs);
@@ -723,6 +716,7 @@ async function handleRollback(version: string): Promise<void> {
   background: var(--bg-surface-hover);
 }
 .ext-name {
+  min-width: 0;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
@@ -742,10 +736,10 @@ async function handleRollback(version: string): Promise<void> {
 .ext-type,
 .ext-group {
   flex-shrink: 0;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   color: var(--text-tertiary);
   padding: 1px 5px;
   border-radius: var(--radius-sm);
-  background: var(--bg-subtle, rgba(127, 127, 127, 0.12));
+  background: var(--bg-elevated);
 }
 </style>

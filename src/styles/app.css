@@ -35,14 +35,18 @@
      界面族（顶栏/侧栏/AI 栏/底栏）与弹窗族（下拉/对话框）分开两档，
      弹层直接压在其他文字上，默认比常驻界面更实才读得清。
      由外观设置的两个滑杆写入 html 内联样式。 */
-  --ui-solidity: 0.25;
-  --ui-popup-solidity: 0.55;
+  --ui-solidity: 0;
+  --ui-popup-solidity: 0.5;
   /* 主题色相（0-360）：外观设置「主题色」滑杆写入 html 内联样式覆盖；
      强调色族 / 光晕 / 玻璃色度分量全部由它派生（ompDesktop 同款旋钮）。 */
   --accent-hue: 180;
 
   /* 壳层顶排高度：侧栏顶排 / 顶栏拼成窗口最上面同一整排。 */
   --chrome-top-height: 44px;
+  /* 控件与图标尺寸（ompDesktop 同源；SCSS 侧 $control-height-* 的运行时镜像） */
+  --control-height-sm: 28px;
+  --control-height-md: 32px;
+  --icon-size: 16px;
 
   /* 界面动效总开关（html.motion-off 时全部过渡/动画归零）。 */
   --motion-scale: 1;
@@ -53,15 +57,18 @@
    各定义一版；强调色族由 --accent-hue（外观设置的「主题色」滑杆）运行期
    派生。终端配色预设只管 xterm 的 16 色。 */
 :root,
+html.dark,
 [data-theme="dark"] {
   --bg-base: oklch(0.15 0.012 250);
-  --bg-elevated: oklch(0.19 0.014 250);
-  --bg-surface: oklch(0.22 0.016 250);
+  --bg-elevated: oklch(0.22 0.016 250);
+  --bg-surface: oklch(0.19 0.014 250);
   --bg-surface-hover: oklch(0.26 0.018 250);
   --bg-surface-active: oklch(0.3 0.018 250);
   --bg-input: oklch(0.17 0.013 250);
   --bg-input-hover: oklch(0.21 0.015 250);
-  --bg-overlay: oklch(0.05 0.005 250 / 0.7);
+  --bg-overlay: oklch(0.26 0.018 250);
+  /* EP 浮层遮罩（--el-mask-color，element-theme.scss 引用） */
+  --scrim: oklch(0.05 0.005 250 / 0.7);
 
   --text-primary: oklch(0.92 0.004 250);
   --text-secondary: oklch(0.78 0.012 250);
@@ -94,8 +101,8 @@
   --border-accent: oklch(0.72 0.15 var(--accent-hue) / 0.4);
 
   --shadow-xs: 0 1px 2px oklch(0.05 0 0 / 0.3);
-  --shadow-sm: 0 2px 4px oklch(0.05 0 0 / 0.3);
-  --shadow-md: 0 4px 12px oklch(0.05 0 0 / 0.4);
+  --shadow-sm: 0 1px 2px oklch(0.05 0 0 / 0.3);
+  --shadow-md: 0 4px 8px oklch(0.05 0 0 / 0.4);
   --shadow-lg: 0 8px 24px oklch(0.03 0 0 / 0.5);
   --shadow-xl: 0 16px 48px oklch(0.03 0 0 / 0.6);
   --shadow-glow: 0 0 20px oklch(0.72 0.15 var(--accent-hue) / 0.2);
@@ -104,10 +111,9 @@
 
   /* 玻璃族实心度插值（真正的 --glass-bg* 定义在下方 myui 令牌桥里，见那里的
      特异性说明）：alpha 在「基线」与 1（全实底）之间线性插值。
-     三档对应三类表面（ompDesktop 同款分层，去掉 MyShell 没有的 sticky
-     悬浮卡 float 档）：
-     - base（0.38）：壳层 —— 顶栏/侧栏/AI 栏/底栏
-     - strong（0.70）：贴在壳层之上的次级面板（监控面板）
+     三档对应三类表面：
+     - base（0.48）：菜单栏（顶栏/侧栏）与底栏 / 抽屉 / 欢迎卡
+     - strong（0.70）：浮在壳层之上的面板（监控面板）
      - popup（0.70）：EP 浮层/对话框/下拉，走独立滑杆（弹层直接压在
        文字上，默认比常驻界面更实才读得清）
      这里只放**不与环境撞名**的中间变量（`--glass-alpha` 系列与 `--glass-tint`），
@@ -122,10 +128,13 @@
      0.48 起 + blur24 仍是毛玻璃观感，拉满仍回到 1.0 全实底。 */
   --glass-alpha: calc(0.48 + 0.52 * var(--ui-solidity, 0));
   --glass-alpha-strong: calc(0.7 + 0.3 * var(--ui-solidity, 0));
-  --glass-alpha-popup: calc(0.7 + 0.3 * var(--ui-popup-solidity, 0.55));
+  --glass-alpha-popup: calc(0.7 + 0.3 * var(--ui-popup-solidity, 0.5));
   /* 玻璃底色的 oklch 前两参（明度 彩度）+ 色相：低色度跟随主题色，
      让外壳与主题色共享同一色相脉络而非固定中性深色（ompDesktop 同款）。 */
   --glass-tint: 0.17 0.014 var(--accent-hue);
+  --surface-tint: 0.19 0.014 var(--accent-hue);
+  --surface-tint-hover: 0.22 0.016 var(--accent-hue);
+  --glass-tint-popup: 0.17 0.014 var(--accent-hue);
   /* 玻璃边框跟卡面明暗走：暗色卡面配白边（光感边缘），亮色必须深边。 */
   --glass-border: oklch(1 0 0 / 0.1);
   --glass-border-strong: oklch(1 0 0 / 0.18);
@@ -140,13 +149,13 @@
   --ease-out-back: cubic-bezier(0.34, 1.56, 0.64, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
   --duration-fast: 120ms;
-  --duration-normal: 200ms;
-  --duration-slow: 320ms;
+  --duration-normal: 180ms;
+  --duration-slow: 240ms;
 
   --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius-xl: 20px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
   --radius-full: 9999px;
 
   /* 连接类型色（ssh 随主题色 / sftp 固定青 / ftp 黄 / local 中性灰） */
@@ -165,23 +174,9 @@
   --app-bg-opacity: 0.85;
 }
 
-/* ─── EP 对话框 / 抽屉底色：压过库自己的 `.el-dialog{--el-dialog-bg-color:…}` ───
-   上面桥里那三条（--el-bg-color-overlay / --el-dialog-bg-color / --el-bg-color）
-   是 `:root, html.dark, html.light` 级，特异性 (0,1,1)；Element Plus 自己在
-   `.el-dialog{…}` 里也声明了 `--el-dialog-bg-color`，特异性同为 (0,1,0)
-   但**源码顺序在后**（打包后 app.css 在 EP css 之前）—— 同名自定义属性
-   后者胜出，桥里那行会被 EP 盖掉，弹窗实心度对对话框依然无效。
-   这里用 `html .el-dialog`（(0,1,1)）再声明一次，特异性与顺序双保险。
-   抽屉（.el-drawer）复用 --el-dialog-bg-color，一并覆盖。 */
-html .el-dialog,
-html .el-drawer {
-  --el-dialog-bg-color: var(--glass-bg-popup);
-  --el-drawer-bg-color: var(--glass-bg-popup);
-  --el-bg-color: var(--glass-bg-popup);
-}
-
 /* ─── MyShell 令牌层：浅色（oklch；强调色族同样由 --accent-hue 派生，明度/
    彩度按浅色档重调 —— 同一色相在浅底上要压暗才能保持对比度）─── */
+html.light,
 [data-theme="light"] {
   --bg-base: oklch(0.985 0.002 250);
   --bg-elevated: oklch(0.97 0.003 250);
@@ -190,7 +185,8 @@ html .el-drawer {
   --bg-surface-active: oklch(0.92 0.005 250);
   --bg-input: oklch(1 0 0);
   --bg-input-hover: oklch(0.97 0.003 250);
-  --bg-overlay: oklch(0.2 0.005 250 / 0.4);
+  --bg-overlay: oklch(1 0 0);
+  --scrim: oklch(0.2 0.005 250 / 0.4);
 
   --text-primary: oklch(0.2 0.01 250);
   --text-secondary: oklch(0.45 0.012 250);
@@ -219,18 +215,19 @@ html .el-drawer {
   --border-emphasis: oklch(0.82 0.006 250);
   --border-accent: oklch(0.51 0.13 var(--accent-hue) / 0.4);
 
+  --shadow-xs: 0 1px 2px oklch(0.2 0.005 250 / 0.06);
+  --shadow-sm: 0 1px 2px oklch(0.2 0.005 250 / 0.06);
+  --shadow-md: 0 4px 8px oklch(0.2 0.005 250 / 0.08);
+  --shadow-lg: 0 8px 24px oklch(0.2 0.005 250 / 0.1);
+  --shadow-xl: 0 16px 48px oklch(0.2 0.005 250 / 0.12);
   --shadow-glow: 0 0 20px oklch(0.51 0.13 var(--accent-hue) / 0.15);
   --glow-accent: 0 0 40px oklch(0.55 0.13 var(--accent-hue) / 0.12);
 
-  /* 浅色玻璃 alpha 基线高于暗色（ompDesktop 同口径：浅色 --glass-bg 0.72 起）：
-     浅色文字对比度依赖浅底，透太多壁纸亮部会直接吃掉深色文字；再降要同步加 blur 或
-     加深卡面文字，不能单降 alpha。
-     此前 MyShell 用 0.60，比 omp 低一档 —— 同 tint 下壳层比工作区更灰，
-     无壁纸时整屏发灰蓝（实测截图：浅色常规模式壳层与工作区都压一层灰）。
-     0.72 起在无壁纸模式下是一层接近白的磨砂，拉满仍回到 1.0 全实底。 */
+  /* 浅色玻璃对齐 ompDesktop：壳层 0.72、strong/popup 0.62。
+     壳层保留接近白的磨砂底，强面板与弹层多透出一档；拉满仍为全实底。 */
   --glass-alpha: calc(0.72 + 0.28 * var(--ui-solidity, 0));
-  --glass-alpha-strong: calc(0.72 + 0.28 * var(--ui-solidity, 0));
-  --glass-alpha-popup: calc(0.72 + 0.28 * var(--ui-popup-solidity, 0.55));
+  --glass-alpha-strong: calc(0.62 + 0.38 * var(--ui-solidity, 0));
+  --glass-alpha-popup: calc(0.62 + 0.38 * var(--ui-popup-solidity, 0.5));
   /* 底色不取纯白（oklch 1）而取 0.985 + 微量主题色相：纯白卡面压在亮色
      壁纸上与背景糊成一片，「这是一层浮在上面的玻璃」看不出来。
      tint 与 --bg-base 同为 0.985（ompDesktop 同口径）：上一轮为「让玻璃面
@@ -238,6 +235,9 @@ html .el-drawer {
      对比度稀释掉了 —— 用户实报「浅色模式的文字和底色的对比度还是不够」。
      分层改由 alpha 差（玻璃 0.72 vs 实底 1.0）与边框表达，不再靠亮度差。 */
   --glass-tint: 0.985 0.012 var(--accent-hue);
+  --surface-tint: 0.985 0.012 var(--accent-hue);
+  --surface-tint-hover: 1 0.016 var(--accent-hue);
+  --glass-tint-popup: 0.985 0.006 var(--accent-hue);
   /* 边框跟卡面明暗走：亮色近白卡面必须深边，白边等于没有边。 */
   --glass-border: oklch(0.2 0.01 250 / 0.06);
   --glass-border-strong: oklch(0.2 0.01 250 / 0.12);
@@ -251,15 +251,12 @@ html .el-drawer {
 /* ─── 透出模式（html[data-translucent="1"]：设了壁纸时由 appearance store
    自动挂上，非独立开关）──
    表面全族从常规基线降为轻纱玻璃——壁纸连续透过整窗，壳层只留一层可读性
-   薄雾。暗色 base 0.20、strong 0.26；亮色 base 0.50、strong 0.66。
+   薄雾。暗色 base 0.30、strong 0.42；亮色 base 0.50、strong 0.66。
    亮色保留更高基线：浅色文字对比度依赖白底，壁纸亮部会直接吃掉深色文字
    的对比度。插值区间补到 1，滑杆拉满仍回到全实底。
 
-   **最低 0.20 是硬下限**（2026-11-10 用户定：0.10 档终端浅色文字压在壁纸上
-   读不清）。此前 base 随壁纸清晰度联动再降 0.04（0.10→0.06 档），联动本
-   就是为「拉满清晰度时背景更明显」服务的；一旦下限被可读性钉死，那点空间
-   （0.20→0.16）收益不足以抵掉「同一滑杆位置透明度却不同」的困惑，故去掉，
-   base 固定。清晰度滑杆仍通过壁纸自身模糊与雾层浓度表达强度。
+   **最低 0.30 对齐 ompDesktop 实测档**：既保留透出的壁纸层次，也避免暗色
+   终端浅色文字直接压在壁纸亮部。清晰度滑杆仍通过壁纸自身模糊与雾层浓度表达强度。
    公式 alpha = base + (1-base)×solidity 保持 solidity=1 → 完全不透明。
 
    **玻璃模糊恒定 24px**（对齐 ompDesktop：它的 --glass-blur 也是固定 24px，
@@ -272,9 +269,9 @@ html .el-drawer {
    store/appearance.ts 的 applyBgImage）与雾层浓度（body::after）。
    omp 同构：它的 backgroundOpacity 也只作用于背景图层，不碰 --glass-blur。 */
 html[data-translucent="1"] {
-  --glass-alpha: calc(0.2 + 0.8 * var(--ui-solidity, 0));
-  --glass-alpha-strong: calc(0.26 + 0.74 * var(--ui-solidity, 0));
-  --glass-alpha-popup: calc(0.52 + 0.48 * var(--ui-popup-solidity, 0.55));
+  --glass-alpha: calc(0.3 + 0.7 * var(--ui-solidity, 0));
+  --glass-alpha-strong: calc(0.42 + 0.58 * var(--ui-solidity, 0));
+  --glass-alpha-popup: calc(0.52 + 0.48 * var(--ui-popup-solidity, 0.5));
 }
 
 /* 浅色透出档对齐 ompDesktop 实测值（omp: light translucent base 0.5 / strong 0.66）：
@@ -285,7 +282,7 @@ html[data-translucent="1"] {
 html[data-translucent="1"][data-theme="light"] {
   --glass-alpha: calc(0.5 + 0.5 * var(--ui-solidity, 0));
   --glass-alpha-strong: calc(0.66 + 0.34 * var(--ui-solidity, 0));
-  --glass-alpha-popup: calc(0.68 + 0.32 * var(--ui-popup-solidity, 0.55));
+  --glass-alpha-popup: calc(0.68 + 0.32 * var(--ui-popup-solidity, 0.5));
 }
 
 
@@ -300,7 +297,7 @@ html.dark,
 html.light {
   --accent: var(--accent-primary);
   --accent-hover: var(--accent-primary-hover);
-  --accent-active: var(--accent-primary);
+  --accent-active: var(--accent-primary-active);
   --accent-subtle: var(--accent-primary-muted);
   --accent-fg: var(--text-inverse);
   --border-base: var(--border-default);
@@ -310,8 +307,8 @@ html.light {
      一档**（0.55 vs 0.48）。omp 把这两者分成两个变量是有意的——壳层玻璃负责
      「透出壁纸」，内容面板要压住背后的滚动正文，同值会让面板内容与壳层糊在
      一起。此前 MyShell 直接把它映射到 --glass-bg，等于丢掉了这一档。 */
-  --surface-translucent: oklch(var(--glass-tint) / calc(0.55 + 0.45 * var(--ui-solidity, 0)));
-  --surface-translucent-hover: var(--bg-surface-hover);
+  --surface-translucent: oklch(var(--surface-tint) / calc(0.55 + 0.45 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(var(--surface-tint-hover) / calc(0.65 + 0.35 * var(--ui-solidity, 0)));
   /* 玻璃底色：**必须在桥上定义**（而不是各主题块），因为 myui 自己也声明了
      --glass-bg 且写在 `html.dark`（特异性 0,1,1），比 `:root`（0,1,0）高。
      本桥选择器同样带 html.dark / html.light（特异性持平），靠源码顺序
@@ -319,22 +316,12 @@ html.light {
      底色用 oklch(明度 彩度 主题色相 / alpha)：色度分量来自主题块的
      --glass-tint（暗 0.17/0.014，亮 0.985/0.012），alpha 由三档
      --glass-alpha* 按实心度插值 —— 色相随主题色走、透明度随滑杆走。 */
-  --glass-bg: oklch(var(--glass-tint) / var(--glass-alpha, 0.38));
+  --glass-bg: oklch(var(--glass-tint) / var(--glass-alpha, 0.48));
   --glass-bg-strong: oklch(var(--glass-tint) / var(--glass-alpha-strong, 0.7));
-  --glass-bg-popup: oklch(var(--glass-tint) / var(--glass-alpha-popup, 0.7));
-  /* 浮层表面：把 EP 的三条浮层底色都指到弹窗实心度算出的那档玻璃。
-     - --el-bg-color-overlay：下拉 / popper / notification
-     - --el-dialog-bg-color：**对话框自己的变量**，EP 把它默认成
-       `var(--el-bg-color)`（＝ --bg-surface，完全没接实心度），
-       不显式覆盖的话「弹窗实心度」滑杆对 MyDialog 一族完全不生效
-       （实测：滑杆 40%→100% 对话框底色一动不动）。
-     - --el-bg-color：EP 的基础表面色，一并接上，避免自定义浮层漏网。
-     注意**不能**顺手改 --bg-overlay：MyShell 自己那套令牌里它是**遮罩色**
-     （rgba(0,0,0,0.75)，SettingsDrawer / SftpPanel / 多窗口选择器都拿它铺
-     全屏背景），换成表面色会把遮罩变成实心板。 */
-  --el-bg-color-overlay: var(--glass-bg-popup);
-  --el-dialog-bg-color: var(--glass-bg-popup);
-  --el-bg-color: var(--glass-bg-popup);
+  --glass-bg-popup: oklch(var(--glass-tint-popup, var(--glass-tint)) / var(--glass-alpha-popup, 0.7));
+  /* EP 浮层与对话框底色由 styles/element-theme.scss 统一接管（它比本文件
+     先加载，但用 `html .el-*` 提权；这里不再重复声明，避免把 EP 的
+     实底表面整体改成半透明玻璃）。 */
   --danger: var(--error);
   /* 状态色淡底：myui 叫 -subtle，MyShell 叫 -muted，语义一一对应。
      myui 的 my-tone.types.ts 把 "--xxx-subtle" 当字符串交给 MyIconTile 写成
@@ -344,11 +331,7 @@ html.light {
   --warning-subtle: var(--warning-muted);
   --danger-subtle: var(--error-muted); /* myui 叫 danger，MyShell 叫 error */
   --info-subtle: var(--info-muted);
-  /* 圆角桥：myui 的 element-theme 把 EP 圆角压平成 6px 单档，MyShell 是
-     6/10/14 的三档。不桥的话每个 myui 按钮都比迁移前的裸 button 少一档
-     圆角（迁移前 .bar-btn / .ddp-btn / .backend-chip 都是 --radius-md）。 */
-  --el-border-radius-base: var(--radius-md);
-  --el-border-radius-small: var(--radius-sm);
+  /* EP 圆角由 element-theme.scss 统一给出（6/6/8/9999），与 ompDesktop 同档。 */
   --ui-topbar-h: 44px;
   /* 状态栏已移除；此变量仅为 UpdateNotification 等浮层的底部偏移保留 */
   --ui-statusbar-h: 0px;
@@ -365,13 +348,16 @@ html.light {
    侧栏 / 顶栏 / AI 栏用的正是这一档：不降档的话，用户把「界面实心度」拉到
    最低，看到的侧栏顶栏还是一块 0.55 的实板 —— 「拉到底还不透明」的根因。 */
 html.dark[data-translucent="1"] {
-  --surface-translucent: oklch(var(--glass-tint) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
-  --surface-translucent-hover: oklch(var(--glass-tint) / calc(0.4 + 0.6 * var(--ui-solidity, 0)));
+  --surface-tint: 0.16 0.012 var(--accent-hue);
+  --glass-tint: 0.16 0.012 var(--accent-hue);
+  --glass-tint-popup: 0.16 0.012 var(--accent-hue);
+  --surface-translucent: oklch(var(--surface-tint) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(var(--surface-tint) / calc(0.4 + 0.6 * var(--ui-solidity, 0)));
 }
 
 html.light[data-translucent="1"] {
-  --surface-translucent: oklch(var(--glass-tint) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
-  --surface-translucent-hover: oklch(var(--glass-tint) / calc(0.6 + 0.4 * var(--ui-solidity, 0)));
+  --surface-translucent: oklch(var(--surface-tint) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(var(--surface-tint) / calc(0.6 + 0.4 * var(--ui-solidity, 0)));
 }
 
 /* ═══════════════ 基础样式 ═══════════════ */
@@ -411,6 +397,20 @@ body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
+}
+
+/* 链接与选区：与 ompDesktop 的 reset.scss 同口径 */
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  color: var(--accent-hover);
+}
+
+::selection {
+  background: var(--accent-subtle);
+  color: var(--text-primary);
 }
 
 /* ─── 背景图层（全窗，四模式；对齐 ompDesktop）──
@@ -499,12 +499,12 @@ body::after {
 }
 
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--border-emphasis);
-  border-radius: 4px;
+  border-radius: var(--radius-full);
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
@@ -556,6 +556,17 @@ html.motion-off *::after {
   transition-duration: 0ms !important;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -581,6 +592,13 @@ html.motion-off *::after {
    压到了侧栏底下 —— 侧栏因此只到第二行、页脚（版本号 + 邮件钮）悬在底栏上沿，
    像被"顶"上去半截。现改为第三行左侧留空、侧栏贯通 2~3 行，
    bottom 只占第 2~3 列：底栏回到侧栏右侧，AI 栏底边仍停在底栏上沿。 */
+/* 设置整页打开时只停止主页绘制与交互，不 display:none——xterm 必须保留真实尺寸，
+   否则 FitAddon 会观测到 0 列并把 COLUMNS=0 同步给远端。inert 同时移出 Tab 序与读屏。 */
+.app-shell.settings-open {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .app-shell {
   display: grid;
   grid-template:
@@ -589,7 +607,7 @@ html.motion-off *::after {
     "side   bottom bottom" auto
     / var(--ui-sidebar-w) minmax(0, 1fr) auto;
   height: 100%;
-  transition: grid-template-columns 0.2s var(--ease-in-out);
+  transition: grid-template-columns var(--duration-normal) var(--ease-in-out);
   overflow: hidden;
 }
 
@@ -630,7 +648,7 @@ html.motion-off *::after {
   overflow: hidden;
   border-right: 1px solid var(--glass-border);
   visibility: hidden;
-  transition: width 0.2s var(--ease-in-out);
+  transition: width var(--duration-normal) var(--ease-in-out);
 }
 
 /* 顶排是折叠态唯一的可见入口：44px 宽的一条，常规动作钮隐藏后，
@@ -650,9 +668,8 @@ html.motion-off *::after {
 
 /* 底栏容器：命令栏 + 服务器状态栏。两者都可能不渲染（SFTP/欢迎页/多窗口模式），
    此时整行高度为 0，不留空带。只占侧栏右侧的两列。
-   铺 base 档玻璃：壳层四边（侧栏/顶栏/底栏/AI 栏）都是 --glass-bg +
-   --glass-border + --glass-highlight 同一配方，此前这里无底，壁纸从命令栏
-   背后直穿，与另外三边观感不一致。 */
+   铺 base 档玻璃：底栏是内容面，与壳层（strong）/会话（float）各居一档；
+   此前这里无底，壁纸从命令栏背后直穿，与相邻区域观感不一致。 */
 .app-shell > .shell-bottom {
   grid-area: bottom;
   display: flex;
@@ -691,26 +708,9 @@ html.motion-off *::after {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  /* 工作区是「壁纸透出」的主场（终端/SFTP/欢迎页都在这），底色走 base
-     档玻璃（与侧栏/顶栏同一档）：三块表面的透明度由同一公式驱动，
-     交界处不会出现透明度台阶（旧公式 color-mix(--bg-elevated × solidity)
-     与壳层的 alpha 基线不同，实心度中段可见色差带）。
-     终端自带背景色遮住大半，这层主要影响 SFTP/欢迎页与终端未铺满的边缘。 */
-  background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-}
-
-/* 透出模式下工作区完全透明（对齐 ompDesktop 的 .app-content）：壁纸本体
-   原样透出，玻璃只留在侧栏/顶栏/底栏/AI 栏与浮层。设壁纸后整块工作区
-   玻璃（暗底 0.475 + blur24）会把壁纸压暗并糊掉细节——用户对比 ompDesktop
-   同一张壁纸实测报「看不清背景图」。无壁纸模式不走这条，保持玻璃底。
-   终端文字的可读性兜底：清晰度滑杆（模糊壁纸）+ 界面实心度（加厚壳层）
-   + 上方雾层（透出基数 0.12，随清晰度稀释）。 */
-html[data-translucent="1"] .app-shell > .shell-work {
-  background: transparent;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+  /* 工作区占满壳层分配区域；卡片留白改由欢迎卡、多窗口格子和面板自己表达。 */
+  margin: 0;
+  background: var(--surface-translucent);
 }
 
 .app-shell > .shell-ai {

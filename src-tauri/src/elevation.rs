@@ -62,8 +62,7 @@ pub fn restart_as_admin() -> Result<(), String> {
     use winapi::um::shellapi::ShellExecuteW;
     use winapi::um::winuser::SW_SHOWNORMAL;
 
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("获取程序路径失败: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {}", e))?;
 
     // ShellExecuteW takes NUL-terminated UTF-16 strings.
     let verb: Vec<u16> = std::ffi::OsStr::new("runas")

@@ -4,7 +4,7 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
-import { MyButton, MyIcon, MySection, MyToggle, toast } from "myui";
+import { MyButton, MyIcon, MyToggle, toast } from "myui";
 import {
   mcpDetectTools,
   mcpWriteConfig,
@@ -153,201 +153,188 @@ function toolIcon(id: string): string {
 </script>
 
 <template>
-  <MySection title="MCP 服务">
-    <div class="mcp-head">
-      <div class="mcp-head-text">
-        <div class="mcp-title">启用 MCP 支持</div>
-        <div class="mcp-subtitle">允许 AI 工具（Claude / Opencode / Zcode）通过 MyShell 操作远程服务器</div>
+  <section class="settings-block">
+    <h2 class="block-title">MCP 服务</h2>
+    <div class="field-row">
+      <span class="field-label">启用 MCP 支持</span>
+      <div class="field-control">
+        <MyToggle :model-value="mcpEnabled" bare label="启用 MCP 支持" aria-label="启用 MCP 支持" @update:model-value="onMcpEnabledChange" />
+        <span class="field-hint">允许 AI 工具（Claude / Opencode / Zcode）通过 MyShell 操作远程服务器</span>
       </div>
-      <MyToggle :model-value="mcpEnabled" @update:model-value="onMcpEnabledChange" />
     </div>
+  </section>
 
-    <!-- v-show 保持挂载：开关来回切换不丢编辑态（与旧版根组件状态一致） -->
-    <div v-show="mcpEnabled">
-      <!-- 附件目录 — 截图自动保存的位置。首次打开 MCP 设置且未配置时，
-           显示警告横幅指向选择器。一旦知晓，之后即使取消设置也不再打扰。 -->
-      <div class="block">
-        <div class="block-head">
-          <div class="block-title">附件目录</div>
-          <div class="block-actions">
-            <MyButton v-if="attachmentDir" variant="secondary" size="small" @click="showInFolder(attachmentDir)">
-              打开目录
-            </MyButton>
-            <MyButton variant="primary" size="small" :disabled="attachmentDirPicking" @click="pickAttachmentDir">
-              {{ attachmentDirPicking ? "选择中..." : attachmentDir ? "更改目录" : "选择目录" }}
-            </MyButton>
-          </div>
-        </div>
-
-        <div v-if="!attachmentDir && !attachmentDirAcknowledged" class="warning-banner">
-          尚未配置附件目录。终端截图功能（CommandBar 的
-          <MyIcon class="inline-icon" :size="12" name="Camera" />
-          按钮）会保存到这里，请先选择一个目录。
-        </div>
-
-        <div v-if="attachmentDir" class="dir-path">{{ attachmentDir }}</div>
-        <div v-else class="dir-missing">未配置 — 截图按钮点击后会提示先来此配置</div>
-        <div class="dir-hint">终端截图文件名为「截图_&lt;连接名&gt;_&lt;时间戳&gt;.png」，自动保存到此目录。</div>
+  <!-- v-show 保持挂载：开关来回切换不丢编辑态（与旧版根组件状态一致） -->
+  <div v-show="mcpEnabled">
+    <!-- 附件目录 — 截图自动保存的位置。首次打开 MCP 设置且未配置时，
+         显示警告横幅指向选择器。一旦知晓，之后即使取消设置也不再打扰。 -->
+    <section class="settings-block">
+      <h2 class="block-title">附件目录</h2>
+      <div v-if="!attachmentDir && !attachmentDirAcknowledged" class="warning-banner">
+        尚未配置附件目录。终端截图功能（CommandBar 的
+        <MyIcon class="inline-icon" :size="12" name="Camera" />
+        按钮）会保存到这里，请先选择一个目录。
       </div>
+      <div class="field-row">
+        <span class="field-label">保存位置</span>
+        <div class="field-control dir-control">
+          <div v-if="attachmentDir" class="dir-path">{{ attachmentDir }}</div>
+          <div v-else class="dir-missing">未配置 — 截图按钮点击后会提示先来此配置</div>
+          <MyButton v-if="attachmentDir" variant="secondary" size="small" @click="showInFolder(attachmentDir)">
+            打开目录
+          </MyButton>
+          <MyButton variant="primary" size="small" :loading="attachmentDirPicking" :disabled="attachmentDirPicking" @click="pickAttachmentDir">
+            {{ attachmentDirPicking ? "选择中..." : attachmentDir ? "更改目录" : "选择目录" }}
+          </MyButton>
+        </div>
+      </div>
+      <p class="block-hint">
+        终端截图文件名为「截图_&lt;连接名&gt;_&lt;时间戳&gt;.png」，自动保存到此目录。
+      </p>
+    </section>
 
-      <!-- 命令确认规则 — 控制哪些 ssh_exec 命令跳过系统对话框的白名单/黑名单正则。 -->
-      <CommandRulesEditor :active="active" />
+    <!-- 命令确认规则 — 控制哪些 ssh_exec 命令跳过系统对话框的白名单/黑名单正则。 -->
+    <CommandRulesEditor :active="active" />
 
-      <!-- AI 工具配置 -->
-      <div class="block">
-        <div class="block-head">
-          <div class="block-title">已安装的 AI 工具</div>
+    <!-- AI 工具配置 -->
+    <section class="settings-block">
+      <h2 class="block-title">已安装的 AI 工具</h2>
+      <div class="field-row">
+        <span class="field-label">工具</span>
+        <div class="field-control tools-control">
+          <div v-if="mcpTools.length === 0" class="tools-empty">暂无已安装的 AI 工具</div>
+          <div v-else class="tools-list">
+            <div v-for="tool in mcpTools" :key="tool.id" class="tool-row">
+              <div class="tool-info">
+                <span class="tool-icon">
+                  <MyIcon :size="14" :icon="toolIcon(tool.id)" />
+                </span>
+                <div>
+                  <div class="tool-name">{{ tool.name }}</div>
+                  <div class="tool-status">
+                    <template v-if="tool.installed">
+                      <span v-if="tool.configured" class="ok">✓ 已配置 MCP</span>
+                      <span v-else>已安装，未配置</span>
+                    </template>
+                    <span v-else>未检测到</span>
+                  </div>
+                </div>
+              </div>
+              <div class="tool-actions">
+                <MyButton
+                  v-if="tool.installed && !tool.configured"
+                  variant="primary"
+                  size="small"
+                  @click="configureTool(tool)"
+                >
+                  配置
+                </MyButton>
+                <MyButton
+                  v-if="tool.configured"
+                  variant="danger"
+                  size="small"
+                  @click="removeToolConfig(tool)"
+                >
+                  移除
+                </MyButton>
+              </div>
+            </div>
+          </div>
           <MyButton variant="secondary" size="small" :disabled="mcpConfiguring" @click="configureAll">
             {{ mcpConfiguring ? "配置中…" : "一键配置全部" }}
           </MyButton>
         </div>
-
-        <div class="tools-list">
-          <div v-for="tool in mcpTools" :key="tool.id" class="tool-row">
-            <div class="tool-info">
-              <span class="tool-icon">
-                <MyIcon :size="14" :icon="toolIcon(tool.id)" />
-              </span>
-              <div>
-                <div class="tool-name">{{ tool.name }}</div>
-                <div class="tool-status">
-                  <template v-if="tool.installed">
-                    <span v-if="tool.configured" class="ok">✓ 已配置 MCP</span>
-                    <span v-else>已安装，未配置</span>
-                  </template>
-                  <span v-else>未检测到</span>
-                </div>
-              </div>
-            </div>
-            <div class="tool-actions">
-              <MyButton
-                v-if="tool.installed && !tool.configured"
-                variant="primary"
-                size="small"
-                @click="configureTool(tool)"
-              >
-                配置
-              </MyButton>
-              <MyButton
-                v-if="tool.configured"
-                variant="danger"
-                size="small"
-                @click="removeToolConfig(tool)"
-              >
-                移除
-              </MyButton>
-            </div>
-          </div>
-        </div>
-
-        <div class="other-tools">
-          <strong>其他 AI 工具？</strong>只需在 MCP 配置文件中添加如下 server：<br />
-          <code>{{'{"command": "…/myshell-mcp.exe"}'}}</code><br />
-          Claude Desktop → .claude/mcp.json | Cursor → .cursor/mcp.json | 其他工具可参考其 MCP 配置文档。
-        </div>
       </div>
-    </div>
-  </MySection>
+      <p class="block-hint">
+        <strong>其他 AI 工具？</strong>只需在 MCP 配置文件中添加如下 server：<br />
+        <code>{{'{"command": "…/myshell-mcp.exe"}'}}</code><br />
+        Claude Desktop → .claude/mcp.json | Cursor → .cursor/mcp.json | 其他工具可参考其 MCP 配置文档。
+      </p>
+    </section>
+  </div>
 </template>
 
 <style scoped>
-.mcp-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.mcp-title {
-  font-size: var(--fs-sm);
-  font-weight: 500;
-}
-
-.mcp-subtitle {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.block {
-  margin-bottom: 12px;
-}
-
-.block-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.block-title {
-  font-size: var(--fs-xs);
-  font-weight: 500;
-}
-
-.block-actions {
-  display: flex;
-  gap: 6px;
-}
-
 .warning-banner {
+  margin-bottom: 8px;
   padding: 8px 10px;
+  border: 1px solid var(--warning);
   border-radius: var(--radius-sm);
   background: var(--warning-muted);
-  border: 1px solid var(--warning);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   color: var(--text-secondary);
-  margin-bottom: 8px;
+}
+
+.dir-control {
+  gap: 8px;
 }
 
 .dir-path {
-  padding: 8px 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  background: var(--bg-input);
-  border: 1px solid var(--border-default);
-  font-size: var(--fs-2xs);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
   color: var(--text-secondary);
-  font-family: monospace;
   word-break: break-all;
 }
 
 .dir-missing {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  flex: 1;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
-.dir-hint {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  margin-top: 6px;
+.tools-control {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.tools-empty {
+  width: 100%;
+  padding: 12px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+  text-align: center;
 }
 
 .tools-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  width: 100%;
 }
 
 .tool-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
   padding: 8px 12px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
 }
 
 .tool-info {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .tool-icon {
-  font-size: var(--fs-md);
   display: inline-flex;
   align-items: center;
+  font-size: var(--fs-md);
 }
 
 /* 正文内嵌的小图标（警告横幅里的截图按钮指代），随文字颜色走 currentColor。 */
@@ -356,13 +343,14 @@ function toolIcon(id: string): string {
 }
 
 .tool-name {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 500;
+  color: var(--text-primary);
 }
 
 .tool-status {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .tool-status .ok {
@@ -371,24 +359,15 @@ function toolIcon(id: string): string {
 
 .tool-actions {
   display: flex;
+  flex-shrink: 0;
   gap: 6px;
 }
 
-.other-tools {
-  margin-top: 10px;
-  padding: 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  line-height: 1.5;
-}
-
-.other-tools code {
-  font-size: var(--fs-2xs);
-  background: var(--bg-base);
+.block-hint code {
   padding: 2px 4px;
   border-radius: 3px;
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
 }
 </style>

@@ -115,20 +115,14 @@ function formatTime(timestamp: number | null): string {
 
 <template>
   <div class="gate" data-tauri-drag-region>
-    <!-- Background Gradient Mesh -->
-    <div class="gate-bg"></div>
-
     <!-- 窗口控制：门禁页是全屏覆盖层，顶栏此时尚未渲染，没有这组按钮
          （无边框窗口下）用户既不能最小化也不能关闭窗口。 -->
     <WindowControls tone="overlay" />
 
-    <!-- Main Card -->
-    <div class="card animate-scale-in">
-      <!-- Header：品牌 Logo 方块（参照统一框架登录页样式） -->
-      <div class="header">
+    <main class="card animate-scale-in" aria-labelledby="gate-title">
+      <header class="header">
         <div class="brand-tile" aria-hidden="true">
-          <svg width="30" height="30" viewBox="0 0 64 64" fill="none">
-            <!-- chevron `>` — vertex on the left, opens right -->
+          <svg width="30" height="30" viewBox="0 0 64 64" fill="none" focusable="false">
             <path
               d="M35 19 L16 32 L35 45"
               stroke="currentColor"
@@ -136,97 +130,129 @@ function formatTime(timestamp: number | null): string {
               stroke-linecap="round"
               stroke-linejoin="round"
             />
-            <!-- cursor `_` -->
             <rect x="37" y="42" width="13" height="5" rx="2.5" fill="currentColor" />
           </svg>
         </div>
-        <div class="title">{{ isSetup ? "设置登录密码" : "解锁 MyShell" }}</div>
-        <div class="subtitle">
-          <template v-if="isSetup">
-            设置登录密码用于保护您的连接数据
-            <div class="setup-warning">遗忘后将无法找回，所有数据彻底丢失</div>
-          </template>
-          <template v-else>
-            输入登录密码解锁应用
-            <div v-if="lockoutInfo && lockoutInfo.dailyFailures > 0" class="lockout-hint">
-              今日已错 {{ lockoutInfo.dailyFailures }} 次<span
-                v-if="lockoutInfo.lastFailureTime"
-                class="lockout-time"
-              >
-                · 上次错误：{{ formatTime(lockoutInfo.lastFailureTime) }}</span
-              >
-            </div>
-          </template>
-        </div>
-      </div>
+        <h1 id="gate-title" class="title">{{ isSetup ? "设置登录密码" : "解锁 MyShell" }}</h1>
+        <p class="subtitle">
+          <template v-if="isSetup"> 设置登录密码用于保护您的连接数据 </template>
+          <template v-else> 输入登录密码解锁应用 </template>
+        </p>
+        <p v-if="isSetup" class="setup-warning">遗忘后将无法找回，所有数据彻底丢失</p>
+        <p
+          v-else-if="lockoutInfo && lockoutInfo.dailyFailures > 0"
+          class="lockout-hint"
+          role="status"
+          aria-live="polite"
+        >
+          今日已错 {{ lockoutInfo.dailyFailures }} 次<span
+            v-if="lockoutInfo.lastFailureTime"
+            class="lockout-time"
+          >
+            · 上次错误：{{ formatTime(lockoutInfo.lastFailureTime) }}</span
+          >
+        </p>
+      </header>
 
-      <!-- Password Input -->
       <div class="field">
-        <label class="field-label">登录密码</label>
+        <label class="field-label" for="gate-password">登录密码</label>
         <el-input
+          input-id="gate-password"
           ref="passInput"
           v-model="pass"
           type="password"
           show-password
           :class="['pass-input', { 'is-invalid': tooShort }]"
           placeholder="至少 6 个字符"
+          aria-label="登录密码"
+          :aria-describedby="
+            isSetup && pass.length > 0
+              ? err
+                ? 'gate-password-help gate-strength gate-error'
+                : 'gate-password-help gate-strength'
+              : err
+                ? 'gate-password-help gate-error'
+                : 'gate-password-help'
+          "
+          :aria-invalid="tooShort || mismatch || err ? 'true' : 'false'"
           @keydown.enter="onPassEnter"
         >
           <template #prefix>
             <MyIcon :size="14" name="Lock" />
           </template>
         </el-input>
-        <!-- Strength Indicator - Only show in setup mode -->
-        <div v-if="isSetup && pass.length > 0" class="strength">
-          <div class="strength-track">
+        <p id="gate-password-help" class="input-help">
+          {{ isSetup ? "请设置至少 6 个字符的登录密码" : "输入您的登录密码" }}
+        </p>
+        <div
+          v-if="isSetup && pass.length > 0"
+          id="gate-strength"
+          class="strength"
+          role="progressbar"
+          aria-label="密码强度"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="Number.parseInt(hint.width)"
+          :aria-valuetext="hint.label"
+        >
+          <div class="strength-track" aria-hidden="true">
             <div class="strength-fill" :style="{ width: hint.width, background: hint.color }"></div>
           </div>
-          <div class="strength-meta" :style="{ color: hint.color }">
+          <div class="strength-meta" :style="{ color: hint.color }" aria-hidden="true">
             <span>强度：{{ hint.label }}</span>
             <span class="char-count">{{ pass.length }} 字符</span>
           </div>
         </div>
       </div>
 
-      <!-- Confirm Input (Setup Only) -->
       <div v-if="isSetup" class="field">
-        <label class="field-label">再次输入</label>
+        <label class="field-label" for="gate-confirm-password">再次输入</label>
         <el-input
+          input-id="gate-confirm-password"
           v-model="confirm"
           type="password"
           :class="['pass-input', { 'is-invalid': mismatch }]"
           placeholder="确认登录密码"
+          aria-label="再次输入登录密码"
+          :aria-describedby="
+            err
+              ? mismatch
+                ? 'gate-password-mismatch gate-error'
+                : 'gate-error'
+              : mismatch
+                ? 'gate-password-mismatch'
+                : undefined
+          "
+          :aria-invalid="mismatch || err ? 'true' : 'false'"
           @keydown.enter="submit()"
         >
           <template #prefix>
             <MyIcon :size="14" name="Lock" />
           </template>
         </el-input>
-        <div v-if="mismatch" class="mismatch">两次输入不一致</div>
+        <p v-if="mismatch" id="gate-password-mismatch" class="mismatch">两次输入不一致</p>
       </div>
 
-      <!-- Error Message -->
-      <div v-if="err" class="err-box animate-fade-up">
-        <span class="err-icon">
+      <div v-if="err" id="gate-error" class="err-box animate-fade-up" role="alert">
+        <span class="err-icon" aria-hidden="true">
           <MyIcon :size="14" name="Warning" />
         </span>
         {{ err }}
       </div>
 
-      <!-- Submit Button -->
       <MyButton
         class="submit-btn"
         variant="primary"
         :disabled="!canSubmit"
         :loading="busy"
+        :aria-label="busy ? '处理中' : isSetup ? '设置并加密所有数据' : '解锁 MyShell'"
         @click="submit()"
       >
         {{ busy ? "处理中..." : isSetup ? "设置并加密所有数据" : "解锁" }}
       </MyButton>
 
-      <!-- Footer Hint -->
-      <div class="footer-hint">密码错误锁定机制：3 次错误锁定 5 分钟，每日最多 30 次</div>
-    </div>
+      <p class="footer-hint">密码错误锁定机制：3 次错误锁定 5 分钟，每日最多 30 次</p>
+    </main>
   </div>
 </template>
 
@@ -265,34 +291,29 @@ function formatTime(timestamp: number | null): string {
 .gate {
   position: fixed;
   inset: 0;
-  background: var(--bg-base);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 72px 24px 32px;
+  overflow-y: auto;
   z-index: 5000;
-}
-
-.gate-bg {
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(ellipse at 30% 20%, var(--accent-primary-muted) 0%, transparent 50%),
-    radial-gradient(ellipse at 70% 80%, var(--accent-secondary-muted) 0%, transparent 50%),
-    var(--bg-base);
-  /* 0.6 → 0.9：暗色下原值让背景光晕几乎看不见，整页发死沉 */
-  opacity: 0.9;
+  /* 壁纸由 body::before 连续绘制，门禁不再铺独立底色。 */
+  background: transparent;
 }
 
 .card {
   position: relative;
   width: 420px;
-  padding: 32px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-emphasis);
+  max-width: 100%;
+  margin: auto 0;
+  padding: 36px;
+  background: var(--glass-bg-popup);
+  background-image: linear-gradient(150deg, var(--accent-primary-muted), transparent 42%);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-xl);
-  /* 顶部高光描边：让卡片从暗背景里"浮"起来，而不是平贴在上面 */
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, transparent 140px);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 .header {
@@ -301,83 +322,99 @@ function formatTime(timestamp: number | null): string {
 }
 
 .brand-tile {
-  width: 64px;
-  height: 64px;
-  margin: 0 auto 16px;
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 20px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 16px;
-  background: linear-gradient(135deg, var(--accent-primary) 0%, var(--accent-secondary) 100%);
-  color: #ffffff;
-  box-shadow: var(--shadow-glow);
+  border: 1px solid var(--glass-border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
+  box-shadow: var(--shadow-xs);
 }
 
 .title {
-  font-size: var(--fs-xl);
+  margin: 0;
+  font-size: var(--fs-2xl);
+  line-height: 1.35;
   font-weight: 600;
   color: var(--text-primary);
   letter-spacing: -0.02em;
 }
 
 .subtitle {
+  margin: 8px 0 0;
   font-size: var(--fs-sm);
-  /* tertiary 在卡片面上仅 3.77:1，副标题读不清；secondary 提到 5.62:1 */
   color: var(--text-secondary);
-  margin-top: 8px;
   line-height: 1.6;
 }
 
 .setup-warning {
-  margin-top: 8px;
+  margin: 18px 0 0;
   padding: 10px 12px;
   background: var(--warning-muted);
-  border: 1px solid var(--warning);
+  border: 1px solid var(--warning-muted);
   border-radius: var(--radius-md);
   color: var(--warning);
   font-size: var(--fs-xs);
+  line-height: 1.6;
 }
 
 .lockout-hint {
-  margin-top: 10px;
-  padding: 8px 12px;
+  margin: 12px 0 0;
+  padding: 9px 12px;
   background: var(--warning-muted);
+  border: 1px solid var(--warning-muted);
   border-radius: var(--radius-md);
   font-size: var(--fs-xs);
+  line-height: 1.6;
   color: var(--warning);
 }
 
 .lockout-time {
-  opacity: 0.8;
+  color: var(--text-secondary);
 }
 
 .field {
-  margin-bottom: 16px;
+  margin-bottom: 20px;
 }
 
 .field-label {
   display: block;
   font-size: var(--fs-xs);
   color: var(--text-secondary);
-  margin-bottom: 6px;
-  /* 500 → 600：小字号在暗底上需要更实的字重才立得住 */
+  margin-bottom: 8px;
   font-weight: 600;
   letter-spacing: 0.01em;
 }
 
-/* el-input：复刻旧版输入框观感（monospace、错误描边、聚焦光晕）。
-   MyInput 无 password/show-password 能力，故此处直接用 el-input。
-   宽度显式 100% + border-box，确保两个输入框严格等宽对齐。 */
+.input-help {
+  margin: 7px 0 0;
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+
+/* el-input：MyInput 无 password/show-password 能力，保留原生 EP 密码控件。 */
 .pass-input {
   width: 100%;
 }
 
 .pass-input :deep(.el-input__wrapper) {
-  background: var(--bg-input);
+  min-height: 44px;
+  padding: 0 12px;
+  background: var(--surface-translucent);
   border-radius: var(--radius-md);
   box-shadow: 0 0 0 1px var(--border-default) inset;
   transition:
+    background-color var(--duration-fast) var(--ease-in-out),
     box-shadow var(--duration-fast) var(--ease-in-out);
+}
+
+.pass-input :deep(.el-input__wrapper:hover) {
+  background: var(--surface-translucent-hover);
 }
 
 .pass-input :deep(.el-input__wrapper.is-focus) {
@@ -386,15 +423,23 @@ function formatTime(timestamp: number | null): string {
     0 0 0 3px var(--accent-primary-muted);
 }
 
-.pass-input.is-invalid :deep(.el-input__wrapper) {
-  box-shadow: 0 0 0 1px var(--error) inset;
+.pass-input.is-invalid :deep(.el-input__wrapper),
+.pass-input.is-invalid :deep(.el-input__wrapper.is-focus),
+.pass-input.is-invalid :deep(.el-input__wrapper):has(.el-input__inner:focus-visible) {
+  box-shadow:
+    0 0 0 1px var(--error) inset,
+    0 0 0 3px var(--error-muted);
 }
 
 .pass-input :deep(.el-input__inner) {
-  height: 40px;
-  font-family: ui-monospace, monospace;
+  height: 44px;
+  font-family: var(--font-mono);
   font-size: var(--fs-md);
   color: var(--text-primary);
+}
+
+.pass-input :deep(.el-input__prefix) {
+  color: var(--text-tertiary);
 }
 
 .pass-input :deep(.el-input__suffix) {
@@ -431,25 +476,30 @@ function formatTime(timestamp: number | null): string {
 }
 
 .mismatch {
-  margin-top: 6px;
+  margin: 7px 0 0;
   font-size: var(--fs-2xs);
+  line-height: 1.5;
   color: var(--error);
 }
 
 .err-box {
-  margin-bottom: 16px;
-  padding: 10px 14px;
+  margin-bottom: 18px;
+  padding: 11px 14px;
   background: var(--error-muted);
   border: 1px solid var(--error);
   border-radius: var(--radius-md);
   font-size: var(--fs-xs);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
   color: var(--error);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
 }
 
 .err-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
   font-size: var(--fs-md);
 }
 
@@ -481,11 +531,39 @@ function formatTime(timestamp: number | null): string {
   --el-button-disabled-border-color: var(--border-default);
 }
 
+.submit-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 3px;
+}
+
 .footer-hint {
-  margin-top: 20px;
+  margin: 20px 0 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle);
   text-align: center;
   font-size: var(--fs-2xs);
-  /* muted 在卡片面上只有 2.09:1，等于看不见；tertiary 提到 3.77:1 */
+  line-height: 1.6;
   color: var(--text-tertiary);
+}
+
+@media (max-width: 480px), (max-height: 620px) {
+  .gate {
+    align-items: flex-start;
+    padding: 60px 16px 24px;
+  }
+
+  .card {
+    padding: 28px 24px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card,
+  .err-box,
+  .strength-fill,
+  .pass-input :deep(.el-input__wrapper) {
+    animation: none;
+    transition: none;
+  }
 }
 </style>

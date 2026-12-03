@@ -1,10 +1,6 @@
 // 应用入口：样式分层与 Provider 装配，参照 unified-ui-vue 模板。
-// 样式顺序：EP 基础 → EP 暗色变量 → MyUI 令牌/组件观感 → EP 变量桥 → MyShell 壳层。
-import "element-plus/dist/index.css";
-import "element-plus/theme-chalk/dark/css-vars.css";
-import "myui/styles";
-import "myui/element-theme";
-import "./styles/app.css";
+// 样式顺序集中在 styles/index.ts（探针共用同一入口）。
+import "./styles/index";
 
 import { createApp } from "vue";
 import { ElLoading } from "element-plus";

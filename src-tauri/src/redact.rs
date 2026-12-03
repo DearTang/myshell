@@ -22,7 +22,10 @@
 /// True if the string looks like a dotted-quad IPv4 literal.
 fn is_ipv4_like(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Mask the middle of a string, keeping the first and last character.
@@ -75,17 +78,16 @@ pub fn user(u: &str) -> String {
 /// narrow patterns, so it won't corrupt arbitrary log prose. It's a
 /// defence-in-depth pass on top of the point-of-origin masking above.
 pub fn scrub_log_text(text: &str) -> String {
-    use std::sync::OnceLock;
     use regex::Regex;
+    use std::sync::OnceLock;
 
     static IPV4: OnceLock<Regex> = OnceLock::new();
     static SSH_TARGET: OnceLock<Regex> = OnceLock::new();
     static WIN_HOME: OnceLock<Regex> = OnceLock::new();
     static UNIX_HOME: OnceLock<Regex> = OnceLock::new();
 
-    let ipv4 = IPV4.get_or_init(|| {
-        Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").unwrap()
-    });
+    let ipv4 =
+        IPV4.get_or_init(|| Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").unwrap());
     let ssh_target =
         SSH_TARGET.get_or_init(|| Regex::new(r"\b([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)\b").unwrap());
     // Home directories carry the local account name, which is exactly the PII
@@ -94,9 +96,7 @@ pub fn scrub_log_text(text: &str) -> String {
     // has no dotted quad and no '@'. The feedback path is not hypothetical
     // either — `get_feedback_log` injects the log file's own path as a
     // `===== {path} =====` header before scrubbing.
-    let win_home = WIN_HOME.get_or_init(|| {
-        Regex::new(r#"(?i)\\Users\\([^\\\s"']+)"#).unwrap()
-    });
+    let win_home = WIN_HOME.get_or_init(|| Regex::new(r#"(?i)\\Users\\([^\\\s"']+)"#).unwrap());
     let unix_home = UNIX_HOME.get_or_init(|| Regex::new(r#"/(?:home|Users)/([^/\s"']+)"#).unwrap());
 
     let mut out = text.to_string();
@@ -117,9 +117,7 @@ pub fn scrub_log_text(text: &str) -> String {
         })
         .to_string();
     out = unix_home
-        .replace_all(&out, |c: &regex::Captures| {
-            format!("/home/{}", user(&c[1]))
-        })
+        .replace_all(&out, |c: &regex::Captures| format!("/home/{}", user(&c[1])))
         .to_string();
 
     // user@host targets — but only the SSH-style ones (skip email by requiring

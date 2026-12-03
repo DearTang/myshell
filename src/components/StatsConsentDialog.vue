@@ -64,12 +64,21 @@ const emit = defineEmits<{ agree: []; decline: [] }>();
   display: flex;
   align-items: center;
   gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .icon {
-  font-size: var(--fs-2xl);
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
   line-height: 1;
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .title {
@@ -90,32 +99,34 @@ const emit = defineEmits<{ agree: []; decline: [] }>();
 }
 
 .collect-box {
-  background: var(--bg-input);
-  border: 1px solid var(--border-default);
+  background: var(--surface-translucent);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
-  padding: 12px 14px;
-  margin-bottom: 20px;
+  padding: 12px;
+  margin-bottom: 12px;
   font-size: var(--fs-xs);
-  color: var(--text-muted);
-  line-height: 1.6;
+  color: var(--text-secondary);
+  line-height: 1.7;
 }
 
 .collect-title {
   font-weight: 600;
-  color: var(--text-secondary);
-  margin-bottom: 6px;
+  color: var(--text-primary);
+  margin-bottom: 4px;
 }
 
 .never-title {
   font-weight: 600;
-  color: var(--text-secondary);
-  margin-top: 10px;
+  color: var(--text-primary);
+  margin-top: 12px;
   margin-bottom: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .repeat-hint {
   font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   margin-bottom: 4px;
   line-height: 1.5;
 }

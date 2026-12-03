@@ -80,7 +80,10 @@ function onRenameKeydown(e: KeyboardEvent): void {
           <span class="supplier-toggle" @click.stop>
             <MyToggle
               :model-value="m.isEnabled"
+              bare
               size="small"
+              :label="`${m.isEnabled ? '禁用' : '启用'}供应商 ${m.name}`"
+              :aria-label="`${m.isEnabled ? '禁用' : '启用'}供应商 ${m.name}`"
               :title="m.isEnabled ? '点击禁用' : '点击启用'"
               role="switch"
               @update:model-value="emit('toggle', m)"
@@ -89,7 +92,7 @@ function onRenameKeydown(e: KeyboardEvent): void {
         </div>
       </div>
       <div v-if="suppliers.length === 0 && !loading" class="supplier-empty">
-        暂无自定义供应商，点击上方按钮新建
+        暂无供应商
       </div>
     </div>
   </div>
@@ -98,14 +101,17 @@ function onRenameKeydown(e: KeyboardEvent): void {
 <style scoped>
 .supplier-col {
   width: 240px;
+  max-width: 100%;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  gap: 8px;
+  padding-right: 16px;
+  border-right: 1px solid var(--border-subtle);
 }
 
 .new-supplier-btn {
   width: 100%;
-  margin-bottom: 8px;
 }
 
 .plus {
@@ -122,15 +128,19 @@ function onRenameKeydown(e: KeyboardEvent): void {
 
 .supplier-item {
   padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   cursor: pointer;
 }
 
+.supplier-item:hover {
+  border-color: var(--border-strong);
+}
+
 .supplier-item.selected {
-  border-color: var(--accent-primary);
-  background: var(--accent-primary-muted);
+  border-color: var(--accent);
+  background: var(--accent-subtle);
 }
 
 .supplier-row {
@@ -141,23 +151,24 @@ function onRenameKeydown(e: KeyboardEvent): void {
 
 .supplier-name {
   flex: 1;
-  font-size: var(--fs-xs);
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-sm);
   font-weight: 400;
   color: var(--text-primary);
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .supplier-name.selected {
   font-weight: 600;
-  color: var(--accent-primary);
+  color: var(--accent);
 }
 
 .disabled-badge {
-  font-size: var(--fs-2xs);
   margin-left: 4px;
-  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .supplier-toggle {
@@ -168,19 +179,13 @@ function onRenameKeydown(e: KeyboardEvent): void {
 
 .rename-input {
   width: 100%;
-  padding: 2px 4px;
-  font-size: var(--fs-xs);
-  background: var(--bg-input);
-  color: var(--text-primary);
-  border: 1px solid var(--accent-primary);
-  border-radius: var(--radius-sm);
-  outline: none;
+  min-width: 0;
 }
 
 .supplier-empty {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
-  text-align: center;
   padding: 20px;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+  text-align: center;
 }
 </style>

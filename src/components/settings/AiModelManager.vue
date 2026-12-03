@@ -145,6 +145,7 @@ defineExpose({ resetTransient });
       <MyButton
         variant="secondary"
         size="small"
+        :loading="fetchingModels"
         :disabled="fetchingModels || !baseUrl"
         @click="handleFetchModels"
       >
@@ -226,9 +227,9 @@ defineExpose({ resetTransient });
 }
 
 .models-empty {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
   padding: 4px 0;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .model-row {
@@ -236,23 +237,24 @@ defineExpose({ resetTransient });
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
 }
 
 .model-name {
   flex: 1;
-  font-size: var(--fs-2xs);
-  color: var(--text-primary);
+  min-width: 0;
   overflow: hidden;
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .model-primary {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 /* 删除钮：MyIconButton 承担按钮本体、禁用态与危险色，这里只收紧外距。 */
@@ -272,9 +274,9 @@ defineExpose({ resetTransient });
 }
 
 .fetched-hint {
-  font-size: var(--fs-2xs);
-  color: var(--text-muted);
   margin-bottom: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .fetched-chips {
@@ -290,20 +292,25 @@ defineExpose({ resetTransient });
    .fetched-chip.added。药丸造型（radius-full）保留自绘，这是 myui
    ButtonVariant 里没有的形状。 */
 .fetched-chip {
+  max-width: 100%;
   border-radius: var(--radius-full);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   padding: 3px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .manual-add {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   align-items: flex-end;
   margin-bottom: 4px;
 }
 
 .manual-field {
-  flex: 1;
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .manual-label {
@@ -320,6 +327,6 @@ defineExpose({ resetTransient });
 
 .manual-add-toggle {
   width: 100%;
-  border: 1px dashed var(--border-default);
+  border: 1px dashed var(--border-base);
 }
 </style>

@@ -13,27 +13,29 @@ use zeroize::Zeroizing;
 
 // ============ Modules ============
 
+pub mod ai;
+pub mod backup;
+pub mod command_rules;
+pub mod crypto;
+pub mod db;
+pub mod elevation;
+pub mod fonts;
+pub mod forward;
+pub mod ftp;
+pub mod local;
+pub mod mcp_tasks;
+pub mod mcp_tools;
+pub mod mcp_transfer;
+pub mod path_safety;
+pub mod proxy;
+pub mod redact;
+pub mod secrets;
+pub mod sftp;
 pub mod ssh;
+pub mod vault;
+pub mod wallpaper;
 pub mod zmodem_rx;
 pub mod zmodem_tx;
-pub mod sftp;
-pub mod db;
-pub mod secrets;
-pub mod ftp;
-pub mod crypto;
-pub mod vault;
-pub mod proxy;
-pub mod backup;
-pub mod local;
-pub mod fonts;
-pub mod elevation;
-pub mod ai;
-pub mod redact;
-pub mod mcp_tools;
-pub mod command_rules;
-pub mod path_safety;
-pub mod forward;
-pub mod wallpaper;
 
 // ============ Event Sink (emitter abstraction) ============
 

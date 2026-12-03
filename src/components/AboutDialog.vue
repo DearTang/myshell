@@ -268,6 +268,7 @@ function onDownloadClick(): void {
               <MyButton class="grow" variant="primary" @click="handleAboutInstall">安装并重启</MyButton>
             </template>
             <template v-else>
+              <div class="banner-error" role="alert">{{ aboutError || "下载失败" }}</div>
               <MyButton variant="primary" @click="onDownloadClick">浏览器下载</MyButton>
               <MyButton variant="ghost" @click="handleAboutUpdate">重试</MyButton>
             </template>
@@ -308,16 +309,12 @@ function onDownloadClick(): void {
 </template>
 
 <style scoped>
-/* ── MyDialog 壳适配（class 经 attrs 透传到 el-dialog 根元素，故用 :global） ──
-   旧版结构：面板限高 + banner 固定 + changelog 内部滚动。等价改为：弹窗限高，
-   body 固定不滚（flex 列），changelog 自身滚动。 */
-:global(.about-dialog.el-dialog) {
-  display: flex;
-  flex-direction: column;
-  max-height: 86vh;
+/* MyDialog 自绘壳：弹窗限高，body 为不滚动的 flex 列，changelog 自身滚动。 */
+:global(html .about-dialog.my-dialog) {
+  max-height: min(86dvh, 880px);
 }
 
-:global(.about-dialog-body) {
+:global(html .about-dialog-body.my-dialog__body) {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -329,11 +326,20 @@ function onDownloadClick(): void {
   display: flex;
   align-items: center;
   gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .whatsnew-icon {
-  font-size: var(--fs-2xl);
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .whatsnew-title {
@@ -351,7 +357,9 @@ function onDownloadClick(): void {
 .about-head {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .brand-logo {
@@ -377,16 +385,16 @@ function onDownloadClick(): void {
 }
 
 .banner-wrap {
-  padding: 0 24px 14px;
+  padding: 16px 0;
 }
 
 .update-banner {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  background: var(--success-muted);
-  border: 1px solid var(--success);
+  gap: 12px;
+  padding: 12px;
+  background: var(--accent-primary-muted);
+  border: 1px solid var(--border-accent);
   border-radius: var(--radius-md);
 }
 
@@ -412,8 +420,8 @@ function onDownloadClick(): void {
 }
 
 .banner-sub {
-  font-size: var(--fs-2xs);
-  color: var(--text-tertiary);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
   margin-top: 2px;
 }
 
@@ -428,12 +436,20 @@ function onDownloadClick(): void {
   height: 100%;
   background: var(--accent-primary);
   border-radius: var(--radius-full);
-  transition: width 150ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: width var(--duration-normal) var(--ease-in-out);
 }
 
 .banner-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.banner-error {
+  flex: 1 1 100%;
+  color: var(--error);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
 }
 
 .banner-actions .grow {
@@ -464,9 +480,7 @@ function onDownloadClick(): void {
   min-height: 0;
   overflow-y: auto;
   border-top: 1px solid var(--border-subtle);
-  /* body 为 overflow:hidden 的 flex 列（负边距会被剪裁），故不做全宽拉伸：
-     分隔线随 body 内容盒（缩进 16px），内容保持旧版 24px 缩进 */
-  padding: 4px 24px 16px;
+  padding: 16px 0 0;
   font-size: var(--fs-sm);
   color: var(--text-secondary);
   line-height: 1.6;
@@ -505,17 +519,23 @@ function onDownloadClick(): void {
 
 .markdown-body :deep(ul),
 .markdown-body :deep(ol) {
-  margin: 6px 0;
+  margin: 8px 0;
   padding-left: 20px;
 }
 
 .markdown-body :deep(li) {
-  margin: 3px 0;
+  margin: 4px 0;
 }
 
 .markdown-body :deep(a) {
   color: var(--accent-primary);
   text-decoration: none;
+}
+
+.markdown-body :deep(a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 .markdown-body :deep(hr) {
@@ -562,10 +582,7 @@ function onDownloadClick(): void {
 
 .dlg-footer {
   border-top: 1px solid var(--border-subtle);
-  /* 左右/下负边距横贯弹窗全宽（抵消 .el-dialog 根元素内边距） */
-  margin: 0 calc(var(--el-dialog-padding-primary) * -1)
-    calc(var(--el-dialog-padding-primary) * -1);
-  padding: 12px 24px 16px;
+  padding: 12px 0 0;
   display: flex;
   justify-content: flex-end;
 }

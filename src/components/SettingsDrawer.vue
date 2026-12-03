@@ -1,11 +1,10 @@
-<!-- 设置中心根组件 — 全屏覆盖面板：左类目导航 + 右内容区（旧 SettingsPanel 形态）。
-     首次访问某类目时才挂载对应分区（visited 懒加载），挂载后保持存活（v-show），
-     使各分区的编辑状态跨类目切换保留 — 与旧版把全部分区状态放在根组件一致。
-     例外：McpSection 每次切入都重新拉取（旧版 useEffect 依赖 activeCategory 语义）。
-     左侧类目导航用 myui MyNav（el-menu 封装），图标用注册表内置名。 -->
+<!-- 设置中心根组件 — 全屏覆盖面板：左分组导航 + 右内容卡（ompDesktop 的
+     settings-page 布局）。首次访问某类目时才挂载对应分区（visited 懒加载），
+     挂载后保持存活（v-show），使各分区的编辑状态跨类目切换保留。
+     例外：McpSection 每次切入都重新拉取（旧版 useEffect 依赖 activeCategory 语义）。 -->
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
-import { MyIconButton, MyNav, type NavGroup } from "myui";
+import { MyButton, MyIcon } from "myui";
 import AppearanceSection from "@/components/settings/AppearanceSection.vue";
 import AiSection from "@/components/settings/AiSection.vue";
 import McpSection from "@/components/settings/McpSection.vue";
@@ -32,17 +31,24 @@ const emit = defineEmits<{
 
 const categories = [
   { id: "appearance", label: "外观", icon: "Brush" },
+  { id: "multiWindow", label: "多窗口", icon: "Grid" },
+  { id: "quickCommands", label: "快捷命令", icon: "Lightning" },
   { id: "ai", label: "AI 助手", icon: "Robot" },
   { id: "mcp", label: "MCP 支持", icon: "Connection" },
-  { id: "multiWindow", label: "多窗口", icon: "Grid" },
   { id: "transfer", label: "文件传输", icon: "Upload" },
   { id: "forward", label: "端口转发", icon: "Shuffle" },
   { id: "security", label: "安全", icon: "Lock" },
   { id: "data", label: "数据管理", icon: "Files" },
-  { id: "quickCommands", label: "快捷命令", icon: "Lightning" },
 ] as const;
 
 type CategoryId = (typeof categories)[number]["id"];
+
+/** 分组与 ompDesktop 一致：组标题 + 32px 条目，条目视觉权重低于组标题。 */
+const categoryGroups = [
+  { title: "通用", ids: ["appearance", "multiWindow", "quickCommands"] },
+  { title: "集成", ids: ["ai", "mcp", "transfer", "forward"] },
+  { title: "安全与数据", ids: ["security", "data"] },
+] as const;
 
 const activeCategory = ref<CategoryId>("appearance");
 const visited = reactive(new Set<CategoryId>());
@@ -53,61 +59,54 @@ function setActive(id: CategoryId): void {
   visited.add(id);
 }
 
-// MyNav 数据：8 个类目同属一组（无分组标题，与旧版单列布局一致）。
-const navGroups: NavGroup[] = [
-  {
-    key: "settings",
-    items: categories.map((category) => ({
-      key: category.id,
-      label: category.label,
-      icon: category.icon,
-    })),
-  },
-];
-
-const isCategoryId = (value: string): value is CategoryId =>
-  categories.some((category) => category.id === value);
-
-/** 内容卡标题取当前类目的 label（ompDesktop 的内容卡头就是这个语义）。 */
 const activeLabel = computed(
   () => categories.find((category) => category.id === activeCategory.value)?.label ?? "设置",
 );
-
-// 类目点击切换逻辑不变（MyNav select 的 key 即类目 id）。
-function onNavSelect(key: string): void {
-  if (isCategoryId(key)) setActive(key);
-}
 </script>
 
 <template>
   <div class="settings-overlay">
     <div class="settings-panel">
-      <!-- 顶排：与外壳顶栏同高（--chrome-top-height），右侧留给窗口键 -->
-      <div class="settings-topbar">
-        <div class="topbar-left">
-          <span class="topbar-title">设置</span>
-          <span class="topbar-sub">管理应用配置与安全设置</span>
-        </div>
-        <MyIconButton
-          title="关闭设置" class="close-btn" label="关闭设置" size="16" name="Close" @click="emit('close')" />
+      <!-- 顶排：返回按钮 + 竖分隔线 + 页标题（ompDesktop settings-topbar 同款） -->
+      <div class="settings-topbar" data-tauri-drag-region="deep">
+        <MyButton variant="secondary" outline size="small" @click="emit('close')">
+          <MyIcon name="ArrowLeft" :size="12" />
+          返回
+        </MyButton>
+        <span class="topbar-title">设置</span>
       </div>
 
-      <!-- 主内容区：左分组菜单 + 右玻璃内容卡（对齐 ompDesktop settings-panel） -->
       <div class="settings-body">
-        <!-- 左侧导航（MyNav：activeKey 绑当前类目，select 派发类目 id） -->
-        <nav class="panel-nav" aria-label="设置分类">
-          <MyNav
-            :groups="navGroups"
-            :active-key="activeCategory"
-            aria-label="设置分类"
-            @select="onNavSelect"
-          />
+        <!-- 左侧分组菜单：组标题 + 条目（自绘，选中态 accent-subtle） -->
+        <nav class="settings-nav" aria-label="设置分类">
+          <template v-for="group in categoryGroups" :key="group.title">
+            <p class="settings-nav-group">{{ group.title }}</p>
+            <button
+              v-for="id in group.ids"
+              :key="id"
+              type="button"
+              class="settings-nav-item"
+              :class="{ active: id === activeCategory }"
+              :data-section="id"
+              :aria-current="id === activeCategory ? 'page' : undefined"
+              @click="setActive(id)"
+            >
+              <MyIcon
+                :name="categories.find((category) => category.id === id)?.icon ?? 'Setting'"
+                class="settings-nav-icon"
+                :size="15"
+              />
+              <span class="settings-nav-label">
+                {{ categories.find((category) => category.id === id)?.label }}
+              </span>
+            </button>
+          </template>
         </nav>
 
         <!-- 右侧内容卡：标题在卡片头，正文限宽居中 -->
         <div class="settings-content">
           <header class="settings-content-head">
-            <h2 class="settings-content-title">{{ activeLabel }}</h2>
+            <h1 class="settings-content-title">{{ activeLabel }}</h1>
           </header>
           <div class="settings-content-body">
             <div v-show="activeCategory === 'appearance'" class="category-pane">
@@ -155,10 +154,23 @@ function onNavSelect(key: string): void {
 .settings-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(8px);
+  /* 设置是整页而非浮层：不叠遮罩与模糊，壁纸从各层玻璃后直接透出。 */
   z-index: 1000;
   animation: settings-fade-in var(--duration-normal) var(--ease-out-expo);
+}
+
+/* ompDesktop 透出档的玻璃基线：暗色 0.30、亮色 0.50，顶栏/导航/内容卡同档。
+   只覆盖设置页，避免改变主页与终端区已校准的可读性下限。 */
+html[data-translucent="1"] .settings-overlay {
+  --glass-tint: 0.16 0.012 var(--accent-hue);
+  --glass-bg: oklch(var(--glass-tint) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
+  --surface-translucent: oklch(var(--glass-tint) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
+}
+
+html[data-translucent="1"][data-theme="light"] .settings-overlay {
+  --glass-tint: 0.985 0.012 var(--accent-hue);
+  --glass-bg: oklch(var(--glass-tint) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
+  --surface-translucent: oklch(var(--glass-tint) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
 }
 
 @keyframes settings-fade-in {
@@ -173,11 +185,7 @@ function onNavSelect(key: string): void {
 .settings-panel {
   position: absolute;
   inset: 0;
-  /* 面板底色不用 --bg-base（不透明实底会把壁纸整片盖掉，等于设置页里
-     壁纸消失）。改走同族的玻璃底，实心度滑杆对它同样生效。 */
-  background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
+  /* 与 ompDesktop 的 .settings-page 同构：页面透明，表面由顶栏/导航/内容卡承担。 */
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -195,88 +203,90 @@ function onNavSelect(key: string): void {
   }
 }
 
-/* 顶排：高度与外壳顶栏一致，右侧留出窗口控制键的宽度（无边框窗口自绘键
-   在 App 层固定定位，设置页全屏覆盖时也在最上层）。 */
+/* 顶排高度与外壳顶栏一致（--chrome-top-height） */
 .settings-topbar {
   flex-shrink: 0;
-  height: var(--chrome-top-height);
-  box-sizing: border-box;
-  padding: 0 12px 0 20px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
+  min-height: var(--chrome-top-height);
+  padding: 8px 16px;
   border-bottom: 1px solid var(--border-subtle);
+  background: var(--glass-bg);
 }
 
-.topbar-left {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-
+/* 标题左侧竖分隔线与返回按钮拉开层次（ompDesktop topbar-title 同款） */
 .topbar-title {
+  padding-left: 12px;
+  border-left: 1px solid var(--border-base);
   font-size: var(--fs-md);
   font-weight: 600;
   color: var(--text-primary);
 }
 
-.topbar-sub {
-  font-size: var(--fs-xs);
-  color: var(--text-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.close-btn {
-  width: 28px;
-  height: 28px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  font-size: var(--fs-lg);
-  cursor: pointer;
-  border-radius: var(--radius-md);
-  transition: all var(--duration-fast) var(--ease-in-out);
-}
-
-.close-btn:hover {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-default);
-  color: var(--text-primary);
-}
-
-/* 主体：左菜单 + 右内容卡 */
+/* 主体：左分组菜单 + 右内容卡 */
 .settings-body {
   flex: 1;
+  min-height: 0;
   display: flex;
   overflow: hidden;
-  min-height: 0;
 }
 
-.panel-nav {
-  width: 200px;
+.settings-nav {
   flex-shrink: 0;
-  border-right: 1px solid var(--border-subtle);
-  background: var(--surface-translucent);
-  padding: 12px 8px;
+  width: 200px;
   overflow-y: auto;
+  padding: 12px 8px;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--glass-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-/* MyNav（el-menu 封装）：透明底融入面板；条目高度对齐 ompDesktop 的 32px。 */
-.panel-nav :deep(.my-nav__menu) {
-  --el-menu-item-height: 32px;
+.settings-nav-group {
+  margin: 8px 0 4px;
+  padding: 0 12px;
+  font-size: var(--fs-2xs);
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
+  height: 32px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-md);
   background: transparent;
-  padding: 0;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-nav-item:hover {
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
+}
+
+.settings-nav-item.active {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.settings-nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.settings-nav-icon {
+  display: inline-flex;
+  font-size: var(--fs-sm);
 }
 
 /* 内容卡：圆角玻璃卡 + 极淡描边 + 高光内阴影（ompDesktop 的
@@ -285,21 +295,20 @@ function onNavSelect(key: string): void {
 .settings-content {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   margin: 12px;
+  overflow: hidden;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
   background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), var(--shadow-sm);
-  overflow: hidden;
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 
 .settings-content-head {
   flex-shrink: 0;
-  padding: 12px 20px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--glass-bg);
 }
@@ -309,19 +318,177 @@ function onNavSelect(key: string): void {
   font-size: var(--fs-xl);
   font-weight: 700;
   color: var(--text-primary);
+  letter-spacing: -0.02em;
 }
 
 .settings-content-body {
   flex: 1;
-  overflow-y: auto;
-  padding: 16px 20px 24px;
-  max-width: 940px;
-  width: 100%;
-  margin: 0 auto;
   min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px;
+  width: 100%;
+  max-width: 940px;
+  margin: 0 auto;
 }
 
 .category-pane {
   min-height: 100%;
 }
+
+.settings-content-body :deep(.settings-block) {
+  min-width: 0;
+  margin-bottom: var(--space-6);
+}
+
+.settings-content-body :deep(.block-title) {
+  overflow-wrap: anywhere;
+}
+
+.settings-content-body :deep(.block-hint),
+.settings-content-body :deep(.field-hint) {
+  overflow-wrap: anywhere;
+}
+
+/* 窄窗口：左菜单 + 右内容两栏会把内容压成一条缝，改为上下单栏（与
+   ompDesktop 的 820px 断点一致）。 */
+@media (max-width: 820px) {
+  .settings-body {
+    flex-direction: column;
+  }
+
+  .settings-nav {
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    width: auto;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 8px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    scrollbar-width: none;
+  }
+
+  .settings-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-nav-group {
+    flex-shrink: 0;
+    margin: 0;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+
+  .settings-nav-item {
+    flex-shrink: 0;
+    width: auto;
+    white-space: nowrap;
+  }
+
+  .settings-content {
+    margin: 8px;
+  }
+
+  .settings-content-body {
+    padding: 12px;
+  }
+
+  .settings-content-head {
+    padding: 10px 12px;
+  }
+
+  .settings-content-body :deep(.field-row) {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .settings-content-body :deep(.field-row > .field-label) {
+    width: auto;
+    padding-top: 0;
+  }
+
+  .settings-content-body :deep(.field-control) {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .settings-content-body :deep(.slider-slot),
+  .settings-content-body :deep(.select-narrow) {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .settings-content-body :deep(.grid-2) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-content-body :deep(.form-grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-content-body :deep(.ai-layout) {
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .settings-content-body :deep(.supplier-col) {
+    width: 100%;
+    padding-right: 0;
+    padding-bottom: 8px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .settings-content-body :deep(.supplier-list) {
+    max-height: 180px;
+  }
+
+  .settings-content-body :deep(.manual-add) {
+    flex-wrap: wrap;
+  }
+
+  .settings-content-body :deep(.manual-field) {
+    flex-basis: 100%;
+  }
+
+  .settings-content-body :deep(.manual-add-btn) {
+    margin-bottom: 0;
+  }
+
+  .settings-content-body :deep(.msg-box) {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .settings-nav-group {
+    display: none;
+  }
+
+  .settings-nav {
+    gap: 2px;
+  }
+
+  .settings-nav-item {
+    gap: 6px;
+    height: var(--control-height-sm);
+    padding: 0 8px;
+  }
+
+  .settings-content {
+    margin: 4px;
+  }
+
+  .settings-content-body {
+    padding: 10px;
+  }
+
+  .settings-content-body :deep(.block-head) {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+}
+
 </style>

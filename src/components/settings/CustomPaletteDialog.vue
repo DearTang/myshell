@@ -77,9 +77,9 @@ const canSave = computed(() => props.bgValid);
 
 <style scoped>
 .dialog-intro {
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
   margin-bottom: 14px;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
 }
 
 .field {
@@ -88,10 +88,10 @@ const canSave = computed(() => props.bgValid);
 
 .field-label {
   display: block;
-  font-size: var(--fs-xs);
-  color: var(--text-secondary);
   margin-bottom: 6px;
+  font-size: var(--fs-xs);
   font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .req {
@@ -106,17 +106,23 @@ const canSave = computed(() => props.bgValid);
   gap: 10px;
 }
 
-/* 选色器：MyColorField 裸态（不渲染自带 label，沿用上方 field-label 布局），
-   触发块尺寸对齐旧原生 input[type=color] 的 36px 观感。 */
+/* 选色器：MyColorField 裸态（不渲染自带 label，沿用上方 field-label 布局）。
+   根节点是 width:100% 的 .my-field，必须钉死宽度，否则会吃掉整行、
+   把右侧颜色输入框压成 0 宽。 */
 .color-picker {
-  flex-shrink: 0;
+  flex: 0 0 36px;
+  width: 36px;
 }
 
-.color-picker :deep(.el-color-picker__trigger) {
+.color-picker :deep(.my-field) {
+  width: 36px;
+}
+
+.color-picker :deep(.my-color-field__trigger) {
   width: 36px;
   height: 36px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-base);
 }
 
 .color-text {
@@ -126,7 +132,7 @@ const canSave = computed(() => props.bgValid);
 .preview {
   margin-top: 16px;
   padding: 16px;
-  border: 2px solid;
+  border: 1px solid var(--border-base);
   border-radius: var(--radius-lg);
   display: flex;
   flex-direction: column;
@@ -135,7 +141,7 @@ const canSave = computed(() => props.bgValid);
 
 .preview-label {
   font-size: var(--fs-2xs);
-  color: #888;
+  color: var(--text-secondary);
   text-align: center;
 }
 
@@ -150,6 +156,7 @@ const canSave = computed(() => props.bgValid);
 
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 20px;
   justify-content: flex-end;

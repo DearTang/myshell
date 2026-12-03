@@ -540,10 +540,7 @@ fn load_settings_for_supplier(
 /// instead of decrypting the vault-stored one. Lets test_settings honor an
 /// override key even when the active supplier has no key saved in the vault
 /// (e.g. create / edit-then-test before first save).
-fn load_settings_with_key(
-    state: &AppState,
-    override_key: &str,
-) -> Result<LoadedSettings, String> {
+fn load_settings_with_key(state: &AppState, override_key: &str) -> Result<LoadedSettings, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
 
     // Try multi-model path first.
@@ -608,9 +605,7 @@ fn load_settings_with_key(
         },
     ) {
         Ok(row) => row,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            ("claude".to_string(), None, None, None, 0.7)
-        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => ("claude".to_string(), None, None, None, 0.7),
         Err(e) => return Err(e.to_string()),
     };
 
@@ -772,12 +767,7 @@ async fn run_chat_stream(
         }
     }
     // Stream ended without an explicit Done marker — still signal completion.
-    sink.emit(
-        "ai_done",
-        &AiDonePayload {
-            request_id: req_id,
-        },
-    );
+    sink.emit("ai_done", &AiDonePayload { request_id: req_id });
     Ok(())
 }
 
@@ -832,16 +822,18 @@ pub struct AiTestOverrides {
 /// round-trip gives clean success/fail semantics, and crucially this never
 /// emits `ai_token`/`ai_done` events — so it can't interfere with an open
 /// AiPanel's streaming subscriptions.
-pub async fn test_settings(
-    state: &AppState,
-    overrides: AiTestOverrides,
-) -> Result<String, String> {
+pub async fn test_settings(state: &AppState, overrides: AiTestOverrides) -> Result<String, String> {
     // Load the specific supplier being tested (or fall back to active one).
     // Then overlay non-empty overrides — including an explicit API key, which
     // lets the user test a key before saving it to the vault.
     let mut s = if let Some(sid) = overrides.supplier_id {
         load_settings_for_supplier(state, sid, overrides.api_key.as_deref())?
-    } else if overrides.api_key.as_deref().filter(|k| !k.is_empty()).is_some() {
+    } else if overrides
+        .api_key
+        .as_deref()
+        .filter(|k| !k.is_empty())
+        .is_some()
+    {
         load_settings_with_key(state, overrides.api_key.as_deref().unwrap_or_default())?
     } else {
         load_settings(state)?
@@ -870,14 +862,22 @@ pub async fn test_settings(
         if stored != incoming
             && s.provider.requires_api_key()
             && !s.api_key.is_empty()
-            && overrides.api_key.as_deref().filter(|k| !k.is_empty()).is_none()
+            && overrides
+                .api_key
+                .as_deref()
+                .filter(|k| !k.is_empty())
+                .is_none()
             && !overrides.allow_vault_key_to_new_host
         {
             return Err(format!(
                 "🔒 安全确认：已保存的 API Key 不会自动发送到新主机。\n\
                  原地址: {}\n新地址: {}\n\
                  如果你确认要发送，请在确认弹窗中选择「仍然发送」后重试。",
-                if stored.is_empty() { "（默认）" } else { stored },
+                if stored.is_empty() {
+                    "（默认）"
+                } else {
+                    stored
+                },
                 incoming
             ));
         }
@@ -926,18 +926,20 @@ pub async fn test_settings(
         req = req.header(name, value.as_str());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| {
-            log::warn!("[ai] test request failed ({:?}): {}", s.provider, e);
-            format!("请求 AI 接口失败: {}", e)
-        })?;
+    let resp = req.send().await.map_err(|e| {
+        log::warn!("[ai] test request failed ({:?}): {}", s.provider, e);
+        format!("请求 AI 接口失败: {}", e)
+    })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        log::warn!("[ai] test returned {} ({:?}): {}", status, s.provider, truncate(&text, 200));
+        log::warn!(
+            "[ai] test returned {} ({:?}): {}",
+            status,
+            s.provider,
+            truncate(&text, 200)
+        );
         return Err(format!("AI 接口返回 {}：{}", status, truncate(&text, 500)));
     }
 
@@ -1116,7 +1118,12 @@ pub async fn inspect_health_local(
 #[cfg(windows)]
 fn run_local_script() -> Result<String, String> {
     let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", LOCAL_INSPECT_SCRIPT])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            LOCAL_INSPECT_SCRIPT,
+        ])
         .output()
         .map_err(|e| format!("执行 PowerShell 失败: {}", e))?;
     let mut s = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1286,12 +1293,7 @@ pub fn get_active_selection_cmd(state: &AppState) -> Result<ActiveAiSelection, S
         .query_row(
             "SELECT active_model_id, active_model_string FROM ai_settings WHERE id = 1",
             [],
-            |r| {
-                Ok((
-                    r.get::<_, Option<i64>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                ))
-            },
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .unwrap_or((None, None));
     Ok(ActiveAiSelection { id, model_string })
@@ -1337,7 +1339,16 @@ pub fn save_ai_model_cmd(
             db.execute(
                 "UPDATE ai_models SET name=?1, provider=?2, model_id=?3, base_url=?4, \
                  api_key_enc=?5, proxy_url=?6, temperature=?7 WHERE id=?8",
-                rusqlite::params![name, provider, model_id, base_url, enc, proxy_url, temperature, existing_id],
+                rusqlite::params![
+                    name,
+                    provider,
+                    model_id,
+                    base_url,
+                    enc,
+                    proxy_url,
+                    temperature,
+                    existing_id
+                ],
             )
             .map_err(|e| e.to_string())?;
         } else {
@@ -1345,7 +1356,15 @@ pub fn save_ai_model_cmd(
             db.execute(
                 "UPDATE ai_models SET name=?1, provider=?2, model_id=?3, base_url=?4, \
                  proxy_url=?5, temperature=?6 WHERE id=?7",
-                rusqlite::params![name, provider, model_id, base_url, proxy_url, temperature, existing_id],
+                rusqlite::params![
+                    name,
+                    provider,
+                    model_id,
+                    base_url,
+                    proxy_url,
+                    temperature,
+                    existing_id
+                ],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1361,7 +1380,15 @@ pub fn save_ai_model_cmd(
             "INSERT INTO ai_models (name, provider, model_id, base_url, api_key_enc, \
              proxy_url, temperature, is_preset, sort_order) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 100)",
-            rusqlite::params![name, provider, model_id, base_url, enc, proxy_url, temperature],
+            rusqlite::params![
+                name,
+                provider,
+                model_id,
+                base_url,
+                enc,
+                proxy_url,
+                temperature
+            ],
         )
         .map_err(|e| e.to_string())?;
         let new_id = db.last_insert_rowid();
@@ -1429,11 +1456,9 @@ pub fn set_active_ai_model_cmd(
     let db = state.db.lock().map_err(|e| e.to_string())?;
     // Verify the model exists.
     let exists: bool = db
-        .query_row(
-            "SELECT COUNT(*) FROM ai_models WHERE id = ?1",
-            [id],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row("SELECT COUNT(*) FROM ai_models WHERE id = ?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
         .map_err(|e| e.to_string())?
         > 0;
     if !exists {
@@ -1495,11 +1520,7 @@ pub fn remove_supplier_model_cmd(state: &AppState, id: i64) -> Result<(), String
 
 /// Toggle the enabled flag of a supplier. Disabled suppliers are hidden from
 /// the AI chat model picker but kept in the settings list.
-pub fn toggle_ai_model_enabled_cmd(
-    state: &AppState,
-    id: i64,
-    enabled: bool,
-) -> Result<(), String> {
+pub fn toggle_ai_model_enabled_cmd(state: &AppState, id: i64, enabled: bool) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute(
         "UPDATE ai_models SET is_enabled = ?1 WHERE id = ?2",
@@ -1527,20 +1548,92 @@ pub fn init_ai_presets_cmd(state: &AppState) -> Result<(), String> {
 
     let presets: &[(&str, &str, &str, Option<&str>, i32)] = &[
         // (name, provider, model_id, base_url, sort_order)
-        ("GLM Coding Plan (OpenAI)", "openai_compatible", "glm-4", Some("https://open.bigmodel.cn/api/coding/paas/v4"), 10),
-        ("GLM Coding Plan (Anthropic)", "anthropic_compatible", "glm-4", Some("https://open.bigmodel.cn/api/anthropic"), 11),
-        ("MIMO (OpenAI)", "openai_compatible", "mimo-default", Some("https://api.xiaomimimo.com/v1"), 20),
-        ("MIMO (Anthropic)", "anthropic_compatible", "mimo-default", Some("https://api.xiaomimimo.com/anthropic"), 21),
-        ("MiniMax M3 (OpenAI)", "openai_compatible", "MiniMax-M3", Some("https://api.minimaxi.com/v1"), 30),
-        ("MiniMax M3 (Anthropic)", "anthropic_compatible", "MiniMax-M3", Some("https://api.minimaxi.com/anthropic"), 31),
-        ("LongCat (OpenAI)", "openai_compatible", "longcat-default", Some("https://api.longcat.chat/openai"), 40),
-        ("LongCat (Anthropic)", "anthropic_compatible", "longcat-default", Some("https://api.longcat.chat/anthropic"), 41),
-        ("DeepSeek", "openai_compatible", "deepseek-chat", Some("https://api.deepseek.com/v1"), 50),
-        ("通义千问 (阿里云)", "openai_compatible", "qwen-turbo", Some("https://dashscope.aliyuncs.com/compatible-mode/v1"), 60),
-        ("混元 (腾讯云)", "openai_compatible", "hunyuan-lite", Some("https://api.hunyuan.cloud.tencent.com/v1"), 70),
+        (
+            "GLM Coding Plan (OpenAI)",
+            "openai_compatible",
+            "glm-4",
+            Some("https://open.bigmodel.cn/api/coding/paas/v4"),
+            10,
+        ),
+        (
+            "GLM Coding Plan (Anthropic)",
+            "anthropic_compatible",
+            "glm-4",
+            Some("https://open.bigmodel.cn/api/anthropic"),
+            11,
+        ),
+        (
+            "MIMO (OpenAI)",
+            "openai_compatible",
+            "mimo-default",
+            Some("https://api.xiaomimimo.com/v1"),
+            20,
+        ),
+        (
+            "MIMO (Anthropic)",
+            "anthropic_compatible",
+            "mimo-default",
+            Some("https://api.xiaomimimo.com/anthropic"),
+            21,
+        ),
+        (
+            "MiniMax M3 (OpenAI)",
+            "openai_compatible",
+            "MiniMax-M3",
+            Some("https://api.minimaxi.com/v1"),
+            30,
+        ),
+        (
+            "MiniMax M3 (Anthropic)",
+            "anthropic_compatible",
+            "MiniMax-M3",
+            Some("https://api.minimaxi.com/anthropic"),
+            31,
+        ),
+        (
+            "LongCat (OpenAI)",
+            "openai_compatible",
+            "longcat-default",
+            Some("https://api.longcat.chat/openai"),
+            40,
+        ),
+        (
+            "LongCat (Anthropic)",
+            "anthropic_compatible",
+            "longcat-default",
+            Some("https://api.longcat.chat/anthropic"),
+            41,
+        ),
+        (
+            "DeepSeek",
+            "openai_compatible",
+            "deepseek-chat",
+            Some("https://api.deepseek.com/v1"),
+            50,
+        ),
+        (
+            "通义千问 (阿里云)",
+            "openai_compatible",
+            "qwen-turbo",
+            Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            60,
+        ),
+        (
+            "混元 (腾讯云)",
+            "openai_compatible",
+            "hunyuan-lite",
+            Some("https://api.hunyuan.cloud.tencent.com/v1"),
+            70,
+        ),
         ("Claude", "claude", "claude-sonnet-4-6", None, 80),
         ("OpenAI", "openai", "gpt-4o", None, 90),
-        ("Ollama (本地)", "ollama", "llama3.1", Some("http://localhost:11434/api"), 100),
+        (
+            "Ollama (本地)",
+            "ollama",
+            "llama3.1",
+            Some("http://localhost:11434/api"),
+            100,
+        ),
     ];
 
     let mut stmt = db
@@ -1574,9 +1667,7 @@ pub async fn fetch_provider_models(
 
     // Anthropic protocol has no standardized /models endpoint.
     if matches!(provider, Provider::AnthropicCompatible) {
-        return Err(
-            "Anthropic 兼容协议暂无标准模型列表接口，请手动填写模型 ID".to_string()
-        );
+        return Err("Anthropic 兼容协议暂无标准模型列表接口，请手动填写模型 ID".to_string());
     }
 
     // Claude (official) hardcodes its model list — no /models endpoint either.
@@ -1661,7 +1752,12 @@ pub async fn fetch_models_for_supplier(
     override_key: Option<String>,
 ) -> Result<Vec<String>, String> {
     let s = load_settings_for_supplier(state, supplier_id, override_key.as_deref())?;
-    fetch_provider_models(s.provider.id_str(), &s.base_url.unwrap_or_default(), &s.api_key).await
+    fetch_provider_models(
+        s.provider.id_str(),
+        &s.base_url.unwrap_or_default(),
+        &s.api_key,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1693,7 +1789,9 @@ mod endpoint_tests {
         // Full endpoint pasted in — no duplicated suffix.
         assert_eq!(
             Provider::OpenAiCompatible
-                .endpoint(&url("https://open.bigmodel.cn/api/paas/v4/chat/completions"))
+                .endpoint(&url(
+                    "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+                ))
                 .unwrap(),
             "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
@@ -1732,7 +1830,9 @@ mod endpoint_tests {
         );
         // An explicit base_url still wins over the default.
         assert_eq!(
-            Provider::OpenAi.endpoint(&url("https://proxy.internal/v1")).unwrap(),
+            Provider::OpenAi
+                .endpoint(&url("https://proxy.internal/v1"))
+                .unwrap(),
             "https://proxy.internal/v1/chat/completions"
         );
     }

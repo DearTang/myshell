@@ -123,7 +123,7 @@ function onCancel(): void {
         <strong class="conn-name">[{{ ui.mcpConfirm.connectionName }}]</strong>
         上执行以下命令：
       </div>
-      <div class="cmd-box">
+      <div class="cmd-box" role="region" :aria-label="`待执行命令：${ui.mcpConfirm.command}`" tabindex="0">
         <span
           v-for="(seg, i) in segments"
           :key="i"
@@ -166,7 +166,7 @@ function onCancel(): void {
 }
 
 .intro {
-  margin-bottom: 8px;
+  margin-bottom: 12px;
 }
 
 .conn-name {
@@ -174,10 +174,11 @@ function onCancel(): void {
 }
 
 .cmd-box {
-  background: var(--bg-base);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  background: var(--surface-translucent);
+  cursor: text;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  padding: 12px;
   font-family: monospace;
   font-size: var(--fs-xs);
   color: var(--text-primary);
@@ -185,6 +186,11 @@ function onCancel(): void {
   word-break: break-all;
   max-height: 120px;
   overflow: auto;
+}
+
+.cmd-box:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .seg-danger {
@@ -196,11 +202,11 @@ function onCancel(): void {
 }
 
 .reasons-box {
-  margin-top: 8px;
-  background: var(--bg-base);
+  margin-top: 12px;
+  background: var(--error-muted);
   border: 1px solid var(--error);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  padding: 12px;
 }
 
 .reasons-title {
@@ -222,8 +228,8 @@ function onCancel(): void {
 }
 
 .note {
-  margin-top: 8px;
-  color: var(--text-muted);
+  margin-top: 12px;
+  color: var(--text-secondary);
 }
 
 /* 三按钮 footer：窄面板下「本轮会话均允许」文案较长，允许换行不挤压 */
@@ -233,5 +239,15 @@ function onCancel(): void {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.mcp-footer :deep(.my-button) {
+  min-height: 36px;
+}
+
+@media (max-width: 480px) {
+  .mcp-footer :deep(.my-button) {
+    flex: 1 1 100%;
+  }
 }
 </style>

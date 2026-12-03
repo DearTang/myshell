@@ -1,7 +1,7 @@
-use crate::{AppState, ConnectionConfig, EventSink, EventSinkExt};
 use crate::proxy;
-use crate::zmodem_rx::{ZmodemReceiver, RxActions, RxEvent};
-use crate::zmodem_tx::{ZmodemSender, TxEvent};
+use crate::zmodem_rx::{RxActions, RxEvent, ZmodemReceiver};
+use crate::zmodem_tx::{TxEvent, ZmodemSender};
+use crate::{AppState, ConnectionConfig, EventSink, EventSinkExt};
 
 /// A queued file for native multi-file ZMODEM upload.
 struct UploadFile {
@@ -123,7 +123,10 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum SessionCommand {
     Input(Vec<u8>),
-    Resize { cols: u32, rows: u32 },
+    Resize {
+        cols: u32,
+        rows: u32,
+    },
     /// Frontend attached its `ssh_output` listener for this session (sent via
     /// the `ssh_ready` command). Releases the reader's startup hold so the
     /// banner bytes captured during connect (MOTD / "Last login") are emitted
@@ -144,11 +147,15 @@ pub enum SessionCommand {
     ZmodemFinish,
     /// Native ZMODEM receiver: frontend chose a save path for the offered
     /// file. `Some(path)` = accept and write there; `None` = skip this file.
-    ZmodemAcceptOffer { path: Option<String> },
+    ZmodemAcceptOffer {
+        path: Option<String>,
+    },
     /// Native ZMODEM sender: frontend selected local files to upload. The
     /// reader opens the first file, creates a `ZmodemSender`, and begins
     /// streaming. Remaining paths queue for multi-file batches.
-    ZmodemStartUpload { paths: Vec<String> },
+    ZmodemStartUpload {
+        paths: Vec<String>,
+    },
     Disconnect,
 }
 
@@ -210,7 +217,8 @@ impl client::Handler for SshClient {
                     // without ever checking the fingerprint store.
                     log::warn!(
                         "[ssh] known_hosts mutex poisoned; rejecting key for {}:{}",
-                        crate::redact::host(&self.host), self.port
+                        crate::redact::host(&self.host),
+                        self.port
                     );
                     return Ok(false);
                 }
@@ -222,7 +230,10 @@ impl client::Handler for SshClient {
                     } else {
                         log::warn!(
                             "[ssh] host key mismatch for {}:{}: stored={} got={}",
-                            crate::redact::host(&self.host), self.port, known_fp, fingerprint
+                            crate::redact::host(&self.host),
+                            self.port,
+                            known_fp,
+                            fingerprint
                         );
                         // Stash both fingerprints so dial_and_authenticate can
                         // turn russh's opaque "Unknown server key" into a
@@ -260,7 +271,9 @@ impl client::Handler for SshClient {
                     // likely transient.
                     log::warn!(
                         "[ssh] known_hosts query failed for {}:{}: {} — rejecting",
-                        crate::redact::host(&self.host), self.port, e
+                        crate::redact::host(&self.host),
+                        self.port,
+                        e
                     );
                     return Ok(false);
                 }
@@ -301,11 +314,7 @@ impl client::Handler for SshClient {
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         match self.port_forwards.as_ref() {
-            Some(mgr) => mgr.handle_forwarded_channel(
-                connected_address,
-                connected_port,
-                channel,
-            ),
+            Some(mgr) => mgr.handle_forwarded_channel(connected_address, connected_port, channel),
             None => {
                 log::warn!(
                     "[ssh] forwarded-tcpip for {}:{} on a connection without \
@@ -370,11 +379,7 @@ const TMOUT_SUPPRESS_COMMAND: &[u8] =
 /// `**`" — does not hold: when the remote runs `rz`, the frames IT emits
 /// always carry the full `ZPAD ZPAD ZDLE` prefix, and echo only affects what
 /// WE type, never the peer's frames.
-const ZMODEM_NEEDLES: [&[u8]; 3] = [
-    b"**\x18A",
-    b"**\x18B",
-    b"**\x18C",
-];
+const ZMODEM_NEEDLES: [&[u8]; 3] = [b"**\x18A", b"**\x18B", b"**\x18C"];
 
 /// True when the buffer's tail looks like an interactive shell prompt.
 ///
@@ -807,13 +812,10 @@ pub async fn connect(
 
     // Open channel and request PTY
     log::info!("[ssh:{}] opening session channel", sid);
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| {
-            log::error!("[ssh:{}] channel open failed: {}", sid, e);
-            format!("Channel open failed: {}", e)
-        })?;
+    let channel = handle.channel_open_session().await.map_err(|e| {
+        log::error!("[ssh:{}] channel open failed: {}", sid, e);
+        format!("Channel open failed: {}", e)
+    })?;
 
     // SFTP-only sessions don't use an interactive shell — russh-sftp opens its
     // own fresh subsystem channel via `get_sftp_session` on the same `Handle`.
@@ -837,13 +839,10 @@ pub async fn connect(
             })?;
         log::info!("[ssh:{}] PTY granted; requesting shell", sid);
 
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|e| {
-                log::error!("[ssh:{}] shell request failed: {}", sid, e);
-                format!("Shell request failed: {}", e)
-            })?;
+        channel.request_shell(true).await.map_err(|e| {
+            log::error!("[ssh:{}] shell request failed: {}", sid, e);
+            format!("Shell request failed: {}", e)
+        })?;
         log::info!("[ssh:{}] shell requested OK", sid);
     }
 
@@ -947,7 +946,11 @@ async fn channel_reader(
             while let Some(batch) = rx.recv().await {
                 let t0 = Instant::now();
                 if let Err(e) = writer.write_all(&batch[..]).await {
-                    log::warn!("[ssh:{}] data sender task: write_all failed: {}", sender_sid, e);
+                    log::warn!(
+                        "[ssh:{}] data sender task: write_all failed: {}",
+                        sender_sid,
+                        e
+                    );
                     break;
                 }
                 // NOTE: no flush() — russh 0.50's ChannelTx::poll_flush is a no-op
@@ -956,7 +959,17 @@ async fn channel_reader(
                 // a permit is available; the background connection task drains it to
                 // the TCP socket. Calling flush() here was pure async state-machine
                 // overhead per batch with zero network effect.
-                log::info!("[ssh:{}] [TX] stream: {} bytes in {:?} = {:.1} MB/s", sender_sid, batch.len(), t0.elapsed(), if t0.elapsed().as_secs_f64() > 0.0 { batch.len() as f64 / t0.elapsed().as_secs_f64() / (1024.0 * 1024.0) } else { 0.0 });
+                log::info!(
+                    "[ssh:{}] [TX] stream: {} bytes in {:?} = {:.1} MB/s",
+                    sender_sid,
+                    batch.len(),
+                    t0.elapsed(),
+                    if t0.elapsed().as_secs_f64() > 0.0 {
+                        batch.len() as f64 / t0.elapsed().as_secs_f64() / (1024.0 * 1024.0)
+                    } else {
+                        0.0
+                    }
+                );
             }
             log::info!("[ssh:{}] data sender task exited", sender_sid);
         }
@@ -1102,7 +1115,10 @@ async fn channel_reader(
                         // "successfully" over a truncated file. Record it and let
                         // the reader abort.
                         if let Err(e) = f.write_all(&buf) {
-                            disk_errs.fail(format!("写入文件失败（磁盘满 / 权限变更 / 设备拔出?）: {}", e));
+                            disk_errs.fail(format!(
+                                "写入文件失败（磁盘满 / 权限变更 / 设备拔出?）: {}",
+                                e
+                            ));
                         }
                     } else {
                         disk_errs.fail("收到写入数据但没有打开的文件".to_string());
@@ -1936,87 +1952,87 @@ fn handle_incoming_data(
             // here matched abort-burst tails and shell history.
             if !*zmodem_cancelled {
                 if let Some(idx) = find_zmodem_start(buffer) {
-                // Split: bytes [0..idx] stay as terminal output; bytes [idx..]
-                // become the first ZMODEM frame.
-                let tail: Vec<u8> = buffer[idx..].to_vec();
-                buffer.truncate(idx);
-                strip_zmodem_autostart_noise(buffer);
-                flush_buffer(sink, session_id, buffer);
+                    // Split: bytes [0..idx] stay as terminal output; bytes [idx..]
+                    // become the first ZMODEM frame.
+                    let tail: Vec<u8> = buffer[idx..].to_vec();
+                    buffer.truncate(idx);
+                    strip_zmodem_autostart_noise(buffer);
+                    flush_buffer(sink, session_id, buffer);
 
-                // Probe direction with a native receiver.
-                let mut rx = ZmodemReceiver::new();
-                let actions = rx.feed(&tail);
+                    // Probe direction with a native receiver.
+                    let mut rx = ZmodemReceiver::new();
+                    let actions = rx.feed(&tail);
 
-                if let Some(passthrough_bytes) = rx.take_passthrough() {
-                    // Upload (remote `rz`). Enter Zmodem mode. Emit zmodem_start
-                    // so the frontend prompts for files and calls
-                    // zmodem_start_upload (native) - OR falls back to the JS
-                    // zmodem.js bridge via zmodem_raw passthrough (legacy).
-                    // Buffer the initial ZRINIT for the native sender.
+                    if let Some(passthrough_bytes) = rx.take_passthrough() {
+                        // Upload (remote `rz`). Enter Zmodem mode. Emit zmodem_start
+                        // so the frontend prompts for files and calls
+                        // zmodem_start_upload (native) - OR falls back to the JS
+                        // zmodem.js bridge via zmodem_raw passthrough (legacy).
+                        // Buffer the initial ZRINIT for the native sender.
+                        *mode = TermMode::Zmodem;
+                        *zmodem_rx = None;
+                        log::info!(
+                            "[ssh:{}] zmodem_start direction=upload (remote rz invited)",
+                            session_id
+                        );
+                        sink.emit(
+                            "zmodem_start",
+                            &ZmodemStartPayload {
+                                session_id: session_id.to_string(),
+                                direction: "upload",
+                            },
+                        );
+                        // Stash for the native sender (if the frontend uses it).
+                        tx_state.pending.extend_from_slice(&passthrough_bytes);
+                        // Passthrough fallback for legacy JS bridge.
+                        sink.emit(
+                            "zmodem_raw",
+                            &SshOutputPayload {
+                                session_id: session_id.to_string(),
+                                data: passthrough_bytes,
+                            },
+                        );
+                        return Vec::new();
+                    }
+
+                    // Download (remote `sz`) — native receiver active.
                     *mode = TermMode::Zmodem;
-                    *zmodem_rx = None;
-                    log::info!(
-                        "[ssh:{}] zmodem_start direction=upload (remote rz invited)",
-                        session_id
-                    );
-                    sink.emit(
-                        "zmodem_start",
-                        &ZmodemStartPayload {
-                            session_id: session_id.to_string(),
-                            direction: "upload",
-                        },
-                    );
-                    // Stash for the native sender (if the frontend uses it).
-                    tx_state.pending.extend_from_slice(&passthrough_bytes);
-                    // Passthrough fallback for legacy JS bridge.
-                    sink.emit(
-                        "zmodem_raw",
-                        &SshOutputPayload {
-                            session_id: session_id.to_string(),
-                            data: passthrough_bytes,
-                        },
-                    );
-                    return Vec::new();
-                }
-
-                // Download (remote `sz`) — native receiver active.
-                *mode = TermMode::Zmodem;
-                if rx.take_start_signal() {
-                    log::info!(
-                        "[ssh:{}] zmodem_start direction=download (remote sz started)",
-                        session_id
-                    );
-                    sink.emit(
-                        "zmodem_start",
-                        &ZmodemStartPayload {
-                            session_id: session_id.to_string(),
-                            direction: "download",
-                        },
-                    );
-                }
-                let (send, ended, disk_sig) =
-                    dispatch_rx_actions(sink, session_id, actions, rx_last_progress, disk);
-                if disk_sig.flush || disk_sig.close {
-                    let pending = rx.take_pending_write();
-                    if !pending.is_empty() {
-                        let _ = disk.send(DiskJob::Write(pending));
+                    if rx.take_start_signal() {
+                        log::info!(
+                            "[ssh:{}] zmodem_start direction=download (remote sz started)",
+                            session_id
+                        );
+                        sink.emit(
+                            "zmodem_start",
+                            &ZmodemStartPayload {
+                                session_id: session_id.to_string(),
+                                direction: "download",
+                            },
+                        );
                     }
-                }
-                if disk_sig.flush {
-                    let _ = disk.send(DiskJob::Flush);
-                }
-                if ended {
-                    if disk_sig.close {
-                        let _ = disk.send(DiskJob::Close);
+                    let (send, ended, disk_sig) =
+                        dispatch_rx_actions(sink, session_id, actions, rx_last_progress, disk);
+                    if disk_sig.flush || disk_sig.close {
+                        let pending = rx.take_pending_write();
+                        if !pending.is_empty() {
+                            let _ = disk.send(DiskJob::Write(pending));
+                        }
                     }
-                    *mode = TermMode::Normal;
-                    *suppress_until = Some(Instant::now() + Duration::from_millis(500));
-                    *zmodem_rx = None;
-                    emit_zmodem_end(&*sink, &session_id, "session ended");
-                } else {
-                    *zmodem_rx = Some(rx);
-                }
-                return send;
+                    if disk_sig.flush {
+                        let _ = disk.send(DiskJob::Flush);
+                    }
+                    if ended {
+                        if disk_sig.close {
+                            let _ = disk.send(DiskJob::Close);
+                        }
+                        *mode = TermMode::Normal;
+                        *suppress_until = Some(Instant::now() + Duration::from_millis(500));
+                        *zmodem_rx = None;
+                        emit_zmodem_end(&*sink, &session_id, "session ended");
+                    } else {
+                        *zmodem_rx = Some(rx);
+                    }
+                    return send;
                 }
             }
             Vec::new()
@@ -2081,7 +2097,11 @@ fn handle_incoming_data(
                 // the session.
                 if sender.is_waiting_for_next_file() && !tx_state.queue.is_empty() {
                     if let Some(next) = tx_state.queue.pop_front() {
-                        log::info!("[ssh:{}] [TX] multi-file: starting next file '{}'", session_id, next.name);
+                        log::info!(
+                            "[ssh:{}] [TX] multi-file: starting next file '{}'",
+                            session_id,
+                            next.name
+                        );
                         match start_upload_next_file(&next) {
                             Ok((new_sender, new_file)) => {
                                 // Drop old sender (already sent ZEOF). Replace
@@ -2105,7 +2125,13 @@ fn handle_incoming_data(
                 }
 
                 // Feed the incoming rz bytes (ZRPOS/ZACK/ZRINIT/ZFIN/CAN).
-                log::info!("[ssh:{}] [TX] native path: {} bytes, sender state={}, hex: {:02x?}", session_id, data.len(), sender.state_name(), &data[..data.len().min(40)]);
+                log::info!(
+                    "[ssh:{}] [TX] native path: {} bytes, sender state={}, hex: {:02x?}",
+                    session_id,
+                    data.len(),
+                    sender.state_name(),
+                    &data[..data.len().min(40)]
+                );
 
                 // Fast-finish optimization: in WaitingZrinit2 (file data fully
                 // sent, waiting for rz to acknowledge), rz often emits non-
@@ -2114,8 +2140,12 @@ fn handle_incoming_data(
                 // lets that garbage leak to the terminal after suppress expires.
                 // If the data contains no ZMODEM frame header (ZPAD/ZDLE), end
                 // immediately — the file was already sent successfully.
-                if sender.is_waiting_for_next_file() && !data.iter().any(|&b| b == ZPAD || b == CAN) {
-                    log::info!("[ssh:{}] [TX] WaitingZrinit2 + non-protocol data — fast finish", session_id);
+                if sender.is_waiting_for_next_file() && !data.iter().any(|&b| b == ZPAD || b == CAN)
+                {
+                    log::info!(
+                        "[ssh:{}] [TX] WaitingZrinit2 + non-protocol data — fast finish",
+                        session_id
+                    );
                     let zfin = sender.force_finish_for_timeout();
                     all_send.extend_from_slice(&zfin);
                     *mode = TermMode::Normal;
@@ -2128,7 +2158,12 @@ fn handle_incoming_data(
                 }
 
                 let actions = sender.feed(data);
-                log::info!("[ssh:{}] [TX] feed: send={} events={}", session_id, actions.send.len(), actions.events.len());
+                log::info!(
+                    "[ssh:{}] [TX] feed: send={} events={}",
+                    session_id,
+                    actions.send.len(),
+                    actions.events.len()
+                );
                 all_send.extend_from_slice(&actions.send);
                 // Track ZSKIP separately: it needs the QUEUE to decide, and the
                 // queue lives here, not in the single-file sender.
@@ -2138,7 +2173,13 @@ fn handle_incoming_data(
                         skipped_name = Some(name.clone());
                     }
                 }
-                dispatch_tx_events(sink, session_id, &actions.events, &mut tx_ended, &mut tx_error);
+                dispatch_tx_events(
+                    sink,
+                    session_id,
+                    &actions.events,
+                    &mut tx_ended,
+                    &mut tx_error,
+                );
 
                 if let Some(msg) = tx_error {
                     emit_zmodem_error(&*sink, &session_id, &msg);
@@ -2159,7 +2200,12 @@ fn handle_incoming_data(
                 // chooser, and stranded the terminal in Zmodem mode.
                 if let Some(name) = skipped_name {
                     if let Some(next) = tx_state.queue.pop_front() {
-                        log::info!("[ssh:{}] [TX] '{}' skipped — offering next '{}'", session_id, name, next.name);
+                        log::info!(
+                            "[ssh:{}] [TX] '{}' skipped — offering next '{}'",
+                            session_id,
+                            name,
+                            next.name
+                        );
                         match start_upload_next_file(&next) {
                             Ok((mut new_sender, new_file)) => {
                                 let offer = new_sender.send_zfile_offer();
@@ -2179,7 +2225,11 @@ fn handle_incoming_data(
                             }
                         }
                     } else {
-                        log::warn!("[ssh:{}] [TX] last file '{}' skipped — closing session with ZFIN", session_id, name);
+                        log::warn!(
+                            "[ssh:{}] [TX] last file '{}' skipped — closing session with ZFIN",
+                            session_id,
+                            name
+                        );
                         let zfin = sender.force_finish_for_timeout();
                         all_send.extend_from_slice(&zfin);
                         *mode = TermMode::Normal;
@@ -2219,7 +2269,12 @@ fn handle_incoming_data(
             // Passthrough (upload) fallback - emit zmodem_raw to the JS bridge.
             // Used when the frontend has not called zmodem_start_upload (legacy
             // mode) or for multi-file batches (not yet native).
-            log::info!("[ssh:{}] [TX] passthrough fallback (sender=None): {} bytes, is_end={}", session_id, data.len(), is_zmodem_end(data));
+            log::info!(
+                "[ssh:{}] [TX] passthrough fallback (sender=None): {} bytes, is_end={}",
+                session_id,
+                data.len(),
+                is_zmodem_end(data)
+            );
             buffer.extend_from_slice(data);
             if !buffer.is_empty() {
                 flush_zmodem_buffer(sink, session_id, buffer);
@@ -2242,9 +2297,7 @@ fn handle_incoming_data(
 /// carries a tree. Directly-selected files keep their plain basename.
 /// Depth-capped to survive symlink/junction cycles. Non-fatal problems land
 /// in the returned error list (transfer continues with the rest).
-fn collect_upload_files(
-    paths: &[String],
-) -> (std::collections::VecDeque<UploadFile>, Vec<String>) {
+fn collect_upload_files(paths: &[String]) -> (std::collections::VecDeque<UploadFile>, Vec<String>) {
     let mut queue = std::collections::VecDeque::new();
     let mut errors = Vec::new();
     for p in paths {
@@ -2336,9 +2389,7 @@ fn walk_upload_dir(
             Ok(md) if md.is_file() => {
                 push_upload_file(queue, &full.to_string_lossy(), Some(rel_prefix), &md)
             }
-            Ok(md) if md.is_dir() => {
-                walk_upload_dir(&full, &rel, queue, errors, depth + 1)
-            }
+            Ok(md) if md.is_dir() => walk_upload_dir(&full, &rel, queue, errors, depth + 1),
             Ok(_) => {} // special file (socket/device) — skip silently
             Err(e) => errors.push(format!("{}: {}", rel, e)),
         }
@@ -2349,10 +2400,7 @@ fn walk_upload_dir(
 /// (sender, file) ready to stream.
 fn start_upload_file(uf: &UploadFile) -> Result<(ZmodemSender, std::fs::File), String> {
     let file = std::fs::File::open(&uf.path).map_err(|e| format!("打开文件失败: {}", e))?;
-    Ok((
-        ZmodemSender::new(uf.name.clone(), uf.size, uf.mtime),
-        file,
-    ))
+    Ok((ZmodemSender::new(uf.name.clone(), uf.size, uf.mtime), file))
 }
 
 /// Open a **subsequent** file in a multi-file upload batch. Uses
@@ -2380,28 +2428,37 @@ fn dispatch_tx_events(
         match ev {
             TxEvent::Started => {} // zmodem_start already emitted
             TxEvent::Progress { sent, total } => {
-                sink.emit("zmodem_progress", &serde_json::json!({
-                    "sessionId": session_id,
-                    "bytesTransferred": sent,
-                    "bytesTotal": total
-                }));
+                sink.emit(
+                    "zmodem_progress",
+                    &serde_json::json!({
+                        "sessionId": session_id,
+                        "bytesTransferred": sent,
+                        "bytesTotal": total
+                    }),
+                );
             }
             TxEvent::FileComplete { name, bytes } => {
-                sink.emit("zmodem_file_complete", &serde_json::json!({
-                    "sessionId": session_id,
-                    "fileName": name,
-                    "bytesWritten": bytes
-                }));
+                sink.emit(
+                    "zmodem_file_complete",
+                    &serde_json::json!({
+                        "sessionId": session_id,
+                        "fileName": name,
+                        "bytesWritten": bytes
+                    }),
+                );
             }
             TxEvent::FileSkipped { name } => {
                 // Receiver refused the file (ZSKIP). Not fatal by itself —
                 // the reader continues with the next queued file or closes
                 // the session cleanly. Surface it so the user knows why a
                 // file from a multi-file batch never landed.
-                sink.emit("zmodem_file_skipped", &serde_json::json!({
-                    "sessionId": session_id,
-                    "fileName": name
-                }));
+                sink.emit(
+                    "zmodem_file_skipped",
+                    &serde_json::json!({
+                        "sessionId": session_id,
+                        "fileName": name
+                    }),
+                );
             }
             TxEvent::SessionEnd => {
                 *ended = true;
@@ -2445,26 +2502,35 @@ fn dispatch_tx_events_throttled(
                     .map(|t| now.duration_since(t) >= PROGRESS_THROTTLE)
                     .unwrap_or(true);
                 if is_final || due {
-                    sink.emit("zmodem_progress", &serde_json::json!({
-                        "sessionId": session_id,
-                        "bytesTransferred": sent,
-                        "bytesTotal": total
-                    }));
+                    sink.emit(
+                        "zmodem_progress",
+                        &serde_json::json!({
+                            "sessionId": session_id,
+                            "bytesTransferred": sent,
+                            "bytesTotal": total
+                        }),
+                    );
                     *last_emit = Some(now);
                 }
             }
             TxEvent::FileComplete { name, bytes } => {
-                sink.emit("zmodem_file_complete", &serde_json::json!({
-                    "sessionId": session_id,
-                    "fileName": name,
-                    "bytesWritten": bytes
-                }));
+                sink.emit(
+                    "zmodem_file_complete",
+                    &serde_json::json!({
+                        "sessionId": session_id,
+                        "fileName": name,
+                        "bytesWritten": bytes
+                    }),
+                );
             }
             TxEvent::FileSkipped { name } => {
-                sink.emit("zmodem_file_skipped", &serde_json::json!({
-                    "sessionId": session_id,
-                    "fileName": name
-                }));
+                sink.emit(
+                    "zmodem_file_skipped",
+                    &serde_json::json!({
+                        "sessionId": session_id,
+                        "fileName": name
+                    }),
+                );
             }
             TxEvent::SessionEnd => {
                 *ended = true;
@@ -2610,7 +2676,11 @@ fn flush_buffer(sink: &dyn EventSink, session_id: &str, buffer: &mut Vec<u8>) {
         session_id: session_id.to_string(),
         data: std::mem::take(buffer),
     };
-    log::debug!("[ssh:{}] [OUT] flush {} bytes → ssh_output", session_id, payload.data.len());
+    log::debug!(
+        "[ssh:{}] [OUT] flush {} bytes → ssh_output",
+        session_id,
+        payload.data.len()
+    );
     sink.emit("ssh_output", &payload);
 }
 
@@ -2625,7 +2695,11 @@ fn flush_zmodem_buffer(sink: &dyn EventSink, session_id: &str, buffer: &mut Vec<
         session_id: session_id.to_string(),
         data: std::mem::take(buffer),
     };
-    log::debug!("[ssh:{}] flush {} bytes → zmodem_raw", session_id, payload.data.len());
+    log::debug!(
+        "[ssh:{}] flush {} bytes → zmodem_raw",
+        session_id,
+        payload.data.len()
+    );
     sink.emit("zmodem_raw", &payload);
 }
 
@@ -2684,11 +2758,7 @@ pub async fn frontend_ready(state: &AppState, session_id: &str) -> Result<(), St
     Ok(())
 }
 
-pub async fn send_input(
-    state: &AppState,
-    session_id: &str,
-    data: &[u8],
-) -> Result<(), String> {
+pub async fn send_input(state: &AppState, session_id: &str, data: &[u8]) -> Result<(), String> {
     let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
     let session = sessions
         .get(session_id)
@@ -2724,10 +2794,7 @@ pub async fn resize_terminal(
     Ok(())
 }
 
-pub async fn disconnect(
-    state: &AppState,
-    session_id: &str,
-) -> Result<(), String> {
+pub async fn disconnect(state: &AppState, session_id: &str) -> Result<(), String> {
     // This is the single point that removes an SSH session from the map.
     // The channel_reader no longer removes on shell-channel close (see the
     // note there): the shell channel dying is not the same as the SSH
@@ -2796,15 +2863,10 @@ pub async fn zmodem_send_bytes(
 
 /// Tell the reader task to fire the lrzsz abort sequence (8× CAN + backspaces).
 /// Used by the cancel button in the progress overlay.
-pub async fn zmodem_abort(
-    state: &AppState,
-    session_id: &str,
-) -> Result<(), String> {
+pub async fn zmodem_abort(state: &AppState, session_id: &str) -> Result<(), String> {
     let sender = {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-        sessions
-            .get(session_id)
-            .map(|s| s.command_tx.clone())
+        sessions.get(session_id).map(|s| s.command_tx.clone())
     };
 
     if let Some(tx) = sender {
@@ -2818,15 +2880,10 @@ pub async fn zmodem_abort(
 /// reader task's TermMode back to Normal so subsequent SSH data renders as
 /// terminal output. Called by the bridge on session_end (zmodem.js parsed
 /// ZFIN) and on user abort — this is the AUTHORITATIVE end signal.
-pub async fn zmodem_finish(
-    state: &AppState,
-    session_id: &str,
-) -> Result<(), String> {
+pub async fn zmodem_finish(state: &AppState, session_id: &str) -> Result<(), String> {
     let sender = {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-        sessions
-            .get(session_id)
-            .map(|s| s.command_tx.clone())
+        sessions.get(session_id).map(|s| s.command_tx.clone())
     };
 
     if let Some(tx) = sender {
@@ -2845,9 +2902,7 @@ pub async fn zmodem_accept_offer(
 ) -> Result<(), String> {
     let sender = {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-        sessions
-            .get(session_id)
-            .map(|s| s.command_tx.clone())
+        sessions.get(session_id).map(|s| s.command_tx.clone())
     };
 
     if let Some(tx) = sender {
@@ -2868,9 +2923,7 @@ pub async fn zmodem_start_upload(
 ) -> Result<(), String> {
     let sender = {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-        sessions
-            .get(session_id)
-            .map(|s| s.command_tx.clone())
+        sessions.get(session_id).map(|s| s.command_tx.clone())
     };
 
     if let Some(tx) = sender {
@@ -2962,12 +3015,18 @@ async fn reconnect_session(state: &AppState, session_id: &str) -> Result<(), Str
     // usize (not a raw pointer) so the future stays Send across the await.
     let handle_before: Option<usize> = {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-        sessions.get(session_id).map(|s| Arc::as_ptr(&s.handle) as usize)
+        sessions
+            .get(session_id)
+            .map(|s| Arc::as_ptr(&s.handle) as usize)
     };
     let _guard = lock.lock().await;
     {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-        if sessions.get(session_id).map(|s| Arc::as_ptr(&s.handle) as usize) != handle_before {
+        if sessions
+            .get(session_id)
+            .map(|s| Arc::as_ptr(&s.handle) as usize)
+            != handle_before
+        {
             log::info!(
                 "[ssh:{}] reconnect already done by a concurrent call, reusing handle",
                 session_id
@@ -2975,7 +3034,10 @@ async fn reconnect_session(state: &AppState, session_id: &str) -> Result<(), Str
             return Ok(());
         }
     }
-    log::info!("[ssh:{}] reconnecting for exec_once (dial+auth)", session_id);
+    log::info!(
+        "[ssh:{}] reconnecting for exec_once (dial+auth)",
+        session_id
+    );
     let new_handle = dial_and_authenticate(state, &config, false).await?;
     // Replace the handle in the map. The old handle's Arc may still be held by
     // the reader task — that's fine, it'll drop when the reader exits.
@@ -3012,30 +3074,30 @@ pub async fn exec_once(
         Err(first_err) if is_connection_dead(&first_err) => {
             log::warn!(
                 "[ssh:{}] exec channel open failed ({}), attempting one-time reconnect",
-                session_id, first_err
+                session_id,
+                first_err
             );
             // Reconnect: dial + auth + replace handle. Reuses the stored config.
             reconnect_session(state, session_id).await?;
             // Retry the channel open with the fresh handle.
-            open_exec_channel(state, session_id)
-                .await
-                .map_err(|e| {
-                    log::warn!("[ssh:{}] exec channel open failed after reconnect: {}", session_id, e);
-                    format!("Open exec channel failed: {}", e)
-                })?
+            open_exec_channel(state, session_id).await.map_err(|e| {
+                log::warn!(
+                    "[ssh:{}] exec channel open failed after reconnect: {}",
+                    session_id,
+                    e
+                );
+                format!("Open exec channel failed: {}", e)
+            })?
         }
         Err(e) => {
             log::warn!("[ssh:{}] exec channel open failed: {}", session_id, e);
             return Err(format!("Open exec channel failed: {}", e));
         }
     };
-    channel
-        .exec(true, command)
-        .await
-        .map_err(|e| {
-            log::warn!("[ssh:{}] exec failed: {}", session_id, e);
-            format!("exec failed: {}", e)
-        })?;
+    channel.exec(true, command).await.map_err(|e| {
+        log::warn!("[ssh:{}] exec failed: {}", session_id, e);
+        format!("exec failed: {}", e)
+    })?;
 
     // Cap collected output so a chatty/malicious server can't OOM the app
     // within the 20s probe window (e.g. `yes` / `cat /dev/zero` left running).
@@ -3105,7 +3167,14 @@ mod upload_expand_tests {
                 "zmodem_upload_expand_test/sub/deep/c.bin",
             ]
         );
-        assert_eq!(queue.iter().find(|f| f.name.ends_with("a.txt")).unwrap().size, 3);
+        assert_eq!(
+            queue
+                .iter()
+                .find(|f| f.name.ends_with("a.txt"))
+                .unwrap()
+                .size,
+            3
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3122,8 +3191,7 @@ mod upload_expand_tests {
 
     #[test]
     fn missing_path_lands_in_errors() {
-        let (queue, errors) =
-            collect_upload_files(&["Z:\\definitely\\not\\here.abc".to_string()]);
+        let (queue, errors) = collect_upload_files(&["Z:\\definitely\\not\\here.abc".to_string()]);
         assert!(queue.is_empty());
         assert_eq!(errors.len(), 1);
     }
@@ -3246,7 +3314,9 @@ mod zmodem_zfin_echo_tests {
         assert!(looks_like_shell_prompt(b"ias@34-prod ~% ")); // zsh
 
         // 普通输出不得判定为提示符
-        assert!(!looks_like_shell_prompt(b"total 48\ndrwxr-xr-x 2 user user 4096 "));
+        assert!(!looks_like_shell_prompt(
+            b"total 48\ndrwxr-xr-x 2 user user 4096 "
+        ));
         assert!(!looks_like_shell_prompt(b"a.txt\n"));
         // 行中间的 $ 不算（没有尾随空格）
         assert!(!looks_like_shell_prompt(b"echo $HOME"));
@@ -3315,10 +3385,7 @@ fn install_hint_for(pm: &str) -> Option<&'static str> {
 /// SFTP 可用性单独试一次子系统请求（`get_sftp_session` 的同一路径）；lrzsz
 /// 与包管理器走 exec 脚本。exec 不可用（restricted shell / 超时）时
 /// `probe_completed = false`，调用方据此走「上传时失败再降级」。
-pub async fn probe_upload_capabilities(
-    state: &AppState,
-    session_id: &str,
-) -> UploadCapabilities {
+pub async fn probe_upload_capabilities(state: &AppState, session_id: &str) -> UploadCapabilities {
     // SFTP：真实开一次子系统，失败即不可用。这比任何间接推断都可靠。
     // 必须带超时——挂起的服务器（收到子系统请求后不应答）会让握手永久
     // 卡住，探测死等，拖拽上传就卡在这一步，这正是要修的用户症状。

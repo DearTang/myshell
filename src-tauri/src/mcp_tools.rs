@@ -57,7 +57,13 @@ fn mcp_check_tool_claude() -> AiToolInfo {
         .unwrap_or_default();
     let installed = !config_path.is_empty() && PathBuf::from(&config_path).exists();
     let configured = installed && mcp_config_has_myshell_claude(&config_path);
-    AiToolInfo { id, name, config_path, installed, configured }
+    AiToolInfo {
+        id,
+        name,
+        config_path,
+        installed,
+        configured,
+    }
 }
 
 fn mcp_check_tool_opencode() -> AiToolInfo {
@@ -69,7 +75,13 @@ fn mcp_check_tool_opencode() -> AiToolInfo {
         .unwrap_or_default();
     let installed = !config_path.is_empty() && PathBuf::from(&config_path).exists();
     let configured = installed && mcp_config_has_myshell_opencode(&config_path);
-    AiToolInfo { id, name, config_path, installed, configured }
+    AiToolInfo {
+        id,
+        name,
+        config_path,
+        installed,
+        configured,
+    }
 }
 
 fn mcp_check_tool_zcode() -> AiToolInfo {
@@ -81,26 +93,44 @@ fn mcp_check_tool_zcode() -> AiToolInfo {
         .unwrap_or_default();
     let installed = !config_path.is_empty() && PathBuf::from(&config_path).exists();
     let configured = installed && mcp_config_has_myshell_zcode(&config_path);
-    AiToolInfo { id, name, config_path, installed, configured }
+    AiToolInfo {
+        id,
+        name,
+        config_path,
+        installed,
+        configured,
+    }
 }
 
 // ── Duplicate detection ───────────────────────────────────────────────
 
 fn mcp_config_has_myshell_claude(path: &str) -> bool {
-    let Ok(content) = fs::read_to_string(path) else { return false };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else { return false };
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
     json.pointer("/mcpServers/myshell").is_some()
 }
 
 fn mcp_config_has_myshell_opencode(path: &str) -> bool {
-    let Ok(content) = fs::read_to_string(path) else { return false };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else { return false };
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
     json.pointer("/mcp/myshell").is_some()
 }
 
 fn mcp_config_has_myshell_zcode(path: &str) -> bool {
-    let Ok(content) = fs::read_to_string(path) else { return false };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else { return false };
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
     json.pointer("/mcp/servers/myshell").is_some()
 }
 
@@ -146,7 +176,8 @@ fn ensure_object_nodes(json: &mut serde_json::Value, pointers: &[&str]) -> Resul
 /// a bad merge is user-recoverable).
 fn write_tool_config(path: &std::path::Path, json: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
-    let pretty = serde_json::to_string_pretty(json).map_err(|e| format!("序列化配置失败: {}", e))?;
+    let pretty =
+        serde_json::to_string_pretty(json).map_err(|e| format!("序列化配置失败: {}", e))?;
     let dir = path.parent().ok_or("配置文件无父目录")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
     if path.exists() {
@@ -155,13 +186,16 @@ fn write_tool_config(path: &std::path::Path, json: &serde_json::Value) -> Result
     }
     let tmp = dir.join(format!(
         ".{}.myshell-tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("config")
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config")
     ));
     {
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {}", e))?;
         f.write_all(pretty.as_bytes())
             .map_err(|e| format!("写入临时文件失败: {}", e))?;
-        f.sync_all().map_err(|e| format!("落盘临时文件失败: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("落盘临时文件失败: {}", e))?;
     }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -287,10 +321,13 @@ fn mcp_remove_claude() -> Result<(), String> {
     let config_path = user_home()
         .map(|h| h.join(".claude").join("mcp.json"))
         .ok_or("无法确定用户目录")?;
-    if !config_path.exists() { return Ok(()); }
+    if !config_path.exists() {
+        return Ok(());
+    }
 
     let content = fs::read_to_string(&config_path).map_err(|e| format!("读取配置失败: {}", e))?;
-    let mut json: serde_json::Value = serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {}", e))?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {}", e))?;
 
     if remove_json_pointer(&mut json, "mcpServers/myshell") {
         write_tool_config(&config_path, &json)?;
@@ -302,10 +339,13 @@ fn mcp_remove_opencode() -> Result<(), String> {
     let config_path = user_home()
         .map(|h| h.join(".config").join("opencode").join("opencode.json"))
         .ok_or("无法确定用户目录")?;
-    if !config_path.exists() { return Ok(()); }
+    if !config_path.exists() {
+        return Ok(());
+    }
 
     let content = fs::read_to_string(&config_path).map_err(|e| format!("读取配置失败: {}", e))?;
-    let mut json: serde_json::Value = serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {}", e))?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {}", e))?;
 
     if remove_json_pointer(&mut json, "mcp/myshell") {
         write_tool_config(&config_path, &json)?;
@@ -317,10 +357,13 @@ fn mcp_remove_zcode() -> Result<(), String> {
     let config_path = user_home()
         .map(|h| h.join(".zcode").join("cli").join("config.json"))
         .ok_or("无法确定用户目录")?;
-    if !config_path.exists() { return Ok(()); }
+    if !config_path.exists() {
+        return Ok(());
+    }
 
     let content = fs::read_to_string(&config_path).map_err(|e| format!("读取配置失败: {}", e))?;
-    let mut json: serde_json::Value = serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {}", e))?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("解析配置失败: {}", e))?;
 
     if remove_json_pointer(&mut json, "mcp/servers/myshell") {
         write_tool_config(&config_path, &json)?;
@@ -390,7 +433,10 @@ mod tests {
             reread["mcpServers"]["other-tool"]["command"], "x",
             "other MCP servers survive"
         );
-        assert_eq!(reread["mcpServers"]["myshell"]["command"], "myshell-mcp.exe");
+        assert_eq!(
+            reread["mcpServers"]["myshell"]["command"],
+            "myshell-mcp.exe"
+        );
         // No temp file left behind; backup exists.
         let dir = path.parent().unwrap();
         let leftovers: Vec<_> = std::fs::read_dir(dir)

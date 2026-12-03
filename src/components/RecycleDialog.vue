@@ -218,18 +218,12 @@ function relativeTime(iso: string): string {
 </template>
 
 <style scoped>
-/* ── MyDialog 壳适配 ──
-   body / footer 的样式挂在我ui 0.28.0 新增的 bodyClass / footerClass 上，
-   不再写 `.el-dialog__body` / `.el-dialog__footer`——那些是 EP 的内部类名，
-   myui 换底层时会静默失效。仍需 :global：EP 渲染出的容器不带本组件的
-   scope id，scoped 选择器匹配不到。 */
-:global(.recycle-dialog.el-dialog) {
-  display: flex;
-  flex-direction: column;
-  max-height: 80vh;
+/* MyDialog 自绘壳：弹窗限高，body 内部滚动。 */
+:global(html .recycle-dialog.my-dialog) {
+  max-height: min(80dvh, 800px);
 }
 
-:global(.recycle-dialog-body) {
+:global(html .recycle-dialog-body.my-dialog__body) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -238,14 +232,22 @@ function relativeTime(iso: string): string {
 .dlg-header {
   display: flex;
   align-items: center;
-  gap: 10px;
-  /* 右上角 X（绝对定位）需要避让空间 */
-  padding-right: 28px;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .header-icon {
-  font-size: var(--fs-lg);
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent-primary-muted);
+  color: var(--accent-primary);
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .header-text {
@@ -254,7 +256,7 @@ function relativeTime(iso: string): string {
 }
 
 .header-title {
-  font-size: var(--fs-md);
+  font-size: var(--fs-lg);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -265,9 +267,9 @@ function relativeTime(iso: string): string {
   margin-top: 2px;
 }
 
-/* 列表区（el-dialog body 内滚动） */
+/* 列表区（dialog body 内滚动） */
 .list {
-  padding: 8px;
+  padding: 8px 0;
 }
 
 /* 空态 / 错误态由 MyResultState 承载（自带图标、文案层级与重试按钮），
@@ -279,14 +281,20 @@ function relativeTime(iso: string): string {
 .row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
+  min-height: 48px;
+  gap: 8px;
+  padding: 8px;
   border-radius: var(--radius-md);
   transition: background var(--duration-fast) var(--ease-in-out);
 }
 
 .row:hover {
-  background: var(--bg-surface-hover);
+  background: var(--surface-translucent-hover);
+}
+
+.row:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .conn-icon {
@@ -318,7 +326,7 @@ function relativeTime(iso: string): string {
 }
 
 .purge-btn {
-  color: var(--text-muted);
+  color: var(--error);
 }
 
 /* 让 #footer 分隔线紧贴 body 结束处（去掉 EP footer 自带的 padding-top） */
@@ -326,12 +334,10 @@ function relativeTime(iso: string): string {
   padding-top: 0;
 }
 
-/* ── #footer：底部提示条（左右/下负边距横贯弹窗全宽，抵消根元素内边距） ── */
+/* ── #footer：底部提示条 ── */
 .footer-hint {
   border-top: 1px solid var(--border-subtle);
-  margin: 0 calc(var(--el-dialog-padding-primary) * -1)
-    calc(var(--el-dialog-padding-primary) * -1);
-  padding: 10px 20px;
+  padding: 12px 0 0;
   font-size: var(--fs-2xs);
   color: var(--text-muted);
   text-align: center;

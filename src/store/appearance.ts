@@ -72,7 +72,7 @@ function migrateStoredPalette(stored: string): string {
 }
 
 /** 实心度收敛：localStorage 里的旧值/外部改动都可能带出界，读写两侧都过一遍。
- *  fallback 必填 —— 界面与弹窗的默认值不同（0 / 0.55），不能共用一个兜底。
+ *  fallback 必填 —— 界面与弹窗的默认值不同（0 / 0.5），不能共用一个兜底。
  *  界面默认 0（2026-11-10 对齐 ompDesktop：透出玻璃 0.3+0.7×solidity 在
  *  0 时得 0.3 基线；此前 0.25 让侧栏/顶栏比 omp 厚 0.175）。 */
 function clampSolidity(value: unknown, fallback: number): number {
@@ -116,7 +116,7 @@ export const appearance = reactive<AppearanceState>({
   customPalette: readStored<ColorPalette | null>(STORAGE_KEY_CUSTOM, null),
   bgImage: normalizeBgConfig(readStored<unknown>(STORAGE_KEY_BG, DEFAULT_BG_IMAGE)),
   uiSolidity: clampSolidity(readStored<number>(STORAGE_KEY_SOLIDITY, 0), 0),
-  popupSolidity: clampSolidity(readStored<number>(STORAGE_KEY_POPUP_SOLIDITY, 0.55), 0.55),
+  popupSolidity: clampSolidity(readStored<number>(STORAGE_KEY_POPUP_SOLIDITY, 0.5), 0.5),
   accentHue: clampHue(readStored<number>(STORAGE_KEY_ACCENT_HUE, DEFAULT_ACCENT_HUE)),
   // 截图样式：非法 id 回落默认（localStorage 是不可信输入，同色相/实心度两侧夹紧）
   screenshotStyleId: getScreenshotStyle(
@@ -294,7 +294,7 @@ export function applySolidity(): void {
   html.style.setProperty("--ui-solidity", String(clampSolidity(appearance.uiSolidity, 0)));
   html.style.setProperty(
     "--ui-popup-solidity",
-    String(clampSolidity(appearance.popupSolidity, 0.55)),
+    String(clampSolidity(appearance.popupSolidity, 0.5)),
   );
 }
 
@@ -304,7 +304,7 @@ export function setSolidity(next: { ui?: number; popup?: number }): void {
     writeStored(STORAGE_KEY_SOLIDITY, appearance.uiSolidity);
   }
   if (next.popup !== undefined) {
-    appearance.popupSolidity = clampSolidity(next.popup, 0.55);
+    appearance.popupSolidity = clampSolidity(next.popup, 0.5);
     writeStored(STORAGE_KEY_POPUP_SOLIDITY, appearance.popupSolidity);
   }
   applySolidity();

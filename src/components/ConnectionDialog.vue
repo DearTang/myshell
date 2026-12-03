@@ -603,8 +603,10 @@ function onKeepaliveInput(v: string): void {
        按 docs/04「≥6 字段用 md」取 520，不再手写 480 这类中间值。 -->
   <MyDialog
     :model-value="true"
-    size="md"
+    size="lg"
     align-center
+    body-scroll
+    body-max-height="60dvh"
     class="conn-dialog"
     body-class="conn-dialog-body"
     footer-class="conn-dialog-footer"
@@ -649,6 +651,7 @@ function onKeepaliveInput(v: string): void {
             >
               <MyInput
                 :model-value="name"
+                aria-label="连接名称"
                 :clearable="false"
                 :placeholder="namePlaceholder"
                 @update:model-value="handleNameChange"
@@ -670,6 +673,7 @@ function onKeepaliveInput(v: string): void {
                       :clearable="false"
                       placeholder="192.168.1.100"
                       autofocus
+                      aria-label="主机地址"
                       @update:model-value="handleHostChange"
                     />
                   </div>
@@ -1086,16 +1090,12 @@ function onKeepaliveInput(v: string): void {
 /* ── MyDialog 壳适配（class 经 attrs 透传到 el-dialog 根元素，故用 :global） ──
    旧版卡片是滚动容器 + sticky footer；等价改为：弹窗整体限高，body 滚动，
    header/footer 恒定可见。 */
-:global(.conn-dialog.el-dialog) {
-  display: flex;
-  flex-direction: column;
-  max-height: 90vh;
+:global(.conn-dialog.my-dialog) {
+  max-height: 90dvh;
 }
 
-:global(.conn-dialog-body) {
-  flex: 1;
+:global(.conn-dialog-body.my-dialog__body) {
   min-height: 0;
-  overflow-y: auto;
 }
 
 /* 让 #footer 分隔线紧贴 body 结束处（去掉 EP footer 自带的 padding-top） */
@@ -1103,16 +1103,14 @@ function onKeepaliveInput(v: string): void {
   padding-top: 0;
 }
 
-/* ── Header（#header 插槽：标题 + 副标题 + 连接类型徽标） ──
-   EP 2.14：.el-dialog 根元素带 16px 内边距，header 元素自带 padding-bottom 16px。
-   负边距抵消根内边距，让分隔线横贯整个弹窗（旧版观感）。 */
+/* ─── Header（#header 插槽：标题 + 副标题 + 连接类型徽标） ── */
 .dlg-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   border-bottom: 1px solid var(--border-subtle);
-  margin: 0 calc(var(--el-dialog-padding-primary) * -1);
-  padding: 0 24px;
+  margin: 0;
+  padding: 0 0 12px;
 }
 
 .title {
@@ -1123,8 +1121,8 @@ function onKeepaliveInput(v: string): void {
 
 .subtitle {
   font-size: var(--fs-xs);
-  color: var(--text-tertiary);
-  margin-top: 2px;
+  color: var(--text-secondary);
+  margin-top: 4px;
 }
 
 .type-badge {
@@ -1134,6 +1132,7 @@ function onKeepaliveInput(v: string): void {
   font-size: var(--fs-2xs);
   font-weight: 600;
   color: var(--accent-primary);
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.04em;
 }
 
@@ -1169,7 +1168,7 @@ function onKeepaliveInput(v: string): void {
   color: var(--accent-primary);
   border: 1px solid var(--border-accent);
   font-weight: 600;
-  box-shadow: var(--shadow-glow);
+  box-shadow: var(--shadow-xs);
 }
 
 /* 活动类型图标着主色（覆盖 ConnIcon 内联类型色，需 !important） */
@@ -1186,19 +1185,20 @@ function onKeepaliveInput(v: string): void {
 }
 
 .field-group {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
   padding: 16px;
+  box-shadow: var(--glass-highlight);
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
 .field-group-label {
-  font-size: var(--fs-2xs);
-  font-weight: 700;
-  color: var(--text-tertiary);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.1em;
 }
@@ -1319,7 +1319,7 @@ function onKeepaliveInput(v: string): void {
 
 .key-status {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1349,10 +1349,10 @@ function onKeepaliveInput(v: string): void {
 /* ── 提示块 ── */
 .hint-box {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.5;
   padding: 8px 10px;
-  background: var(--bg-surface);
+  background: var(--glass-bg);
   border-radius: var(--radius-sm);
 }
 
@@ -1368,7 +1368,7 @@ function onKeepaliveInput(v: string): void {
 
 .field-note {
   font-size: var(--fs-2xs);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.5;
 }
 
@@ -1386,14 +1386,11 @@ function onKeepaliveInput(v: string): void {
   line-height: 1.5;
 }
 
-/* ── Footer（#footer 插槽：测试结果横幅 + 三键） ──
-   左右/下负边距横贯弹窗全宽（抵消 .el-dialog 根元素内边距）；不用顶部负边距
-   （会与可滚动 body 重叠），与 body 的间隔由上方 :global 清零 footer padding-top 解决 */
+/* ── Footer（#footer 插槽：测试结果横幅 + 三键） ── */
 .dlg-footer {
   border-top: 1px solid var(--border-subtle);
-  margin: 0 calc(var(--el-dialog-padding-primary) * -1)
-    calc(var(--el-dialog-padding-primary) * -1);
-  padding: 12px 24px 16px;
+  margin: 0;
+  padding: 12px 0 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1427,5 +1424,27 @@ function onKeepaliveInput(v: string): void {
 
 .test-btn {
   margin-right: auto;
+}
+
+@media (max-width: 640px) {
+  .dlg-header,
+  .type-selector,
+  .form-body,
+  .dlg-footer {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .row {
+    flex-direction: column;
+  }
+
+  .type-selector {
+    flex-wrap: wrap;
+  }
+
+  .type-btn {
+    flex-basis: 40%;
+  }
 }
 </style>

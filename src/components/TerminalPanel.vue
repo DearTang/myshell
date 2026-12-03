@@ -55,6 +55,7 @@ import type {
 } from "@/api";
 import { open } from "@tauri-apps/plugin-dialog";
 import { captureTerminalToDataUrl } from "@/utils/screenshot";
+import { formatBytes, formatDuration, formatPercent, formatRate } from "@/utils/format";
 import { createSentinelFilter } from "@/utils/sentinel-filter";
 import { recordKeystroke } from "@/utils/cmd-buffer";
 import { getActivePalette } from "@/store/appearance";
@@ -457,17 +458,17 @@ const terminalTheme = computed(() =>
 const fontFamily = computed(() =>
   props.fontOverride ? resolveFontStack(props.fontOverride) : resolveFontStack(primaryFont.value),
 );
-// ── 终端底色：与侧栏/顶栏/命令栏共用同一套玻璃 ──
+// ── 终端底色：统一交给会话框（.shell-work 的 --surface-translucent） ──
 // 这里曾经是「设了壁纸且实心度 <1 → 纯透明，否则用配色预设的写死底色」
 // 的二选一。后果是终端区与菜单彻底割裂：菜单能拉到几乎全透，终端却压着
 // 一块 preset 写死的板子（如 #0d1117），中间没有任何档位；一旦设壁纸又
 // 干脆全透，文字直接压在壁纸上没有兜底层。
 //
-// 现在改成 ompDesktop 的方式：**底色交给 .terminal-wrap 这一层 div**，
-// 它用 var(--glass-bg)（颜色随主题色相、alpha 随界面实心度滑杆，与侧栏
-// 顶栏完全同源）；xterm 只负责画字（theme.background 恒透明、
-// allowTransparency 常开）。配色预设从此只管 16 色与光标，不再决定终端底色。
-// 铺在哪一层见样式段 .terminal-wrap 的注释（避免与工作区双层叠加）。
+// 现在改成 ompDesktop 的方式：终端画布恒透明，**底色由会话框这一层承担**
+// （--surface-translucent，颜色随主题色相、alpha 随界面实心度滑杆，与
+// ompDesktop 的 .workbench-content-frame 同源）；xterm 只负责画字
+// （theme.background 恒透明、allowTransparency 常开）。配色预设从此只管
+// 16 色与光标，不再决定终端底色。见样式段 .terminal-wrap 的注释。
 
 // Route send/resize to the ssh_* or local_* backend depending on the tab's
 // connection type. Read live from props so the closures bound in
@@ -1660,15 +1661,7 @@ const dropRemaining = computed(() => {
 });
 
 function dropFormatSize(bytes: number): string {
-  if (bytes === 0) return "-";
-  const units = ["B", "KB", "MB", "GB"];
-  let i = 0;
-  let size = bytes;
-  while (size >= 1024 && i < units.length - 1) {
-    size /= 1024;
-    i++;
-  }
-  return `${size.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  return bytes === 0 ? "—" : formatBytes(bytes);
 }
 function dropFormatClock(epochMs: number): string {
   if (!epochMs) return "—";
@@ -1677,19 +1670,6 @@ function dropFormatClock(epochMs: number): string {
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
 }
-function dropFormatDuration(seconds: number): string {
-  if (!isFinite(seconds) || seconds <= 0) return "—";
-  if (seconds < 60) return `${Math.ceil(seconds)}秒`;
-  if (seconds < 3600) {
-    const m = Math.floor(seconds / 60);
-    const s = Math.ceil(seconds % 60);
-    return `${m}分${s}秒`;
-  }
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  return `${h}小时${m}分`;
-}
-
 /** 字体设置后的重排。xterm re-measures the cell width when fontFamily changes
  * but does NOT recompute cols, so cols × cellWidth silently drifts from the
  * container width. The terminal then keeps reporting stale cols to the PTY;
@@ -1907,9 +1887,8 @@ onUnmounted(() => {
          底色不在这里内联：.terminal-wrap 是否铺玻璃取决于工作区有没有铺
          （见样式段注释），用 CSS 条件比在这里算更准确。 -->
     <div class="terminal-wrap">
-      <!-- 底色由这一层承担，与侧栏/顶栏/命令栏同源（var(--glass-bg)：
-           颜色随主题色、alpha 随界面实心度）；xterm 自身背景恒透明，
-           只负责画字。壁纸由 body 级壁纸层统一渲染（app.css 的
+      <!-- 底色由工作区那一层 float 玻璃承担（见样式段注释），xterm 自身
+           背景恒透明，只负责画字。壁纸由 body 级壁纸层统一渲染（app.css 的
            body::before），透过玻璃自然显现。 -->
       <!-- xterm 挂载容器。NO padding here — the 4px visual inset lives on the
            wrapper above. xterm's .xterm element fills this container's content
@@ -2050,14 +2029,14 @@ onUnmounted(() => {
       <div class="tx-row3">
         <span>
           {{ dropFormatSize(dropTransfer.bytesDone) }} / {{ dropFormatSize(dropTransfer.bytesTotal) }}
-          <template v-if="dropTransfer.bytesTotal > 0">({{ dropPct }}%)</template>
+          <template v-if="dropTransfer.bytesTotal > 0">({{ formatPercent(dropPct) }})</template>
         </span>
-        <span>{{ dropSpeed >= 1 ? dropFormatSize(dropSpeed) + "/s" : "—" }}</span>
+        <span class="tx-num">{{ dropSpeed >= 1 ? formatRate(dropSpeed) : "—" }}</span>
       </div>
       <div class="tx-row4">
         <span>开始 {{ dropFormatClock(dropTransfer.startTime) }}</span>
-        <span>已用 {{ dropFormatDuration(dropElapsed) }}</span>
-        <span>剩余 {{ dropTransfer.done ? "—" : dropFormatDuration(dropRemaining) }}</span>
+        <span>已用 {{ formatDuration(dropElapsed) }}</span>
+        <span>剩余 {{ dropTransfer.done ? "—" : formatDuration(dropRemaining) }}</span>
       </div>
       <div v-if="dropTransfer.done && dropTransfer.errors.length > 0" class="tx-errors">
         <div v-for="(er, i) in dropTransfer.errors.slice(0, 3)" :key="i">• {{ er }}</div>
@@ -2099,27 +2078,12 @@ onUnmounted(() => {
   flex: 1;
   min-height: 0;
   position: relative;
-  padding: 4px;
-  /* ── 终端底色：与侧栏/顶栏/命令栏同一套玻璃 ──
-     但要避免**双层叠加**：.shell-work 本身在「无壁纸」模式下已经铺了
-     一层 var(--glass-bg)（alpha 0.38 起），终端若再铺一层同值玻璃，
-     叠加后 1-(1-0.38)² ≈ 0.62 —— 终端区会比侧栏明显更实，正是「不
-     一致」的来源。所以这里默认透明，让工作区那层玻璃透出来；只有
-     透出模式（工作区改为完全透明、壁纸直出）才由终端自己铺。
-     两条路径最终都是「一层 --glass-bg」，与菜单同源同值。 */
+  /* 圆角卡会裁掉四角：内边距从 4px 提到 10px，终端首尾字符不贴弧线。 */
+  padding: 10px;
+  /* 终端底色恒透明：会话框（app.css 的 .shell-work）铺 --surface-translucent，
+     无壁纸与透出模式共用同一个表面，不再需要按模式自铺玻璃。
+     xterm 只负责画字（theme.background 恒透明）。 */
   background: transparent;
-}
-
-/* 透出模式下工作区已透明（app.css 的 html[data-translucent="1"]
-   .shell-work），终端必须自己铺这一层，否则文字直接压在壁纸上。
-   整条选择器包进 :global()：Vue 对 `:global(A) B` 的编译会丢掉 B
-   （实测输出变成 `html[data-translucent="1"] { background: … }`，
-   直接作用到 html 上，终端一条没铺）；包成 :global(A B) 才按原样输出。
-   `.terminal-wrap` 全仓只有本组件使用，不担心误伤。 */
-:global(html[data-translucent="1"] .terminal-wrap) {
-  background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
 }
 
 .xterm-container {
@@ -2147,11 +2111,13 @@ onUnmounted(() => {
   position: absolute;
   bottom: 12px;
   right: 12px;
-  max-width: 420px;
+  max-width: min(420px, calc(100% - 24px));
   padding: 10px 14px;
-  border-radius: var(--radius-md);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--shadow-md);
   font-size: var(--fs-xs);
   color: var(--text-primary);
@@ -2198,7 +2164,7 @@ onUnmounted(() => {
 }
 
 .conflict-note {
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-size: var(--fs-xs);
 }
 
@@ -2252,11 +2218,15 @@ onUnmounted(() => {
    一致（同一套 CSS 变量与行结构），只改类名前缀避免与 scoped 规则串味。 */
 .transfer-overlay {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: var(--glass-bg);
-  border-top: 1px solid var(--border-emphasis);
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   padding: 8px 16px 10px;
   font-size: var(--fs-xs);
   font-family: "Cascadia Code", Consolas, monospace;
@@ -2313,14 +2283,37 @@ onUnmounted(() => {
 .tx-row3 {
   display: flex;
   justify-content: space-between;
+  gap: 12px;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-row3 > span,
+.tx-row4 > span {
+  text-align: right;
 }
 
 .tx-row4 {
   display: flex;
   justify-content: space-between;
+  gap: 12px;
   color: var(--text-tertiary);
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-num {
+  text-align: right;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tx-bar :deep(.el-progress-bar__inner) {
+    transition: none !important;
+  }
+}
+
+html.motion-off .tx-bar :deep(.el-progress-bar__inner) {
+  transition: none !important;
 }
 
 .tx-errors {
