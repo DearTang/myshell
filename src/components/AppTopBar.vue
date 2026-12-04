@@ -491,13 +491,14 @@ function openQuickCommands(): void {
   opacity: 0.72;
   white-space: nowrap;
   /* 浏览器式等分收缩（用户指定，替代 2026-11-12 的「不收缩+滚动」方案）：
-     flex:1 1 0 让所有标签均分条宽；max-width 15em 保证标签少时不单个
-     占满整条；min-width 7em 保证「图标 + 4-5 个字」可读
-     （2026-11-13 用户实拍 20 标签全挤成 "ia..."）—— 再多放不下就裁切，
-     由条尾 … 溢出钮收纳。 */
+     flex:1 1 0 让所有标签均分条宽；max-width 14em 保证标签少时不单个
+     占满整条；min-width 6em 保证「图标 + 3-4 个字」可读。
+     阶段 269 删掉独立状态点后，标签右侧不再需要那 ~13px（状态点 + gap），
+     min/max 各回收 1em，同样条宽能多显示 1-2 个标签；
+     再多放不下就裁切，由条尾 … 溢出钮收纳。 */
   flex: 1 1 0;
-  max-width: 15em;
-  min-width: 7em;
+  max-width: 14em;
+  min-width: 6em;
   transition:
     background var(--duration-fast) var(--ease-in-out),
     opacity var(--duration-fast) var(--ease-in-out);

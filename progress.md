@@ -11120,3 +11120,18 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 我要去哪里？ | 在真实 GUI 里复核登录、连接对话框、进度条与终端搜索的观感。 |
 | 什么可能导致偏离？ | 真实 WebView2 与 Edge headless 的渲染差异；远程终端 TUI 对 Unicode 11 宽度的假设。 |
 | 下一步最小可验证动作？ | `cargo tauri dev` → 打开登录门禁与新建连接对话框 → 终端按 Ctrl+F 搜索一段输出。 |
+
+### 阶段 271 — 标签条宽度回收
+
+**需求**：阶段 269 删掉独立状态点后，标签条不再需要那一段宽度；把标签压窄，同样条宽展示更多连接。
+
+**实现**：
+- `AppTopBar` 的 `.tab-item` 从 `min-width: 7em / max-width: 15em` 收紧到 `6em / 14em`，各回收 1em（约 12px），正好覆盖被删除的状态点与 gap。
+- 保留等分收缩与 min-width 省略号行为；溢出仍由条尾计数钮收纳。
+
+**验证**：
+- Edge headless 探针（14 个标签、1200px 窗口）：单标签 72px，可见 11 个（调整前 84px、可见 9 个），`overflowBtn=true`，溢出钮显示总数 14。
+- 探针文件已删除；`npm run test:ts` 通过。
+
+**取舍**：
+- 多标签时名称只在标签上显示约 3 个字符 + 省略号，完整 `用户@host` 仍由悬停 title 提供。
