@@ -6,7 +6,6 @@
 import "./styles/index";
 
 import { createApp, defineComponent, h, nextTick, onMounted, ref } from "vue";
-import { ElLoading } from "element-plus";
 import { setupMyUII18n } from "myui";
 import { i18n } from "./i18n";
 import { applyTheme, ui } from "./store/ui";
@@ -133,4 +132,4 @@ const Probe = defineComponent({
 });
 
 document.documentElement.classList.add("dark");
-createApp(Probe).use(i18n).use(ElLoading).mount("#app");
+createApp(Probe).use(i18n).mount("#app");

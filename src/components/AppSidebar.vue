@@ -10,7 +10,6 @@
      renameConnection(@/api) 后 reloadConnections()。 -->
 <script setup lang="ts">
 import { computed, defineComponent, h, onMounted, ref, watch } from "vue";
-import { ElMessageBox } from "element-plus";
 import {
   MyDialog,
   MyDropdown,
@@ -19,6 +18,7 @@ import {
   MyIconButton,
   MyInput,
   MyStatusDot,
+  promptDialog,
   toast,
   type MyDropdownItem,
   registerIcon,
@@ -374,20 +374,10 @@ function toggle(path: string): void {
   })());
 }
 
-/** ElMessageBox.prompt 兜底：用户取消时 resolve null（旧版 window.prompt 取消
- * 返回 null 的语义；window.prompt 在 Tauri WebView 会被吞，故用 EP 实现）。 */
+/** 文本输入兜底：用户取消时 resolve null（与旧版 window.prompt 取消语义一致；
+ *  window.prompt 在 Tauri WebView 会被吞，故走 myui 的 promptDialog）。 */
 async function promptText(message: string, title: string, inputValue?: string): Promise<string | null> {
-  try {
-    const { value } = await ElMessageBox.prompt(message, title, {
-      confirmButtonText: "确定",
-      cancelButtonText: "取消",
-      inputValue,
-      closeOnClickModal: false,
-    });
-    return value;
-  } catch {
-    return null; // 用户取消
-  }
+  return promptDialog({ message, title, inputValue, confirmButtonText: "确定", cancelButtonText: "取消" });
 }
 
 async function handleAddFolder(parentPath: string): Promise<void> {

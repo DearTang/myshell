@@ -3,7 +3,6 @@
 import "./styles/index";
 
 import { createApp } from "vue";
-import { ElLoading } from "element-plus";
 import { setupMyUII18n } from "myui";
 import { i18n } from "./i18n";
 import { applyTheme, ui } from "./store/ui";
@@ -18,8 +17,8 @@ applyTheme();
 // 旧版壁纸（base64 data URL）一次性迁入自管目录；失败下次启动再试
 void migrateLegacyWallpaper();
 
-// myui 库内部的 v-loading 指令由消费方注册
-createApp(App).use(i18n).use(ElLoading).mount("#app");
+// 样式顺序集中在 styles/index.ts（探针共用同一入口）。
+createApp(App).use(i18n).mount("#app");
 
 // 保持 locale 响应（预留多语言切换）
 void ui;

@@ -701,11 +701,11 @@ function firstLine(cmd: string): string {
 }
 
 /* 输入框底色改透明：命令栏本身已是 var(--glass-bg)（颜色随主题色、alpha
-   随界面实心度），输入框若再压一层 EP 的 --el-fill-color-blank 实底，
+   随界面实心度），输入框若再压一层 myui 的 --bg-elevated 实底，
    整条栏就只有左右两端透、中间那块是死色 —— 与侧栏/顶栏的观感割裂。
-   只清背景，边框与聚焦环（EP 用 box-shadow 画的）原样保留。
-   特异性 (0,2,0) 高于 EP 的 .el-input__wrapper (0,1,0)，无需 !important。 */
-.cmd-slot :deep(.el-input__wrapper) {
+   只清背景，边框与聚焦环（myui 用 box-shadow 画的）原样保留。
+   特异性 (0,2,0) 高于 myui 的 .my-input__wrapper (0,1,0)，无需 !important。 */
+.cmd-slot :deep(.my-input__wrapper) {
   background-color: transparent;
 }
 
@@ -740,7 +740,7 @@ function firstLine(cmd: string): string {
 }
 
 /* 工具栏按钮改用 MyButton 后，这里只剩排版：不换行、不被 flex 压扁、
-   图标与文字的间距（el-button 自身不给 gap）。配色 / 描边 / 圆角 /
+   图标与文字的间距（按钮本身不提供图标/文字 gap）。配色 / 描边 / 圆角 /
    hover / focus 环全部由 variant 承担。
    激活态也不再自绘 .active 底色，改由 :variant 在 secondary ⇄ primary 间切。 */
 .bar-btn {

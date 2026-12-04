@@ -177,11 +177,10 @@ function clearFieldError(key: string): void {
 function replayShake(key: string): void {
   const wrap = fieldRefs[key];
   if (!wrap) return;
-  const target = wrap.querySelector<HTMLElement>(".el-input__wrapper") ?? wrap;
-  target.classList.remove("field-error-shake");
+  wrap.classList.remove("field-error-shake");
   // force reflow so the browser registers the class removal
-  void target.offsetWidth;
-  target.classList.add("field-error-shake");
+  void wrap.offsetWidth;
+  wrap.classList.add("field-error-shake");
 }
 
 // 卸载时清空明文密钥（对齐旧版 useEffect cleanup）。
@@ -1087,7 +1086,7 @@ function onKeepaliveInput(v: string): void {
 </template>
 
 <style scoped>
-/* ── MyDialog 壳适配（class 经 attrs 透传到 el-dialog 根元素，故用 :global） ──
+/* ── MyDialog 壳适配（class 经 attrs 透传到 .my-dialog 根元素，故用 :global） ──
    旧版卡片是滚动容器 + sticky footer；等价改为：弹窗整体限高，body 滚动，
    header/footer 恒定可见。 */
 :global(.conn-dialog.my-dialog) {
@@ -1156,6 +1155,9 @@ function onKeepaliveInput(v: string): void {
    variant，不再自绘 .active。） */
 .type-btn {
   flex: 1;
+  /* MyButton 固定 height:32px + overflow:hidden；卡片是图标+文字纵向排列，
+     需要 auto 高度才能完整显示（与设置页配色卡片同因）。 */
+  height: auto;
   padding: 14px 12px;
   font-size: var(--fs-sm);
   flex-direction: column;
@@ -1246,12 +1248,13 @@ function onKeepaliveInput(v: string): void {
   width: 100%;
 }
 
-.conn-field :deep(.el-select) {
+.conn-field :deep(.my-select) {
   width: 100%;
 }
 
 /* 错误态：红边 + 红色外发光（对齐旧 Input 的 errStyle，含聚焦时保持红色） */
-.conn-field.is-error :deep(.el-input__wrapper) {
+.conn-field.is-error :deep(.my-input__wrapper),
+.conn-field.is-error :deep(.my-select__trigger) {
   box-shadow:
     0 0 0 3px var(--error-muted),
     0 0 0 1px var(--error) inset !important;
@@ -1278,7 +1281,7 @@ function onKeepaliveInput(v: string): void {
   }
 }
 
-.conn-field :deep(.field-error-shake) {
+.conn-field.field-error-shake {
   animation: conn-field-shake 0.4s var(--ease-in-out);
 }
 

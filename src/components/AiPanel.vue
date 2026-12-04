@@ -582,14 +582,9 @@ Enter 发送 ● Shift+Enter 换行"
             size="small"
             title="点击切换 AI 模型（先选供应商，再选模型）"
           >
-            <!-- picker-row 承担这一层的 flex 排版。MyButton 底层是 EP ElButton，default
-         插槽外面套了一层 EP 自己的 span（2.14.5 里叫 .el-button__text，而且
-         只有 shouldAddSpace 为真时才真的带这个类名）。此前这里写的是
-         :deep(.el-button__content)，而该类名在 EP 2.14.5 里根本不存在 ——
-         规则永远匹配不到，.picker-label{flex:1} 从来没生效过，箭头一直是被
-         内容顶在标签右边而不是右端。改为在自己的插槽内容里包一层，插槽内容
-         由本组件编译、自带 scope id，普通 scoped 选择器即可命中，
-         不依赖任何 EP 内部结构。 -->
+            <!-- picker-row 承担这一层的 flex 排版。MyButton 的默认插槽内容由
+         本组件编译、自带 scope id，普通 scoped 选择器即可命中；自包一层是
+         为了让 .picker-label 的 flex:1 有明确的父容器。 -->
             <span class="picker-row">
               <span class="picker-label">{{ pickerLabel }}</span>
               <MyIcon
@@ -1172,13 +1167,11 @@ Enter 发送 ● Shift+Enter 换行"
   color: var(--accent-primary);
 }
 
-/* popper 外壳中和：EP 默认给 .el-popover 加 12px padding 与自带边框圆角，
-   面板自己有盒子，去掉避免双层。 */
-:global(.ai-picker-popper.el-popover) {
+/* myui 浮层内容体：类名由 popper-class 提供（固定挂 .my-popover）。
+   面板自己有盒子，去掉默认 12px 内边距，避免双层留白；
+   玻璃底/描边由壳层统一提供。 */
+:global(.ai-picker-popper.my-popover) {
   padding: 0;
-  border: none;
-  background: transparent;
-  box-shadow: none;
   overflow: visible;
 }
 </style>

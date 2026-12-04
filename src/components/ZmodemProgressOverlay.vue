@@ -183,18 +183,16 @@ const etaSeconds = computed(() => {
   color: var(--error);
 }
 
-/* 过渡时长改用 MyProgress 的 transitionDuration prop（v0.28.0 起）——
+/* 过渡时长由 MyProgress 的 transitionDuration prop 接管（--my-progress-transition）——
    Short + LINEAR。progress 以固定 10 Hz 到达（Rust 侧把 zmodem_progress
-   节流到 100ms）。EP 内置的是 .6s 长缓动，会被不断重新定向、永远跑不完，
+   节流到 100ms）。0.6s 长缓动会被不断重新定向、永远跑不完，
    结果是进度条落后百分比几十个点。
 
-   v0.27.x 时这里只能 `:deep(.el-progress-bar__inner)` 打穿 EP 内部类名，
-   myui 换底层会静默失效；现已由 MyUI 自己写 --my-progress-transition 接管，
-   故不再有任何对 EP 内部结构的耦合。 */
+   下面的 :deep 只负责轨道底色，过渡曲线由库变量统一控制。 */
 .zm-progress {
   margin: 0;
 }
-.zm-progress :deep(.el-progress-bar__outer) {
+.zm-progress :deep(.my-progress__bar) {
   background: var(--bg-surface);
 }
 
@@ -224,12 +222,12 @@ const etaSeconds = computed(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .zm-progress :deep(.el-progress-bar__inner) {
+  .zm-progress :deep(.my-progress__inner) {
     transition: none !important;
   }
 }
 
-html.motion-off .zm-progress :deep(.el-progress-bar__inner) {
+html.motion-off .zm-progress :deep(.my-progress__inner) {
   transition: none !important;
 }
 </style>

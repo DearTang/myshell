@@ -5,7 +5,7 @@
      v2.15.4 起窗口无边框（decorations:false），最小化/最大化/关闭按钮
      内嵌本栏最右（omp desktop 式一行顶栏），空白区域可拖动窗口。 -->
 <script setup lang="ts">
-import { MyIcon, MyIconButton, MyStatusDot, type MyTone } from "myui";
+import { MyIcon, MyIconButton } from "myui";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { ui } from "@/store/ui";
 import {
@@ -44,22 +44,16 @@ const emit = defineEmits<{
 type TabStatus = NonNullable<Tab["status"]>;
 
 // 状态指示器的颜色与图标（与旧 TabBar 一致）
-/** 标签状态 → 语义色调 + 文案。颜色与呼吸动画由 MyStatusDot 的 tone/pulse 承担。
- *
- *  2026-10-10：此前这里存的是 `color: "var(--error)"` 之类的 CSS 颜色值，
- *  模板再内联 `background`/`boxShadow` —— **绕过了令牌层**，33 套配色预设切换时
- *  状态点颜色不变。改成语义 tone 后由 myui 经 `--success/--warning/--danger`
- *  取色，预设能生效。 */
-const STATUS_CONFIG: Record<TabStatus, { tone: MyTone; label: string; pulse?: boolean }> = {
-  connecting: { tone: "warning", label: "连接中", pulse: true },
-  connected: { tone: "success", label: "已连接" },
-  disconnected: { tone: "neutral", label: "已断开" },
-  error: { tone: "danger", label: "连接失败" },
+/** 标签状态 → 文案。颜色直接落在连接类型图标上（绿 = 已连接，红 = 连接失败，
+ *  琥珀呼吸 = 连接中，灰 = 已断开），独立状态点已删除 —— 图标本身就在最前面，
+ *  兼作状态指示可省一列宽度。颜色走令牌层（--success/--warning/--error），
+ *  33 套配色预设切换时同步生效。 */
+const STATUS_LABEL: Record<TabStatus, string> = {
+  connecting: "连接中",
+  connected: "已连接",
+  disconnected: "已断开",
+  error: "连接失败",
 };
-
-function statusOf(tab: Tab): (typeof STATUS_CONFIG)[TabStatus] {
-  return STATUS_CONFIG[tab.status || "connected"];
-}
 
 /* canBroadcast 已随标签上的广播钮一起删除（操作走「当前会话」下拉）。 */
 
@@ -95,7 +89,8 @@ function tabHost(tab: Tab): string {
  * 完整信息也不丢失。 */
 function tabTitle(tab: Tab): string {
   const id = tabHost(tab);
-  const base = id ? `${tab.name} — ${id}` : tab.name;
+  // 状态文案也进 title：状态点删掉后，颜色是唯一线索，色觉障碍用户靠悬停文字兜底。
+  const base = `${id ? `${tab.name} — ${id}` : tab.name} — ${STATUS_LABEL[tab.status || "connected"]}`;
   const badge = taskBadge(tab);
   // 角标也进 title：条上被截断时，悬停仍能看到阶段。
   return badge ? `${base} — MCP 任务：${badge}` : base;
@@ -267,12 +262,19 @@ function openQuickCommands(): void {
             :class="`is-${tab.status || 'connected'}`"
           />
 
-          <!-- 连接类型图标（随标签文字着色） -->
-          <ConnIcon class="tab-icon" :type="tab.connType || 'ssh'" :size="14" :name="tab.name" />
+          <!-- 连接类型图标：同时承担连接状态指示（绿 = 已连接，红 = 连接失败，
+               琥珀呼吸 = 连接中，灰 = 已断开）。独立状态点已删除以省宽度。 -->
+          <ConnIcon
+            class="tab-icon"
+            :class="`is-${tab.status || 'connected'}`"
+            :type="tab.connType || 'ssh'"
+            :size="14"
+            :name="tab.name"
+          />
 
           <!-- 主标识：服务器名称（用户指定：条上只要名称，完整 用户@host
                信息进 title 悬停看全）。名称可重复 —— 多开同一台机器时靠
-               图标/状态点与 title 区分，这是「信息密度让位可用宽度」的取舍。 -->
+               图标状态色与 title 区分，这是「信息密度让位可用宽度」的取舍。 -->
           <span
             class="tab-name"
             :class="{ 'is-error': (tab.status || 'connected') === 'error', 'in-broadcast': sessions.broadcastIds.has(tab.id), 'has-task': !!taskBadge(tab) }"
@@ -284,14 +286,6 @@ function openQuickCommands(): void {
                  而不冒充一个真的终端流。 -->
             <span v-if="taskBadge(tab)" class="tab-task-badge">{{ taskBadge(tab) }}</span>
           </span>
-
-          <!-- 状态指示（始终显示） -->
-          <MyStatusDot
-            class="tab-status"
-            :tone="statusOf(tab).tone"
-            :pulse="statusOf(tab).pulse"
-            :aria-label="statusOf(tab).label"
-          />
 
           <!-- 悬停关闭（用户复调：多标签场景下逐个去下拉关闭太绕）。
                悬停/活动标签显示，平时不占视觉；广播切换仍走下拉（低频）。 -->
@@ -498,7 +492,7 @@ function openQuickCommands(): void {
   white-space: nowrap;
   /* 浏览器式等分收缩（用户指定，替代 2026-11-12 的「不收缩+滚动」方案）：
      flex:1 1 0 让所有标签均分条宽；max-width 15em 保证标签少时不单个
-     占满整条；min-width 7em 保证「图标 + 4-5 个字 + 状态点」可读
+     占满整条；min-width 7em 保证「图标 + 4-5 个字」可读
      （2026-11-13 用户实拍 20 标签全挤成 "ia..."）—— 再多放不下就裁切，
      由条尾 … 溢出钮收纳。 */
   flex: 1 1 0;
@@ -538,16 +532,41 @@ function openQuickCommands(): void {
   background: var(--text-muted);
 }
 
-/* 类型图标随标签文字着色（覆盖 ConnIcon 内联类型色，需 !important） */
+/* 类型图标兼作连接状态指示：颜色即状态，取代原来的独立状态点（省一列宽度）。
+   绿 = 已连接，红 = 连接失败，琥珀呼吸 = 连接中，灰 = 已断开。
+   ConnIcon 的内联类型色优先级更高，覆盖一律需要 !important。 */
 .tab-icon {
   opacity: 0.85;
   color: inherit !important;
   flex-shrink: 0;
 }
 
+.tab-icon.is-connected {
+  color: var(--success) !important;
+}
+
+.tab-icon.is-connecting {
+  color: var(--warning) !important;
+  animation: tab-icon-pulse 1.4s ease-in-out infinite;
+}
+
+.tab-icon.is-disconnected {
+  color: var(--text-muted) !important;
+}
+
+.tab-icon.is-error {
+  color: var(--error) !important;
+}
+
+@keyframes tab-icon-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
 /* 主标识：服务器名称（UI 字体 —— 内容是名称不是地址，等宽字体那层
    「连接标识」的视觉区分随 用户@host 一起移除了）。tab 内只有文本随
-   宽窄伸缩（图标/状态点/关闭钮定宽），min-width:1.5em 保证极端多标签
+   宽窄伸缩（图标/关闭钮定宽），min-width:1.5em 保证极端多标签
    时至少露出 1-2 个字符 + 省略号，完整信息悬停 title 看。 */
 .tab-name {
   flex: 1 1 auto;
@@ -591,18 +610,12 @@ function openQuickCommands(): void {
   min-width: 3em;
 }
 
-/* 状态点：尺寸与呼吸动画由 MyStatusDot 承担，这里只收紧密度。 */
-.tab-status {
-  flex-shrink: 0;
-  transform: scale(0.9);
-}
-
 /* 悬停关闭钮（2026-11-13 复调恢复：多标签下逐个去下拉关太绕）。Chrome 式
    —— 悬停/活动标签显示，平时透明不占视觉。
    **绝对定位**是关键（2026-11-13 用户实拍：流内布局时 MyIconButton 默认
    36px 宽放不进 84px 标签，× 溢出画到右侧相邻标签上 —— 悬停 tab1 的 ×
    出现在 tab2、滑过去又串到 tab3，“套娃”且点不中）。定位在标签右侧内
-   缘，盖住状态点（悬停时状态点让位），永不跳出本标签范围。 */
+   缘，永不跳出本标签范围；显示时由 .tab-name 的 padding-right 让出位置。 */
 .tab-close {
   position: absolute;
   right: 4px;
@@ -621,10 +634,10 @@ function openQuickCommands(): void {
   opacity: 1;
 }
 
-/* 悬停时状态点让位给 ×：两者都靠右，避免叠在一起 */
-.tab-item:hover .tab-status,
-.tab-item.is-active .tab-status {
-  opacity: 0;
+/* × 显示时给文字让出它的宽度：原先这块由状态点占着，点删掉后不让位会压住末字。 */
+.tab-item:hover .tab-name,
+.tab-item.is-active .tab-name {
+  padding-right: 14px;
 }
 
 .tab-close:hover {
@@ -652,9 +665,8 @@ function openQuickCommands(): void {
   color: var(--accent-primary);
 }
 
-/* ─── DropdownTrigger（本组件的 <button class="el-button dropdown-trigger">
-      继承本组件作用域 id；内部由 SessionDropdownPanel 渲染的元素不带本组件
-      作用域 id，需 :deep 命中） ─── */
+/* ─── DropdownTrigger（MyButton，dropdown-trigger 类挂在其根节点；
+      内部由 SessionDropdownPanel 渲染的元素不带本组件作用域 id，需 :deep 命中） ─── */
 .dropdown-trigger {
   height: 100%;
   padding: 0 14px;
@@ -673,21 +685,17 @@ function openQuickCommands(): void {
     color var(--duration-fast) var(--ease-in-out);
 }
 
-/* flex 布局落在 SessionDropdownPanel 自包的 .trigger-row 上（原因见该组件注释）。
-   此前这里写的是 `:deep(.el-button__content)`，而该类名在 EP 2.14.5 里不存在，
-   规则从未命中。:deep 现在只用于命中**我们自己的**类，不穿透 EP 内部结构。 */
+/* flex 布局落在 SessionDropdownPanel 自包的 .trigger-row 上（原因见该组件注释）。 */
 .dropdown-trigger :deep(.trigger-row) {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-/* 状态色。⚠️ 这里必须每条都自带 :hover 变体：EP 的
-   `.el-button.is-text:not(.is-disabled):hover` 权重是 (0,4,0)，高于任何
-   不带 :hover 的状态规则（本组件作用域属性只贡献 1 个类权重）。少了 :hover
-   变体，「面板已打开时鼠标停在触发钮上」会被 EP 的 --el-fill-color-light
-   灰底压过去，强调色闪一下就没了。带 :hover 后同为 (0,4,0)，靠源码顺序取胜
-   （组件 CSS 在 EP 之后打包）。 */
+/* 状态色。⚠️ 这里必须每条都自带 :hover 变体：MyButton 的 ghost 悬停底
+   （.my-button.is-ghost:hover:not(.is-disabled)）比不带 :hover 的状态规则
+   高一档；少了 :hover 变体，「面板已打开时鼠标停在触发钮上」会被灰底压过去，
+   强调色闪一下就没了。带 :hover 后同权，靠源码顺序（组件 CSS 在 myui 之后）取胜。 */
 .dropdown-trigger.is-hover:not(.is-active):not(.is-accent) {
   background: var(--bg-surface-hover);
   color: var(--text-primary);

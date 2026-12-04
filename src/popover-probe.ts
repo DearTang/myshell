@@ -1,6 +1,6 @@
 // 几何探针：在纯浏览器里复现 CommandBar 的 MyPopover 浮层，量出 popper 与面板
 // 的真实 rect，定位「浮层溢出窗口右缘」的成因。与 CommandBar 使用完全相同的
-// CSS 层叠（EP base → EP 暗色变量 → myui 令牌 → myui element-theme → app.css）。
+// 样式入口：探针与真实界面共用 styles/index.ts 的加载顺序（myui → 壳层覆盖 → app.css）。
 import "./styles/index";
 
 import { createApp, defineComponent, h, nextTick, onMounted, ref } from "vue";
@@ -28,7 +28,7 @@ const PROBE_CSS = `
   flex-direction: column;
   overflow: hidden;
 }
-.cb-popper.el-popover {
+.cb-popper.my-popover {
   padding: 0;
   border: none;
   background: transparent;
@@ -70,7 +70,7 @@ const Probe = defineComponent({
     const rows = ref<string[]>([]);
 
     function measure(tag: string) {
-      const popper = document.querySelector(".el-popper");
+      const popper = document.querySelector(".my-popper");
       const panel = document.querySelector(".history-panel");
       const trigger = document.querySelector(".probe-trigger");
       const out: string[] = [];

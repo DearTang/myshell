@@ -4,8 +4,8 @@
      旧版的 window.confirm / alert 按迁移约定替换为 myui confirmDialog / toast（文案不变）。
      壳：MyDialog（showClose 保留旧版右上角 ✕，遮罩/Esc 关闭旧版没有 → 维持禁用；
      hide-footer —— 关闭动作只有右上角 ✕，与旧版一致）。
-     作用域下拉：MySelect 的 groups prop（v0.10.0）渲染「当前服务器/所有服务器」两个分组；
-     「全局命令」顶项经默认插槽 el-option 保留（groups 渲染后仍渲染默认插槽，顺序不变）。 -->
+     作用域下拉：MySelect 的 groups prop（v0.10.0）渲染「全局 / 当前服务器 / 所有服务器」分组；
+     「全局命令」作为第一个分组，保证随时能切回全局作用域。 -->
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import {
@@ -186,9 +186,15 @@ const scopeName = (): string =>
     : connectionsStore.connections.find((c) => c.id === scope.value)?.name ?? "未知服务器";
 
 // 作用域分组（MySelect groups prop）。「当前服务器」分组仅在有活动连接时出现
-// （与旧版 el-option-group 的 v-if 一致）；「全局命令」顶项走模板默认插槽。
+// （与旧版 el-option-group 的 v-if 一致）；「全局命令」作为第一个分组，
+// 保证用户从某台服务器切回全局作用域时始终有可选目标。
 const scopeGroups = computed<SelectGroup[]>(() => {
-  const groups: SelectGroup[] = [];
+  const groups: SelectGroup[] = [
+    {
+      label: "全局",
+      options: [{ value: GLOBAL_VALUE, label: "全局命令（所有服务器可用）" }],
+    },
+  ];
   const active = props.activeConnectionId
     ? connectionsStore.connections.find((c) => c.id === props.activeConnectionId)
     : undefined;
@@ -250,9 +256,7 @@ function lineCount(command: string): number {
         class="scope-select"
         :groups="scopeGroups"
         @update:model-value="handleScopeChange"
-      >
-        <el-option :value="GLOBAL_VALUE" label="全局命令（所有服务器可用）" />
-      </MySelect>
+      />
     </div>
 
       <!-- Body: list or editor -->

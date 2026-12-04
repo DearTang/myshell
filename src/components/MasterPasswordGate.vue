@@ -1,13 +1,13 @@
 <!-- 保险库门禁：setup 首次设置主密码 / unlock 解锁。
      从 src-legacy/components/MasterPasswordGate.tsx 原样移植（内联样式改 scoped CSS + 令牌，文案逐字保留）。
      成功后 emit("success")，由壳层 refreshVaultStatus() 推进 vault 状态。
-     防误关：全屏门禁无任何关闭路径。密码输入用 el-input（MyInput 无 password/show-password 支持，
-     见迁移报告）；主密码框带明文切换，回车提交语义与旧版一致（unlock 主框回车可提交，
+     防误关：全屏门禁无任何关闭路径。密码输入用 MyInput + 原生 type 透传
+     （MyInput 把 attrs 合并到内层 input，type/autocomplete 直接生效），
+     明文切换由后缀按钮承担；回车提交语义与旧版一致（unlock 主框回车可提交，
      setup 仅在"再次输入"框回车提交）。 -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import type { InputInstance } from "element-plus";
-import { MyButton, MyIcon } from "myui";
+import { MyButton, MyIcon, MyInput } from "myui";
 import { setupVault, unlockVault, getLockoutInfo } from "@/api";
 import type { LockoutInfo } from "@/api";
 import { BROWSER_PREVIEW_NOTICE, isTauri } from "@/utils/environment";
@@ -38,7 +38,9 @@ const confirm = ref("");
 const busy = ref(false);
 const err = ref<string | null>(null);
 const lockoutInfo = ref<LockoutInfo | null>(null);
-const passInput = ref<InputInstance | null>(null);
+const passInput = ref<{ focus: () => void } | null>(null);
+const showPass = ref(false);
+const showConfirm = ref(false);
 
 const isSetup = computed(() => props.mode === "setup");
 const hint = computed(() => strengthHint(pass.value));
@@ -155,16 +157,16 @@ function formatTime(timestamp: number | null): string {
       </header>
 
       <div class="field">
-        <label class="field-label" for="gate-password">登录密码</label>
-        <el-input
-          input-id="gate-password"
+        <label id="gate-password-label" class="field-label">登录密码</label>
+        <MyInput
           ref="passInput"
           v-model="pass"
-          type="password"
-          show-password
+          bare
           :class="['pass-input', { 'is-invalid': tooShort }]"
+          :type="showPass ? 'text' : 'password'"
+          :autocomplete="isSetup ? 'new-password' : 'current-password'"
           placeholder="至少 6 个字符"
-          aria-label="登录密码"
+          aria-labelledby="gate-password-label"
           :aria-describedby="
             isSetup && pass.length > 0
               ? err
@@ -180,7 +182,18 @@ function formatTime(timestamp: number | null): string {
           <template #prefix>
             <MyIcon :size="14" name="Lock" />
           </template>
-        </el-input>
+          <template #suffix>
+            <button
+              type="button"
+              class="pw-toggle"
+              :aria-label="showPass ? '隐藏密码' : '显示密码'"
+              :aria-pressed="showPass"
+              @click="showPass = !showPass"
+            >
+              <MyIcon :size="14" :name="showPass ? 'Hide' : 'View'" />
+            </button>
+          </template>
+        </MyInput>
         <p id="gate-password-help" class="input-help">
           {{ isSetup ? "请设置至少 6 个字符的登录密码" : "输入您的登录密码" }}
         </p>
@@ -206,14 +219,15 @@ function formatTime(timestamp: number | null): string {
       </div>
 
       <div v-if="isSetup" class="field">
-        <label class="field-label" for="gate-confirm-password">再次输入</label>
-        <el-input
-          input-id="gate-confirm-password"
+        <label id="gate-confirm-label" class="field-label">再次输入</label>
+        <MyInput
           v-model="confirm"
-          type="password"
+          bare
           :class="['pass-input', { 'is-invalid': mismatch }]"
+          :type="showConfirm ? 'text' : 'password'"
+          autocomplete="new-password"
           placeholder="确认登录密码"
-          aria-label="再次输入登录密码"
+          aria-labelledby="gate-confirm-label"
           :aria-describedby="
             err
               ? mismatch
@@ -229,7 +243,18 @@ function formatTime(timestamp: number | null): string {
           <template #prefix>
             <MyIcon :size="14" name="Lock" />
           </template>
-        </el-input>
+          <template #suffix>
+            <button
+              type="button"
+              class="pw-toggle"
+              :aria-label="showConfirm ? '隐藏密码' : '显示密码'"
+              :aria-pressed="showConfirm"
+              @click="showConfirm = !showConfirm"
+            >
+              <MyIcon :size="14" :name="showConfirm ? 'Hide' : 'View'" />
+            </button>
+          </template>
+        </MyInput>
         <p v-if="mismatch" id="gate-password-mismatch" class="mismatch">两次输入不一致</p>
       </div>
 
@@ -397,12 +422,13 @@ function formatTime(timestamp: number | null): string {
   color: var(--text-tertiary);
 }
 
-/* el-input：MyInput 无 password/show-password 能力，保留原生 EP 密码控件。 */
+/* MyInput 样式覆盖：门禁页的输入框比常规控件更高（44px），
+   底色走半透明面，聚焦/错误环与旧版一致。 */
 .pass-input {
   width: 100%;
 }
 
-.pass-input :deep(.el-input__wrapper) {
+.pass-input :deep(.my-input__wrapper) {
   min-height: 44px;
   padding: 0 12px;
   background: var(--surface-translucent);
@@ -413,37 +439,50 @@ function formatTime(timestamp: number | null): string {
     box-shadow var(--duration-fast) var(--ease-in-out);
 }
 
-.pass-input :deep(.el-input__wrapper:hover) {
+.pass-input :deep(.my-input__wrapper:hover) {
   background: var(--surface-translucent-hover);
 }
 
-.pass-input :deep(.el-input__wrapper.is-focus) {
+.pass-input :deep(.my-input__wrapper.is-focused) {
   box-shadow:
     0 0 0 1px var(--accent-primary) inset,
     0 0 0 3px var(--accent-primary-muted);
 }
 
-.pass-input.is-invalid :deep(.el-input__wrapper),
-.pass-input.is-invalid :deep(.el-input__wrapper.is-focus),
-.pass-input.is-invalid :deep(.el-input__wrapper):has(.el-input__inner:focus-visible) {
+.pass-input.is-invalid :deep(.my-input__wrapper),
+.pass-input.is-invalid :deep(.my-input__wrapper.is-focused) {
   box-shadow:
     0 0 0 1px var(--error) inset,
     0 0 0 3px var(--error-muted);
 }
 
-.pass-input :deep(.el-input__inner) {
+.pass-input :deep(.my-input__inner) {
   height: 44px;
   font-family: var(--font-mono);
   font-size: var(--fs-md);
   color: var(--text-primary);
 }
 
-.pass-input :deep(.el-input__prefix) {
+.pass-input :deep(.my-input__prefix) {
   color: var(--text-tertiary);
 }
 
-.pass-input :deep(.el-input__suffix) {
+.pass-input :deep(.my-input__suffix) {
   color: var(--text-tertiary);
+}
+
+.pw-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 2px;
+  background: none;
+  border: 0;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.pw-toggle:hover {
+  color: var(--text-primary);
 }
 
 .strength {
@@ -503,32 +542,21 @@ function formatTime(timestamp: number | null): string {
   font-size: var(--fs-md);
 }
 
-/* 主按钮配色：全部通过 EP 自己的变量覆盖，避免与其选择器打架。
-   实测问题（暗色）：
-   - 禁用态：EP 默认「白字 + --el-color-primary-light-5 浅底」= 1.58:1，
-     整块糊成一片白（用户截图即此态）。
-   - 启用/悬停态：EP 默认纯白字压强调色底 = 2.26:1 / 1.83:1，同样偏糊。
-   MyShell 的 --text-inverse 是反色文字，压在强调色上是 7.5:1 / 9.7:1。
-   禁用态改用中性面 + 次级文字：一眼看出不可点，标签仍清晰可读。
-
-   注意禁用态变量必须挂到 :disabled/.is-disabled 上：EP 有一条
-   `html.dark .el-button { --el-button-disabled-text-color: #ffffff80 }`
-   （特异性 0,2,1）会压过裸 `.submit-btn`（0,2,0）。带上伪类后为 0,3,0，才能胜出。 */
+/* 主按钮：宽度/高度与门禁卡对齐；禁用态必须是中性面 + 次级文字，
+   否则强调色底 + 反色字看起来仍像可点。 */
 .submit-btn {
   width: 100%;
   height: 44px;
   font-size: var(--fs-md);
   font-weight: 600;
-  --el-button-text-color: var(--text-inverse);
-  --el-button-hover-text-color: var(--text-inverse);
-  --el-button-active-text-color: var(--text-inverse);
 }
 
 .submit-btn:disabled,
 .submit-btn.is-disabled {
-  --el-button-disabled-text-color: var(--text-secondary);
-  --el-button-disabled-bg-color: var(--bg-surface);
-  --el-button-disabled-border-color: var(--border-default);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  box-shadow: none;
 }
 
 .submit-btn:focus-visible {
@@ -561,7 +589,7 @@ function formatTime(timestamp: number | null): string {
   .card,
   .err-box,
   .strength-fill,
-  .pass-input :deep(.el-input__wrapper) {
+  .pass-input :deep(.my-input__wrapper) {
     animation: none;
     transition: none;
   }

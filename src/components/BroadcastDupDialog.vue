@@ -97,7 +97,7 @@ function onCancel(): void {
              MyFieldShell 渲染成 `<label class="my-field__label">`（**表单字段标签，
              位于控件上方**），于是变成「上面一行文字、下面一行孤零零的方框」，
              看起来像还有内容没渲染出来。行内文案必须放进默认插槽，
-             由 ElCheckbox 渲染进 .el-checkbox__label（与 ConnectionDialog 的
+             由 MyCheckbox 渲染进 .my-checkbox__label（与 ConnectionDialog 的
              TMOUT 开关同一写法）。 -->
         <MyCheckbox v-model="dontRemind" class="dont-remind">
           本次会话不再提醒（重启应用后重置）
@@ -178,14 +178,14 @@ function onCancel(): void {
 }
 
 /* class 不会落在外层 .my-field 上 —— MyCheckbox 虽然 `inheritAttrs: false`，
-   但它把 $attrs merge 到了 ElCheckbox 的根 <label class="el-checkbox"> 上。
-   故选择器直接命中 el-checkbox 本身，压掉 EP 默认的 32px 行高（单行文案时
+   但会把 $attrs 落到 .my-checkbox 根上。
+   故选择器直接命中 .my-checkbox 本身，压掉默认行高（单行文案时
    会让这条带子撑成 52px）。 */
 .dont-remind {
   height: auto;
 }
 
-.dont-remind :deep(.el-checkbox__label) {
+.dont-remind :deep(.my-checkbox__label) {
   font-size: var(--fs-xs);
   line-height: 1.5;
   color: var(--text-secondary);

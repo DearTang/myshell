@@ -1,19 +1,12 @@
 import { resolve } from "node:path";
 import vue from "@vitejs/plugin-vue";
 import { defineConfig } from "vite";
-import AutoImport from "unplugin-auto-import/vite";
-import Components from "unplugin-vue-components/vite";
-import { ElementPlusResolver } from "unplugin-vue-components/resolvers";
 
 const host = process.env.TAURI_DEV_HOST;
 
 // Tauri 约定：dev server 固定 1420 端口（strictPort），不要改。
-export default defineConfig(async () => ({
-  plugins: [
-    vue(),
-    AutoImport({ resolvers: [ElementPlusResolver()], dts: false }),
-    Components({ resolvers: [ElementPlusResolver()], dts: false }),
-  ],
+export default defineConfig({
+  plugins: [vue()],
   clearScreen: false,
   css: {
     preprocessorOptions: {
@@ -44,4 +37,4 @@ export default defineConfig(async () => ({
   build: {
     chunkSizeWarningLimit: 700,
   },
-}));
+});

@@ -1,11 +1,11 @@
-# MyShell 前端迁移约定（React → Vue 3 + myui 0.7.0）
+# MyShell 前端迁移约定（React → Vue 3 + myui）
 
-> 本文档是所有迁移组件的统一契约。移植组件前先读完本文，再读你负责的 React 源文件（在 `src-legacy/` 下）。
+> 本文档是迁移期的统一契约，已随迁移完成归档。**当前状态（v2.23 起）：Element Plus 已完全移除**，样式、图标、弹层与表单全部走 myui + 本地组件；下文与 EP 相关的历史说明仅作迁移记录，**不要再按 EP 写法新增代码**。
 
 ## 1. 背景
 
 - MyShell 是 Tauri v2 桌面 SSH/SFTP 客户端。后端（Rust）与 IPC 契约**零改动**：`src/api.ts`（invoke/listen 封装 + 全部类型）原样保留，直接 `import { xxx } from "@/api"`。
-- 前端从 React 18 迁移到 Vue 3 + Element Plus + myui 0.7.0（Gitee git 依赖，**禁止修改/绕过 myui**）。
+- 前端从 React 18 迁移到 Vue 3 + myui（Gitee git 依赖，**禁止修改/绕过 myui**）。
 - 参考实现：`F:\personalProject\MyUI\src\views\cases\unified-ui`（布局与交互参照，MyShell 自身结构优先）。
 
 ## 2. 技术约定
@@ -13,15 +13,15 @@
 - **语言**：`<script setup lang="ts">`，strict 模式，`vue-tsc --noEmit` 必须零错误。禁止 `as any`。
 - **文案**：界面文字一律简体中文（硬编码，与旧版一致；不走 i18n）。
 - **样式**：scoped CSS + 令牌。可用令牌见 `src/styles/app.css`（MyShell 令牌 `--bg-*`/`--text-*`/`--accent-*`/`--success/warning/error/info`/`--border-*`/`--radius-*`/`--duration-*` 等）+ myui 令牌（`--accent`/`--surface-translucent` 等，已被桥接到 MyShell 令牌）。**禁止硬编码色值/字号**。
-- **图标**：优先直接 `import { Xxx } from "@element-plus/icons-vue"` 渲染 `<el-icon><Xxx /></el-icon>`；字符串动态名字才用 `<MyIcon name="Xxx" />`（需已在 `src/icons/register.ts` 注册）。连接类型图标沿用旧 iconfont 类（`iconfont icon-ssh` 等，见 `src/assets/iconfont/`）。
-- **通用确认**：简单确认框用 myui 的 `confirmDialog({ message, title, type })`（返回 `Promise<boolean>`）；提示用 `toast(msg, { type })`。禁止 `window.confirm/alert`（Tauri webview 会被吞，旧代码里的 alert 保留原样即可）。
-- **EP 组件**：`unplugin-vue-components + ElementPlusResolver` 已配置，`el-*` 组件模板里直接用，无需 import。
+- **图标**：统一走 `MyIcon`（myui 注册表名）。动态名字用 `<MyIcon name="Xxx" />`；自定义字形用 `registerIcon(name, svgPath)`（见 `AppSidebar.vue` 顶部）。**禁止**再引入 `@element-plus/icons-vue`。
+- **通用确认**：简单确认框用 myui 的 `confirmDialog({ message, title, type })`（返回 `Promise<boolean>`）；文本输入用 `promptDialog(...)`；提示用 `toast(msg, { type })`。禁止 `window.confirm/alert`（Tauri webview 会被吞）。
+- **组件选择**：只用 myui 组件 + 本地 SFC；**Element Plus 已移除**，不要再用 `el-*` 标签或 `--el-*` 变量。
 
-## 3. myui 0.7.0 组件清单（`import { MyButton, ... } from "myui"`）
+## 3. myui 组件清单（`import { MyButton, ... } from "myui"`，v1.50.2）
 
 MyButton(variant: primary/secondary/ghost/danger, size, loading, disabled) · MyInput(label, required, error, placeholder, v-model) · MyTextArea · MySelect(options: {label,value}[], filterable, clearable, multiple, label, required, error, v-model) · MyNumberField · MyToggle(v-model) · MySlider · MyCheckbox · MyRadioGroup · MyDateRangeField · MyDialog(modelValue, title, width, danger, confirmText, cancelText, confirmLoading, manualClose; slots: default/footer; emits confirm/cancel) · MyDrawer · MyPanel · MySection · MyFieldRow/MyFieldShell · MyTabs/MySegmented · MyTree(data, nodeKey, props, defaultExpandAll, draggable, showFilter, highlightCurrent; emits node-click/node-drag-start/node-drag-end/node-drop; empty slot) · MyBadge/MyStatusTag/MyStatusDot(tone, pulse) · MyResultState · MySpinner/MyProgress · MyIcon/MyIconButton · MyTag · MyDescriptions · MyStatCard · MySignalTrack · MyPageHeader/MyFilterBar · MyDataTable · MyCommandPalette · MyNotificationBell · MyMenuTreeEditor · MyRow/MyCol(栅格) · confirmDialog/toast/notify · registerIcon/resolveIcon。
 
-API 形态：全部受控式（`v-model` / `update:modelValue`）。**myui 满足不了的 UI 原语：本地用 scoped CSS + EP 组件实现（允许），并在你的报告里明确列出「缺失组件 + 需要的 API 形状」，不要硬凑。**
+API 形态：全部受控式（`v-model` / `update:modelValue`）。**myui 满足不了的 UI 原语：本地用 scoped CSS 自绘实现（允许），并在你的报告里明确列出「缺失组件 + 需要的 API 形状」，不要硬凑。**
 
 ## 4. 共享状态（`src/store/`，响应式单例，直接 import 使用）
 
@@ -68,9 +68,9 @@ useMcpBridge.ts: startMcpBridge()   // App.vue 已启动，勿重复
 2. **内联样式 → scoped CSS + 令牌**；React state → `ref`/`reactive`/`computed`；`useEffect` → `watch`/`onMounted`；`useRef` DOM → `ref<HTMLxxx>`。React `key` → `v-for :key`。
 3. **xterm 尺寸不变量**：终端容器用绝对定位堆叠（App.vue 已处理，你只负责组件内部）；`ResizeObserver`/Fit 逻辑照旧。
 4. **旧源码里的注释约束**（并发、时序、为什么不能改）全部保留到新代码。
-5. 对话框类组件：根元素用 `<MyDialog>`/`<el-dialog>` 或本地遮罩皆可；表单类必须防误关（`close-on-click-modal=false` / myui 无此 prop 时本地遮罩实现）。
+5. 对话框类组件：根元素用 `<MyDialog>` 或本地遮罩；表单类必须防误关（`close-on-click-modal=false` / `dismissable=false`）。
 6. **不改共享文件**（App.vue / store/* / composables/* / main.ts / styles/app.css / i18n / icons）。确需改动 → 在最终报告里列出精确 diff 需求。
-7. 完成后跑 `npx vue-tsc --noEmit` 确认你新增的文件不引入类型错误（其他组件缺失导致的报错可忽略，报告即可）。
+7. 完成后跑 `npm run test:ts`（`vue-tsc --noEmit`）确认你新增的文件不引入类型错误（其他组件缺失导致的报错可忽略，报告即可）。
 8. 组件文件的 `defineOptions({ name })` 用 PascalCase 组件名。
 
 ## 6. 目标文件位置

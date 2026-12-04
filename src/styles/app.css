@@ -67,7 +67,7 @@ html.dark,
   --bg-input: oklch(0.17 0.013 250);
   --bg-input-hover: oklch(0.21 0.015 250);
   --bg-overlay: oklch(0.26 0.018 250);
-  /* EP 浮层遮罩（--el-mask-color，element-theme.scss 引用） */
+  /* 浮层遮罩（对话框 / 抽屉 / 命令面板共用） */
   --scrim: oklch(0.05 0.005 250 / 0.7);
 
   --text-primary: oklch(0.92 0.004 250);
@@ -319,9 +319,8 @@ html.light {
   --glass-bg: oklch(var(--glass-tint) / var(--glass-alpha, 0.48));
   --glass-bg-strong: oklch(var(--glass-tint) / var(--glass-alpha-strong, 0.7));
   --glass-bg-popup: oklch(var(--glass-tint-popup, var(--glass-tint)) / var(--glass-alpha-popup, 0.7));
-  /* EP 浮层与对话框底色由 styles/element-theme.scss 统一接管（它比本文件
-     先加载，但用 `html .el-*` 提权；这里不再重复声明，避免把 EP 的
-     实底表面整体改成半透明玻璃）。 */
+  /* 浮层与对话框底色由 styles/myui-compat.scss 统一接管（玻璃令牌）；
+     这里不重复声明，避免把实底表面整体改成半透明玻璃。 */
   --danger: var(--error);
   /* 状态色淡底：myui 叫 -subtle，MyShell 叫 -muted，语义一一对应。
      myui 的 my-tone.types.ts 把 "--xxx-subtle" 当字符串交给 MyIconTile 写成
@@ -331,7 +330,7 @@ html.light {
   --warning-subtle: var(--warning-muted);
   --danger-subtle: var(--error-muted); /* myui 叫 danger，MyShell 叫 error */
   --info-subtle: var(--info-muted);
-  /* EP 圆角由 element-theme.scss 统一给出（6/6/8/9999），与 ompDesktop 同档。 */
+  /* 组件圆角由 myui 令牌统一给出（6/8/12/16），与 ompDesktop 同档。 */
   --ui-topbar-h: 44px;
   /* 状态栏已移除；此变量仅为 UpdateNotification 等浮层的底部偏移保留 */
   --ui-statusbar-h: 0px;

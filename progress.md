@@ -11050,3 +11050,73 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 我要去哪里？ | 在授权连接上做 GUI/MCP 同版本真机验收，再单独实施 Streamable HTTP。 |
 | 什么可能导致偏离？ | 真实远端信号、ZMODEM、客户端通知支持与 WebView 行为无法由本地单测完全覆盖。 |
 | 下一步最小可验证动作？ | 同版本启动 GUI/MCP，运行一条短命令和一条带空闲超时的长任务，核对 cursor、通知、完整日志与取消。 |
+
+### 阶段 269 — 标签条状态并入连接类型图标
+
+**需求**：标签条名称后的小绿点/小红点单独占一列宽度；改为前面的设备类型图标着色表达连接状态（绿正常、红异常），省展示空间。
+
+**实现**：
+- AppTopBar 删除 `MyStatusDot`（连同 `.tab-status` 样式、悬停让位规则），`ConnIcon` 加 `is-<status>` 类：已连接 `--success`、连接中 `--warning`（呼吸）、已断开 `--text-muted`、连接失败 `--error`；ConnIcon 的内联类型色用 `!important` 覆盖。
+- 状态文案并入标签 title（`已连接/连接中/已断开/连接失败`），颜色之外仍可读到状态；`STATUS_CONFIG` 收敛为 `STATUS_LABEL`。
+- 状态点让出的右缘由 `.tab-name` 在悬停/活动态用 `padding-right: 14px` 让给关闭钮，避免 × 压住末字。
+
+**验证**：
+- `npm run test:ts` 通过。
+- 用同源 `app.css` + 复制的标签条样式在 Edge headless 截图核对：四种状态颜色正确、活动标签关闭钮不压字。
+
+**取舍**：
+- 标签条上 ssh 蓝 / sftp 紫 / ftp 橙的类型语义色不再呈现，状态色优先 —— 即用户要求的省空间取舍；侧栏与连接对话框的图标仍保留类型色。
+- `.tab-name.is-error` 红字与广播绿字保留：状态色之外，正文着色继续区分错误与广播组。
+
+**五问重启检查（阶段 269）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 把标签条独立状态点并入连接类型图标，状态用图标颜色表达。 |
+| 我想去哪里？ | 标签条信息更紧凑，状态一眼可辨。 |
+| 我要去哪里？ | 在真实 GUI 里多标签/断线/重连场景核对图标颜色与呼吸动画。 |
+| 什么可能导致偏离？ | 非活动标签整体 0.72 不透明度会削弱颜色饱和度；色觉障碍用户依赖悬停 title 的状态文字。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 连一台机器 → 手动断开/触发失败 → 核对图标变灰/变红且 title 带状态。 |
+
+### 阶段 270 — myui 1.50.2 升级与前端审计整改
+
+**需求**：升级 myui 到最新版；检查 MyShell 作为通用 shell 的能力、结构、组件契约与设计语言统一性，并按「能力 / 性能 / 美观 / 统一 / 安全 / 人机交互」整改。
+
+**审计结论（证据）**：
+- 依赖：myui 1.49.0 → 1.50.2；Element Plus 仍全量引入 CSS（353 KB）与 `ElementPlusResolver`，实际只剩 `ElMessageBox.prompt`、`ElLoading` 注册（无 `v-loading` 使用方）和登录页两个 `el-input`。
+- 死选择器 12 处 / 8 文件，全部打在已不存在的 EP 内部类名上：连接对话框错误红框（`.el-input__wrapper`）与抖动目标、四处进度条（`.el-progress-bar__*`）、复选框行高（`.el-checkbox__label`）、字体下拉（`.el-autocomplete-suggestion`）、命令栏输入框、AI 模型浮层（`.el-popover`）、反馈弹窗（`.el-dialog`）。
+- 能力缺口：终端没有搜索（无 `addon-search`）、没有 Unicode 11 宽度表；快捷命令作用域下拉的「全局命令」项走 `MySelect` 不支持的默认插槽，用户切到某台服务器后无法再切回全局（功能缺陷）。
+- 结构/文档：多处 EP 迁移注释已过期；`docs/ui-migration-conventions.md` 仍在教人用 EP 图标与组件。
+- 安全：vault / MCP 确认门与 CSP 未发现新增问题；登录门禁改造保持 `autocomplete`、`aria-invalid` / `aria-describedby` 与失败清空。
+- 未做（后续候选）：终端分屏、标签拖拽排序、Sixel / iTerm 图片协议。
+
+**实现**：
+- myui 升级到 v1.50.2（package.json + lockfile）；`pnpm-workspace.yaml` 明确拒绝 `@parcel/watcher` 原生构建（本项目不跑 `sass --watch`）。
+- **完全移除 Element Plus**：`promptDialog` 替代 `ElMessageBox.prompt`；登录页改用 `MyInput`（`type=password` 经 attrs 透传到内层 input）+ 后缀显隐按钮；删除 `ElLoading` 注册、EP CSS、`myui/element-theme`、`element-theme.scss`、vite resolver、tsconfig 类型与 4 个依赖。
+- 12 处死选择器映射到 myui 真实类名（`.my-input__wrapper` / `.my-progress__*` / `.my-checkbox__label` / `.my-combobox-*` / `.my-popover` / `.my-dialog`）；连接对话框抖动目标改到 `.conn-field` 自身；类型卡片补 `height:auto` 修复图标/文字被固定高度裁切；反馈弹窗 footer 全宽分隔线改由 `footer-class` 承担。
+- 终端：`@xterm/addon-search` + `Ctrl/Cmd+F` 搜索条（输入增量查找、Enter / Shift+Enter 导航、Esc 关闭并归还焦点、无结果提示）；`@xterm/addon-unicode11` 启用 Unicode 11 宽度表。
+- 快捷命令：全局作用域作为第一个分组传入 `MySelect` 的 `groups`，恢复切回全局的能力。
+- 样式层合并：`element-theme.scss` 的非 EP 部分（全局焦点环、myui 浮层/对话框玻璃）并入 `myui-compat.scss`；探针页同步新的样式入口。
+- 文档：README 功能特性、迁移约定、发布暂存同步。
+
+**验证**：
+- `npm run test:ts` 通过；`npx vitest run` 4 个文件 34 个用例全通过；`npm run build` 通过。
+- 构建体积：CSS 711.78 → 322.09 KB（gzip 48.33 KB），JS 1,746.24 → 1,606.20 KB。
+- Edge headless 截图（挂真实组件的临时探针）：登录门禁 44px 密码框 + 中性禁用按钮 + 显隐钮；连接对话框 4 个必填红框（computed `box-shadow` 命中）+ 类型卡片完整；监控条轨道 4px / 圆角 2px；终端 Ctrl+F 搜索条正常打开（`searchBar=true`）。探针文件验收后已删除。
+- 既有 `drawer-probe` / `popover-probe` 复跑：设置页与浮层宽度/位置正常。
+
+**取舍**：
+- 登录密码框复用 `MyInput` 而非新建密码组件：`MyInput` 将 attrs 合并到内层 input，`type` / `autocomplete` / `aria-*` 直接生效。
+- 终端搜索不启用 xterm decorations：其颜色只接受 `#RRGGBB` 字面量，会破坏令牌体系；命中由 xterm 自身选中并滚动，无结果用文本提示。
+- Unicode 11 会改变部分 emoji 宽度（按现代终端口径修正），未加开关。
+- 分屏 / 标签拖拽 / 图片协议未实施，仅记录为后续候选。
+
+**五问重启检查（阶段 270）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 升级 myui 1.50.2、移除 Element Plus、修复 12 处死选择器、补终端搜索与 Unicode 11。 |
+| 我想去哪里？ | 设计语言只剩一套、终端能力补齐、样式规则真正命中。 |
+| 我要去哪里？ | 在真实 GUI 里复核登录、连接对话框、进度条与终端搜索的观感。 |
+| 什么可能导致偏离？ | 真实 WebView2 与 Edge headless 的渲染差异；远程终端 TUI 对 Unicode 11 宽度的假设。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 打开登录门禁与新建连接对话框 → 终端按 Ctrl+F 搜索一段输出。 |

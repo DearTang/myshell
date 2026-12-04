@@ -1,5 +1,5 @@
 <script lang="ts">
-// 字体选择器：基于 myui 0.12.0 的 MyCombobox（el-autocomplete 封装）。
+// 字体选择器：基于 myui 的 MyCombobox（自绘输入 + 建议浮层）。
 // 模块级字体缓存：设置中心与连接对话框共享一次 list_system_fonts 往返
 // （与旧 FontField.tsx 的 module-scope cache 语义一致）。
 import { listSystemFonts } from "@/api";
@@ -88,7 +88,7 @@ function filterFonts(query: string): FontItem[] {
 
 let capVisible = ref(false);
 
-// MyCombobox（el-autocomplete）建议源。特例：query 与当前值一致（重新聚焦
+// MyCombobox 建议源。特例：query 与当前值一致（重新聚焦
 // 已选字体）时展示完整列表——旧版"重新聚焦仍显示全量"的语义。
 function fetchSuggestions(query: string, cb: (items: FontItem[]) => void): void {
   const run = (): void => {
@@ -200,11 +200,12 @@ function onClear(): void {
   width: 100%;
 }
 
-.font-field :deep(.el-input__inner) {
+.font-field :deep(.my-input__inner),
+.font-field :deep(.my-combobox__input) {
   font-family: inherit;
 }
 
-.font-field :deep(.el-autocomplete-suggestion) {
+.font-field :deep(.my-combobox-dropdown) {
   background: var(--bg-elevated);
 }
 

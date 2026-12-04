@@ -7,14 +7,16 @@
      - 所有 tab 面板常驻挂载（App.vue 用绝对定位 + visibility 切换），
        xterm 容器必须保持真实尺寸。 -->
 <script setup lang="ts">
-import { MyButton, MyDialog, MyIcon, MyProgress, toast } from "myui";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { MyButton, MyDialog, MyIcon, MyIconButton, MyInput, MyProgress, toast } from "myui";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { Terminal } from "@xterm/xterm";
 import type { ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { CanvasAddon } from "@xterm/addon-canvas";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
+import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   addCommandHistory,
@@ -205,6 +207,7 @@ function forceVisibleCursor(theme: ITheme): { cursor?: string; cursorAccent?: st
 const containerRef = ref<HTMLDivElement | null>(null);
 let term: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
+let searchAddon: SearchAddon | null = null;
 let bridge: ZmodemBridge | null = null;
 // 当前一轮终端生命周期的清理函数（等价于旧版 [sessionId] effect 的 cleanup）
 let disposeFn: (() => void) | null = null;
@@ -446,6 +449,44 @@ function copyInstallHint(): void {
 // 成功/失败两种结果都改由 toast 承载（成功带「打开」动作，失败带类型色），
 // 不再需要手工 4s 定时器与自绘横幅。
 const screenshotCapturing = ref(false);
+
+// ── 终端内搜索（Ctrl+F）──
+// 搜索条只在本面板打开时渲染；命中结果由 xterm 自身滚动并选中，
+// 这样不引入额外的装饰色（xterm 的 decorations 只接受 #RRGGBB 字面量，
+// 会把令牌体系撕开一道口子）。
+const searchOpen = ref(false);
+const searchQuery = ref("");
+const searchMiss = ref(false);
+const searchInputRef = ref<{ focus: () => void } | null>(null);
+
+function openSearch(): void {
+  searchOpen.value = true;
+  void nextTick(() => searchInputRef.value?.focus());
+}
+
+function closeSearch(): void {
+  searchOpen.value = false;
+  searchMiss.value = false;
+  searchAddon?.clearDecorations();
+  term?.focus();
+}
+
+function searchStep(direction: 1 | -1): void {
+  const addon = searchAddon;
+  const q = searchQuery.value;
+  if (!addon) return;
+  if (!q) {
+    addon.clearDecorations();
+    searchMiss.value = false;
+    return;
+  }
+  const hit = direction === 1 ? addon.findNext(q, { incremental: true }) : addon.findPrevious(q);
+  searchMiss.value = !hit;
+}
+
+function onSearchInput(): void {
+  searchStep(1);
+}
 
 // ── 主题 / 字体 / 背景图（computed：预设或深浅切换即重算） ──
 const activePalette = computed(() => getActivePalette());
@@ -739,6 +780,35 @@ function setupTerminal(): void {
 
   t.loadAddon(fit);
   t.loadAddon(webLinksAddon);
+
+  // Unicode 11 宽度表：CJK / emoji 按现代终端口径计算（xterm 默认 Unicode 6，
+  // 部分中文与 emoji 会错位一列）。allowProposedApi 已开启。
+  try {
+    t.loadAddon(new Unicode11Addon());
+    t.unicode.activeVersion = "11";
+  } catch (e) {
+    console.warn("[TerminalPanel] Unicode11 addon unavailable:", e);
+  }
+
+  // 终端内搜索：Ctrl/Cmd+F 由自定义键处理器截获，命中即打开搜索条并阻止
+  // 按键继续发往 PTY（否则远端会收到 ^F）。
+  const search = new SearchAddon();
+  t.loadAddon(search);
+  searchAddon = search;
+  t.attachCustomKeyEventHandler((event) => {
+    if (
+      event.type === "keydown" &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "f"
+    ) {
+      openSearch();
+      return false;
+    }
+    return true;
+  });
+
   t.open(container);
 
   // Renderer choice drives the "cursor / selection invisible" reports, so
@@ -1616,6 +1686,7 @@ function setupTerminal(): void {
     unlistenZmodemFileSkipped?.();
     unsubscribeStatus();
     resizeObserver.disconnect();
+    searchAddon = null;
     t.dispose();
     if (abortTimeout) {
       clearTimeout(abortTimeout);
@@ -1904,6 +1975,29 @@ onUnmounted(() => {
            背景左移", worst on the local PowerShell/ConPTY path). Keeping
            the inset on the wrapper leaves the column math exact. -->
       <div ref="containerRef" class="xterm-container" />
+      <!-- 终端内搜索（Ctrl+F）：只在打开时渲染，避免每个终端常驻空 DOM。 -->
+      <div
+        v-if="searchOpen"
+        class="terminal-search"
+        role="search"
+        @keydown.esc.stop.prevent="closeSearch"
+      >
+        <MyInput
+          ref="searchInputRef"
+          v-model="searchQuery"
+          size="small"
+          bare
+          class="search-input"
+          placeholder="在终端中查找"
+          aria-label="在终端中查找"
+          @update:model-value="onSearchInput"
+          @keydown.enter.prevent="searchStep($event.shiftKey ? -1 : 1)"
+        />
+        <span v-if="searchMiss" class="search-miss" role="status" aria-live="polite">无结果</span>
+        <MyIconButton label="上一个匹配" title="上一个匹配 (Shift+Enter)" name="ArrowUp" size="14" @click="searchStep(-1)" />
+        <MyIconButton label="下一个匹配" title="下一个匹配 (Enter)" name="ArrowDown" size="14" @click="searchStep(1)" />
+        <MyIconButton label="关闭搜索" title="关闭 (Esc)" name="Close" size="14" @click="closeSearch" />
+      </div>
       <ZmodemProgressOverlay :status="zmodemStatus" @cancel="onZmodemCancel" />
       <!-- 手动 rz 的文件选择直接弹系统对话框（onZmodemStart → pickUploadFiles），
            关闭不选即取消；不再有内嵌的「文件/文件夹」二选一浮层。 -->
@@ -2094,6 +2188,36 @@ onUnmounted(() => {
   background: transparent;
 }
 
+/* 终端内搜索条：贴右上角，玻璃层与壳层一致；z-index 高于 xterm 与
+   ZMODEM 进度浮层，避免被画布盖住。 */
+.terminal-search {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: var(--radius-md);
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+}
+
+.search-input {
+  width: 180px;
+}
+
+.search-miss {
+  padding: 0 4px;
+  font-size: var(--fs-2xs);
+  color: var(--warning);
+  white-space: nowrap;
+}
+
 .bg-layer {
   position: absolute;
   inset: 0;
@@ -2275,7 +2399,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.tx-bar :deep(.el-progress-bar__outer) {
+.tx-bar :deep(.my-progress__bar) {
   background: var(--bg-surface-active);
   border-radius: 4px;
 }
@@ -2307,12 +2431,12 @@ onUnmounted(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tx-bar :deep(.el-progress-bar__inner) {
+  .tx-bar :deep(.my-progress__inner) {
     transition: none !important;
   }
 }
 
-html.motion-off .tx-bar :deep(.el-progress-bar__inner) {
+html.motion-off .tx-bar :deep(.my-progress__inner) {
   transition: none !important;
 }
 

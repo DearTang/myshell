@@ -105,13 +105,9 @@ export const DropdownTrigger = defineComponent({
         },
         {
           default: () => [
-            // trigger-row 承担触发钮内部的 flex 排版。MyButton 底层是 EP ElButton，
-            // default 插槽外面套了一层 EP 自己的 span（2.14.5 叫 .el-button__text，
-            // 且只有 shouldAddSpace 为真时才真的带该类名）。AppTopBar 此前把 flex
-            // 布局写成了 `:deep(.el-button__content)`，而该类名在 2.14.5 里根本
-            // 不存在 → 规则从未命中，图标/文案/计数一直退回 EP 的行内排版、
-            // 没有 gap。这里自己包一层；类名归本组件所有，AppTopBar 用
-            // :deep(.trigger-row) 命中即可，不依赖任何 EP 内部结构。
+            // trigger-row 承担触发钮内部的 flex 排版。MyButton 的默认插槽内容
+            // 由本组件编译、自带 scope id，AppTopBar 用 :deep(.trigger-row)
+            // 命中即可；自包一层是为了让图标/文案/计数有明确的 flex 父容器。
             h("span", { class: "trigger-row" }, [
               // iconName 为空 → 不渲染主图标（顶栏「当前会话」已精简为
               // 仅计数徽标：终端图标+N —— 原文档图标与计数徽标的图标

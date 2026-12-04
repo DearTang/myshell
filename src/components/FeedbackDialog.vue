@@ -494,8 +494,8 @@ const logSizeText = (): string => {
 </template>
 
 <style scoped>
-/* ── MyDialog 壳适配（class 经 attrs 透传到 el-dialog 根元素，故用 :global） ── */
-:global(.feedback-dialog.el-dialog) {
+/* ── MyDialog 壳适配（class 经 attrs 透传到 .my-dialog 根元素，故用 :global） ── */
+:global(.feedback-dialog.my-dialog) {
   display: flex;
   flex-direction: column;
   max-height: 86vh;
@@ -507,7 +507,7 @@ const logSizeText = (): string => {
   overflow-y: auto;
 }
 
-/* 让 #footer 分隔线紧贴 body 结束处（去掉 EP footer 自带的 padding-top） */
+/* 去掉 footer 默认上内边距，让分隔线紧贴 body 结束处 */
 :global(.feedback-dialog-footer) {
   padding-top: 0;
 }
@@ -721,12 +721,14 @@ const logSizeText = (): string => {
   word-break: break-all;
 }
 
-/* ── Footer（#footer 插槽；左右/下负边距横贯弹窗全宽，抵消根元素内边距） ── */
-.dlg-footer {
-  border-top: 1px solid var(--border-subtle);
-  margin: 0 calc(var(--el-dialog-padding-primary) * -1)
-    calc(var(--el-dialog-padding-primary) * -1);
+/* ── Footer（#footer 插槽；左右/下负边距横贯弹窗全宽，抵消 .my-dialog 的 16px 内边距） ── */
+:global(.feedback-dialog-footer) {
+  margin: 0 -16px -16px;
   padding: 12px 24px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.dlg-footer {
   display: flex;
   align-items: center;
   justify-content: flex-end;

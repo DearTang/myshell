@@ -1135,18 +1135,18 @@ const remaining = computed(() => {
   white-space: nowrap;
 }
 
-.tx-bar :deep(.el-progress-bar__outer) {
+.tx-bar :deep(.my-progress__bar) {
   background: var(--bg-surface-active);
   border-radius: 4px;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tx-bar :deep(.el-progress-bar__inner) {
+  .tx-bar :deep(.my-progress__inner) {
     transition: none !important;
   }
 }
 
-html.motion-off .tx-bar :deep(.el-progress-bar__inner) {
+html.motion-off .tx-bar :deep(.my-progress__inner) {
   transition: none !important;
 }
 

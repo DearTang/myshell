@@ -1,13 +1,64 @@
 // =============================================================================
 // MyUI npm 包兼容层
 // =============================================================================
-// 这一条是消费方的视觉选择，不是缺陷补偿：设置页里长轨道过于空旷且不好拖动，
-// 上限取半行。库侧宽度声明写在 :where() 里（权重 0,0,0），本文件 .my-slider
-// 的 (0,1,0) 生效。
-// 设置页内的 .slider-control（settings-layout.scss，后加载）会把宽度收成 260px。
+// 1) 滑块宽度：设置页里长轨道过于空旷且不好拖动，上限取半行。
+//    库侧宽度声明写在 :where() 里（权重 0,0,0），本文件 .my-slider 的
+//    (0,1,0) 生效。设置页内的 .slider-control（settings-layout.scss，后加载）
+//    会把宽度收成 260px。
+// 2) 浮层玻璃口径：myui 默认取 --bg-surface，不跟随「弹窗实心度」；
+//    这里统一套用应用弹层的玻璃令牌，滑杆才能对下拉/弹窗生效。
+// 3) 全局焦点环：键盘用户的可见焦点。
 // =============================================================================
 .my-slider {
   flex: 0 1 auto;
   width: 50%;
   min-width: 160px;
+}
+
+// -----------------------------------------------------------------------------
+// 全局焦点环（键盘导航）
+// -----------------------------------------------------------------------------
+html button:focus-visible,
+html a[href]:focus-visible,
+html [role="button"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+// -----------------------------------------------------------------------------
+// myui 自绘弹层（MyDropdown / MySelect / MyPopover / MyTooltip，统一挂 .my-popper）
+// -----------------------------------------------------------------------------
+html .my-popper {
+  padding: 0;
+  background: var(--glass-bg-popup) !important;
+  border: 1px solid var(--glass-border) !important;
+  box-shadow: var(--glass-highlight), var(--shadow-lg) !important;
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
+
+  .my-select-dropdown__item:hover,
+  .my-select-dropdown__item[data-highlighted],
+  .my-dropdown__item:hover,
+  .my-dropdown__item:focus {
+    background: var(--accent-subtle) !important;
+    color: var(--accent) !important;
+  }
+
+  .my-select-dropdown__item.is-selected,
+  .my-dropdown__item.is-selected {
+    color: var(--accent) !important;
+    font-weight: 600;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// myui 自绘对话框 / 抽屉：库默认读 --glass-bg-strong（跟随「界面实心度」），
+// 与应用设置里「弹窗实心度」的承诺不符。提到 popup 档，两处滑杆各管各的；
+// 库只声明了 -webkit-backdrop-filter，这里补标准属性，Chromium 才会真正糊底。
+// -----------------------------------------------------------------------------
+html .my-dialog,
+html .my-drawer {
+  background: var(--glass-bg-popup);
+  backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
 }

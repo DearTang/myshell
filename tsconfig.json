@@ -21,8 +21,7 @@
     "noFallthroughCasesInSwitch": true,
     "forceConsistentCasingInFileNames": true,
     "types": [
-      "vite/client",
-      "element-plus/global"
+      "vite/client"
     ],
     "baseUrl":".","paths": {
       "@/*": [

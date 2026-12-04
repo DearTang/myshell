@@ -1,6 +1,6 @@
 <!-- 服务器监控条（活动 SSH 终端）：5s 轮询 sshGetServerInfo，展示 系统/CPU/内存/磁盘
      占用与 stale 标记。自 src-legacy/components/ServerInfoPanel.tsx 原样移植；
-     占用条由本地 div 换为 myui MyProgress（阈值配色经 EP 主题桥映射回 MyShell 令牌）。
+     占用条由本地 div 换为 myui MyProgress（status 档位直接取 MyShell 语义令牌）。
      说明：任务书提到的"网络展示"在旧版组件中不存在（ServerInfo 亦无网络字段），
      按"行为语义零变化"不予新增。 -->
 <script setup lang="ts">
@@ -126,7 +126,6 @@ function clampPct(pct: number): number {
             <MyProgress
               :percentage="clampPct(info.cpuUsagePct)"
               :status="barStatus(info.cpuUsagePct)"
-              :color="barColor(info.cpuUsagePct)"
               :stroke-width="4"
               :show-text="false"
             />
@@ -144,7 +143,6 @@ function clampPct(pct: number): number {
             <MyProgress
               :percentage="clampPct(info.memUsagePct)"
               :status="barStatus(info.memUsagePct)"
-              :color="barColor(info.memUsagePct)"
               :stroke-width="4"
               :show-text="false"
             />
@@ -164,7 +162,6 @@ function clampPct(pct: number): number {
             <MyProgress
               :percentage="clampPct(info.diskMaxPct)"
               :status="barStatus(info.diskMaxPct)"
-              :color="barColor(info.diskMaxPct)"
               :stroke-width="4"
               :show-text="false"
             />
@@ -259,9 +256,9 @@ function clampPct(pct: number): number {
   min-width: 0;
 }
 
-/* 占用条：40×4px 迷你条。myui MyProgress（el-progress 封装）+
-   少量 :deep 微调，使其与旧版本地 UsageBar 像素级一致（轨道色 --bg-input、
-   圆角 2px、width .4s/background .3s 过渡）；填充色经 color 属性透传令牌。 */
+/* 占用条：40×4px 迷你条。myui MyProgress（自绘）+ 少量 :deep 微调，
+   使其与旧版本地 UsageBar 像素级一致（轨道色 --bg-input、圆角 2px、
+   width .4s/background .3s 过渡）；填充色由 status 档位取语义色。 */
 .usage-bar {
   width: 40px;
   height: 4px;
@@ -275,16 +272,16 @@ function clampPct(pct: number): number {
   opacity: 0.4;
 }
 
-.usage-bar :deep(.el-progress) {
+.usage-bar :deep(.my-progress) {
   width: 100%;
 }
 
-.usage-bar :deep(.el-progress .el-progress-bar__outer) {
+.usage-bar :deep(.my-progress__bar) {
   background-color: var(--bg-input);
   border-radius: 2px;
 }
 
-.usage-bar :deep(.el-progress .el-progress-bar__inner) {
+.usage-bar :deep(.my-progress__inner) {
   border-radius: 2px;
   transition: width var(--duration-normal) var(--ease-in-out), background-color var(--duration-fast);
 }
