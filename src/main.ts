@@ -18,7 +18,17 @@ applyTheme();
 void migrateLegacyWallpaper();
 
 // 样式顺序集中在 styles/index.ts（探针共用同一入口）。
-createApp(App).use(i18n).mount("#app");
+const app = createApp(App);
+// Vue 组件内部异常不会冒泡到 window.error（Vue 3 在 handleError 里自行
+// console.error 并终止），必须显式接住，否则渲染崩溃在落盘日志里完全缺失。
+app.config.errorHandler = (err, _instance, info) => {
+  const msg =
+    err instanceof Error
+      ? `${err.message}${err.stack ? ` | ${err.stack.replace(/\s+/g, " ").trim()}` : ""}`
+      : safeStringify(err);
+  writeFrontendLog("error", `vue: ${msg} @ ${info}`);
+};
+app.use(i18n).mount("#app");
 
 // 保持 locale 响应（预留多语言切换）
 void ui;

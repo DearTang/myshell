@@ -48,6 +48,8 @@ interface UiState {
   uiFontPx: number;
   /** 界面动效总开关。关掉时挂 html.motion-off，由 app.css 一次性掐断。 */
   motionEnabled: boolean;
+  /** 终端回滚缓冲行数。xterm 默认只有 1000，查看长日志时不够用。 */
+  terminalScrollback: number;
 }
 
 const PERSIST_KEY = "myshell.ui.prefs";
@@ -56,6 +58,12 @@ const PERSIST_KEY = "myshell.ui.prefs";
 export const UI_FONT_PX_MIN = 12;
 export const UI_FONT_PX_MAX = 18;
 export const UI_FONT_PX_DEFAULT = 14;
+
+/** 终端回滚缓冲（行）。xterm 默认只有 1000，长日志一天的量都装不下；
+ *  上限 50000 防止单个终端把内存吃到不可控（每行约 1-2 KB）。 */
+export const TERMINAL_SCROLLBACK_MIN = 1000;
+export const TERMINAL_SCROLLBACK_MAX = 50000;
+export const TERMINAL_SCROLLBACK_DEFAULT = 10000;
 
 function readPersisted(): Partial<UiState> {
   try {
@@ -130,6 +138,7 @@ export const ui = reactive<UiState>({
   mcpSessionAllowed: false,
   uiFontPx: 14,
   motionEnabled: true,
+  terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
   ...pickPersisted(),
 });
 
@@ -153,6 +162,14 @@ export const ui = reactive<UiState>({
     ui.uiFontPx = Math.min(UI_FONT_PX_MAX, Math.max(UI_FONT_PX_MIN, Math.round(storedFont)));
   }
   ui.motionEnabled = localStorage.getItem("myshell-motion-enabled") !== "0";
+  const rawScrollback = localStorage.getItem("myshell-terminal-scrollback");
+  const storedScrollback = rawScrollback === null ? NaN : Number(rawScrollback);
+  if (Number.isFinite(storedScrollback)) {
+    ui.terminalScrollback = Math.min(
+      TERMINAL_SCROLLBACK_MAX,
+      Math.max(TERMINAL_SCROLLBACK_MIN, Math.round(storedScrollback)),
+    );
+  }
   // 字号与动效偏好必须在这一刻就落到 html 上：main.ts 里 applyTheme() 紧随
   // 本模块之后调用，首帧渲染前必须已有正确倍率，否则会先按 14px 画一帧再跳。
   applyUiAppearance();
@@ -254,6 +271,18 @@ export function setMotionEnabled(enabled: boolean): void {
     /* best-effort */
   }
   applyUiAppearance();
+}
+
+export function setTerminalScrollback(lines: number): void {
+  ui.terminalScrollback = Math.min(
+    TERMINAL_SCROLLBACK_MAX,
+    Math.max(TERMINAL_SCROLLBACK_MIN, Math.round(lines)),
+  );
+  try {
+    localStorage.setItem("myshell-terminal-scrollback", String(ui.terminalScrollback));
+  } catch {
+    /* best-effort */
+  }
 }
 
 // ── 连接编辑对话框状态 ──

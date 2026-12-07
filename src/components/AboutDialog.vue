@@ -10,7 +10,7 @@
      壳：MyDialog（旧版点遮罩关闭 → dismissable；@cancel → emit('close')）。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import MarkdownIt from "markdown-it";
+import { escapeHtmlText, loadMarkdownIt } from "@/utils/markdown";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { MyButton, MyDialog, MyIcon } from "myui";
 import {
@@ -56,19 +56,28 @@ const cleanChangelog = changelog
 // 安全语义（保留旧版）：html:false —— 原始 HTML 一律转义，不进入 DOM；
 // markdown-it 内置 validateLink 亦会拦截 javascript:/vbscript: 等危险协议链接。
 // 因此 v-html 是安全的。表格/删除线内置支持，linkify 对齐 GFM 自动链接。
-const md = new MarkdownIt({ html: false, linkify: true, breaks: false, typographer: false });
+// markdown-it 按需加载：动态 chunk 到达前显示纯文本，首屏不解析 ~100 KB 的库。
+const renderedChangelog = ref("");
+void loadMarkdownIt()
+  .then((MarkdownItCtor) => {
+    const md = new MarkdownItCtor({ html: false, linkify: true, breaks: false, typographer: false });
 
-// 旧版 a 组件渲染 target=_blank rel=noreferrer —— 用 renderer 规则复现。
-const prevLinkOpen =
-  md.renderer.rules.link_open ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
-md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-  tokens[idx].attrSet("target", "_blank");
-  tokens[idx].attrSet("rel", "noreferrer");
-  return prevLinkOpen(tokens, idx, options, env, self);
-};
+    // 旧版 a 组件渲染 target=_blank rel=noreferrer —— 用 renderer 规则复现。
+    const prevLinkOpen =
+      md.renderer.rules.link_open ??
+      ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+    md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+      tokens[idx].attrSet("target", "_blank");
+      tokens[idx].attrSet("rel", "noreferrer");
+      return prevLinkOpen(tokens, idx, options, env, self);
+    };
 
-const renderedChangelog = md.render(cleanChangelog);
+    renderedChangelog.value = md.render(cleanChangelog);
+  })
+  .catch((e) => {
+    console.error("[AboutDialog] markdown-it load failed:", e);
+    renderedChangelog.value = `<pre>${escapeHtmlText(cleanChangelog)}</pre>`;
+  });
 
 const isWhatsNew = computed(() => props.mode === "whatsnew");
 const hasUpdate = computed(() => !!props.updateInfo?.has_update);

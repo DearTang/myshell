@@ -106,6 +106,26 @@ export function callSessionAction(sessionId: string | undefined, action: string)
   sessionActions.get(sessionId)?.get(action)?.();
 }
 
+// ── 终端 cwd 探针注册表（非响应式）──
+// SFTP 面板的「同步终端目录」按钮需要拿同一连接活动终端的远端 cwd。
+// TerminalPanel 在 setup 时注册自己的 probeRemoteCwd；挂载/重连后旧 sid
+// 注销、新 sid 注册，与 terminalRegistry 同一生命周期。
+const cwdProbes = new Map<string, () => Promise<string | null>>();
+
+export function registerCwdProbe(sessionId: string, fn: () => Promise<string | null>): void {
+  cwdProbes.set(sessionId, fn);
+}
+
+export function unregisterCwdProbe(sessionId: string): void {
+  cwdProbes.delete(sessionId);
+}
+
+export function requestTerminalCwd(sessionId: string | undefined): Promise<string | null> {
+  if (!sessionId) return Promise.resolve(null);
+  const fn = cwdProbes.get(sessionId);
+  return fn ? fn() : Promise.resolve(null);
+}
+
 export function getTab(tabId: string): Tab | undefined {
   return sessions.tabs.find((t) => t.id === tabId);
 }
@@ -231,8 +251,41 @@ export async function reconnectOne(tabId: string): Promise<boolean> {
   }
 }
 
+// ── 断线自动重连 ──
+// 只针对本次运行中「曾经连上、随后掉线」的标签；启动恢复出来的 disconnected
+// 标签不会触发（它从未建连，用户点重连才连）。用户手动关闭的标签永久豁免。
+const autoReconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const autoReconnectAttempts = new Map<string, number>();
+const manuallyClosedTabs = new Set<string>();
+const AUTO_RECONNECT_DELAYS = [2000, 5000, 10000];
+
+export function scheduleAutoReconnect(tabId: string): void {
+  const tab = getTab(tabId);
+  if (!tab?.config || manuallyClosedTabs.has(tabId)) return;
+  if (autoReconnectTimers.has(tabId)) return;
+  const attempt = autoReconnectAttempts.get(tabId) ?? 0;
+  if (attempt >= AUTO_RECONNECT_DELAYS.length) return;
+  autoReconnectAttempts.set(tabId, attempt + 1);
+  const timer = setTimeout(() => {
+    autoReconnectTimers.delete(tabId);
+    if (!getTab(tabId) || manuallyClosedTabs.has(tabId)) return;
+    void reconnectOne(tabId).then((ok) => {
+      if (ok) autoReconnectAttempts.delete(tabId);
+      else scheduleAutoReconnect(tabId);
+    });
+  }, AUTO_RECONNECT_DELAYS[attempt]);
+  autoReconnectTimers.set(tabId, timer);
+}
+
+export function cancelAutoReconnect(tabId: string): void {
+  clearTimeout(autoReconnectTimers.get(tabId));
+  autoReconnectTimers.delete(tabId);
+  autoReconnectAttempts.delete(tabId);
+}
+
 /** 重连 + 广播级联：若该 tab 在广播组内，同组掉线成员一并重连。 */
 export async function reconnect(tabId: string): Promise<void> {
+  cancelAutoReconnect(tabId);
   await reconnectOne(tabId);
   if (sessions.broadcastIds.has(tabId)) {
     const downSiblings = sessions.tabs.filter(
@@ -244,6 +297,7 @@ export async function reconnect(tabId: string): Promise<void> {
 
 export async function reconnectAll(): Promise<void> {
   const down = sessions.tabs.filter((t) => t.status === "disconnected" || t.status === "error");
+  down.forEach((t) => cancelAutoReconnect(t.id));
   await Promise.all(down.map((t) => reconnectOne(t.id)));
 }
 
@@ -262,6 +316,10 @@ export async function resetHostKeyAndReconnect(tabId: string): Promise<void> {
 
 /** 关闭 tab：断开会话（幂等）→ 移出广播组 → 移除 tab → 活动页回退。 */
 export async function closeTab(tabId: string): Promise<void> {
+  // 手动关闭 = 用户不想要这个会话了，自动重连必须永久豁免（先于断开注册，
+  // 因为 sshDisconnect 可能同步触发 ssh_closed → disconnected）。
+  manuallyClosedTabs.add(tabId);
+  cancelAutoReconnect(tabId);
   const tab = getTab(tabId);
   if (tab?.sessionId) {
     try {

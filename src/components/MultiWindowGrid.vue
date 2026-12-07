@@ -16,6 +16,7 @@ import {
   reconnect,
   clearReconnectSnapshot,
   exitMultiWindow,
+  scheduleAutoReconnect,
 } from "@/store/sessions";
 import { connectionsStore } from "@/store/connections";
 import { ui } from "@/store/ui";
@@ -88,10 +89,11 @@ function fontOverride(tab: Tab): string | undefined {
   return connectionsStore.connections.find((cn) => cn.id === (tab.connectionId || ""))?.terminal_font;
 }
 
-// 旧 onDisconnected：把对应 tab 置为掉线态。
+// 旧 onDisconnected：把对应 tab 置为掉线态，并排入自动重连。
 function onDisconnected(tabId: string): void {
   const t = sessions.tabs.find((x) => x.id === tabId);
   if (t) t.status = "disconnected";
+  scheduleAutoReconnect(tabId);
 }
 
 // 旧 onRemoveWindow：仅从 multiWindowIds 移除；剩余 ≤1 时自动退出多窗口

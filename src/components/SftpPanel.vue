@@ -4,6 +4,7 @@
      让用户跨连接类型复用肌肉记忆。 -->
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { sessions, requestTerminalCwd } from "@/store/sessions";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ftpCancelTransfer,
@@ -55,6 +56,9 @@ const props = withDefaults(
     fullHeight?: boolean;
     /** Connection status from the parent tab — drives the reconnect overlay. */
     status?: Tab["status"];
+    /** ConnectionConfig.id of the parent tab. Used to find the matching
+     *  terminal tab whose cwd the toolbar's "sync directory" button reads. */
+    connectionId?: string;
   }>(),
   { fullHeight: false },
 );
@@ -507,6 +511,40 @@ const remaining = computed(() => {
   const sp = speed.value;
   return sp > 0 && t !== null && t.bytesTotal > 0 ? (t.bytesTotal - t.bytesDone) / sp : Infinity;
 });
+
+// ── 同步终端目录 ──
+const syncBusy = ref(false);
+
+/** 同一 connectionId 下正在连接的活动终端；没有就不显示同步入口。 */
+const linkedTerminalSessionId = computed(() => {
+  if (props.source !== "ssh" || !props.connectionId) return undefined;
+  return sessions.tabs.find(
+    (t) =>
+      t.connectionId === props.connectionId &&
+      t.type === "terminal" &&
+      t.status === "connected" &&
+      !!t.sessionId,
+  )?.sessionId;
+});
+
+/** 读取同一连接活动终端的远端 cwd 并跳转。探针由 TerminalPanel 注册，
+ *  复用拖拽上传的哨兵通道（3s 超时）；只在用户点按钮时触发，避免在用户
+ *  正输入命令时往 PTY 插一条查询。 */
+async function syncWithTerminal(): Promise<void> {
+  const sid = linkedTerminalSessionId.value;
+  if (!sid || syncBusy.value) return;
+  syncBusy.value = true;
+  try {
+    const path = await requestTerminalCwd(sid);
+    if (!path) {
+      toast("未能读取终端当前目录（终端可能正忙，或 shell 不支持 $PWD）", { type: "warning" });
+      return;
+    }
+    navigateTo(path);
+  } finally {
+    syncBusy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -535,6 +573,16 @@ const remaining = computed(() => {
         title="上级目录" class="nav-btn" label="上级目录" size="14" name="Top" @click="goUp" />
       <MyIconButton
         title="刷新" class="nav-btn" label="刷新" size="14" name="RefreshRight" @click="loadDir(currentPath)" />
+      <MyIconButton
+        v-if="linkedTerminalSessionId"
+        title="跳转到同一连接终端的当前目录"
+        class="nav-btn"
+        label="同步终端目录"
+        size="14"
+        name="Aim"
+        :disabled="syncBusy"
+        @click="syncWithTerminal"
+      />
       <div class="toolbar-sep" />
       <MyIconButton
         title="新建文件夹"

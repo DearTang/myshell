@@ -868,7 +868,17 @@ export async function ftpCancelTransfer(requestId: string): Promise<void> {
 
 export interface SshOutputPayload {
   sessionId: string;
-  data: number[];
+  /** Base64 编码的原始字节。JSON 数字数组会把每个字节展开成一个数字
+   *  token，体积膨胀 3–4 倍且序列化开销占输出路径的绝大多数。 */
+  dataB64: string;
+}
+
+/** 解码后端输出的原始字节（中文 / ANSI / 任意二进制都保持逐字节一致）。 */
+export function decodeBase64Bytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
 }
 
 /**
@@ -882,7 +892,7 @@ export function onSshOutput(
 ): Promise<UnlistenFn> {
   return listen<SshOutputPayload>("ssh_output", (event) => {
     if (event.payload.sessionId === sessionId) {
-      handler(new Uint8Array(event.payload.data));
+      handler(decodeBase64Bytes(event.payload.dataB64));
     }
   });
 }
@@ -1395,7 +1405,7 @@ export function onZmodemRaw(
 ): Promise<UnlistenFn> {
   return listen<SshOutputPayload>("zmodem_raw", (event) => {
     if (event.payload.sessionId === sessionId) {
-      handler(new Uint8Array(event.payload.data));
+      handler(decodeBase64Bytes(event.payload.dataB64));
     }
   });
 }

@@ -6,7 +6,7 @@
      面板挂载关系与旧 App.tsx 一致：所有 tab 的面板绝对定位堆叠（visibility
      切换），保住 xterm 容器真实尺寸。 -->
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, ref, watch } from "vue";
 import { MyButton, MyIcon } from "myui";
 import { ackWhatsnew, getAppVersion, getWhatsnewAck, openExternalUrl } from "./api";
 import {
@@ -15,7 +15,7 @@ import {
   reportVersion,
   setStatsConsent,
 } from "./lib/usageStats";
-import { ui, closeConnectionDialog, connectionDialog, applyUiAppearance, persistUi } from "@/store/ui";
+import { ui, closeConnectionDialog, connectionDialog, applyUiAppearance, openConnectionDialog, persistUi } from "@/store/ui";
 import { reloadConnections, connectionsStore } from "@/store/connections";
 import {
   sessions,
@@ -29,7 +29,9 @@ import {
   unregisterTerminal,
   getBroadcastTargets,
   callSessionAction,
+  scheduleAutoReconnect,
 } from "@/store/sessions";
+import { installSessionPersistence, restoreSessionTabs } from "@/store/sessionRestore";
 import { refreshVaultStatus, vault } from "@/composables/useVault";
 import { startMcpBridge } from "@/composables/useMcpBridge";
 import {
@@ -42,33 +44,97 @@ import { rendererBackend } from "@/composables/useRendererPref";
 import AppTopBar from "@/components/AppTopBar.vue";
 import AppSidebar from "@/components/AppSidebar.vue";
 import WindowControls from "@/components/WindowControls.vue";
-import TerminalPanel from "@/components/TerminalPanel.vue";
 import MonitorPanel from "@/components/MonitorPanel.vue";
-import SftpPanel from "@/components/SftpPanel.vue";
-import MultiWindowGrid from "@/components/MultiWindowGrid.vue";
 import ServerInfoPanel from "@/components/ServerInfoPanel.vue";
 import CommandBar from "@/components/CommandBar.vue";
-import AiPanel from "@/components/AiPanel.vue";
 import MasterPasswordGate from "@/components/MasterPasswordGate.vue";
-import ConnectionDialog from "@/components/ConnectionDialog.vue";
-import SettingsDrawer from "@/components/SettingsDrawer.vue";
-import QuickCommandsPanel from "@/components/QuickCommandsPanel.vue";
-import AboutDialog from "@/components/AboutDialog.vue";
-import FeedbackDialog from "@/components/FeedbackDialog.vue";
-import RecycleDialog from "@/components/RecycleDialog.vue";
-import StatsConsentDialog from "@/components/StatsConsentDialog.vue";
 import BroadcastDupDialog from "@/components/BroadcastDupDialog.vue";
 import McpConfirmDialog from "@/components/McpConfirmDialog.vue";
-import MultiWindowPicker from "@/components/MultiWindowPicker.vue";
 import UpdateNotification from "@/components/UpdateNotification.vue";
+import CommandPalette from "@/components/CommandPalette.vue";
+
 import { appearance, applySolidity } from "@/store/appearance";
 import { installFontSizeShortcuts } from "@/composables/useFontSizeShortcuts";
+import { installGlobalShortcuts, shortcutBindings } from "@/store/shortcuts";
 import type { Tab } from "./api";
+
+// 非首屏重组件按需加载；安全确认仍同步挂载，避免分包请求延迟确认门。
+const PanelLoading = defineComponent({
+  setup() {
+    return () => h(
+      "div",
+      {
+        class: "panel-loading",
+        role: "status",
+        "aria-live": "polite",
+        style: {
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          height: "100%",
+          minHeight: "120px",
+          padding: "24px",
+          color: "var(--text-muted)",
+          fontSize: "var(--fs-sm)",
+        },
+      },
+      "正在加载…",
+    );
+  },
+});
+
+const TerminalPanel = defineAsyncComponent({
+  loader: () => import("@/components/TerminalPanel.vue"),
+  loadingComponent: PanelLoading,
+  delay: 200,
+  timeout: 30_000,
+});
+const SftpPanel = defineAsyncComponent({
+  loader: () => import("@/components/SftpPanel.vue"),
+  loadingComponent: PanelLoading,
+  delay: 200,
+  timeout: 30_000,
+});
+const MultiWindowGrid = defineAsyncComponent({
+  loader: () => import("@/components/MultiWindowGrid.vue"),
+  loadingComponent: PanelLoading,
+  delay: 200,
+  timeout: 30_000,
+});
+const AiPanel = defineAsyncComponent({
+  loader: () => import("@/components/AiPanel.vue"),
+  delay: 200,
+  timeout: 30_000,
+});
+const ConnectionDialog = defineAsyncComponent(() => import("@/components/ConnectionDialog.vue"));
+const SettingsDrawer = defineAsyncComponent({
+  loader: () => import("@/components/SettingsDrawer.vue"),
+  loadingComponent: PanelLoading,
+  delay: 200,
+  timeout: 30_000,
+});
+const QuickCommandsPanel = defineAsyncComponent(() => import("@/components/QuickCommandsPanel.vue"));
+const AboutDialog = defineAsyncComponent(() => import("@/components/AboutDialog.vue"));
+const FeedbackDialog = defineAsyncComponent(() => import("@/components/FeedbackDialog.vue"));
+const RecycleDialog = defineAsyncComponent(() => import("@/components/RecycleDialog.vue"));
+const StatsConsentDialog = defineAsyncComponent(() => import("@/components/StatsConsentDialog.vue"));
+const MultiWindowPicker = defineAsyncComponent(() => import("@/components/MultiWindowPicker.vue"));
 
 defineOptions({ name: "AppShell" });
 
 let stopMcpBridge: (() => void) | null = null;
 let uninstallFontShortcuts: (() => void) | null = null;
+let uninstallGlobalShortcuts: (() => void) | null = null;
+
+/** 命令面板开关（Ctrl+Shift+P）。 */
+const paletteOpen = ref(false);
+
+interface PaletteCommand {
+  id: string;
+  label: string;
+  hint?: string;
+  run: () => void;
+}
 
 const activeTab = computed<Tab | undefined>(() => sessions.tabs.find((t) => t.id === sessions.activeTabId));
 const hasTabs = computed(() => sessions.tabs.length > 0);
@@ -81,18 +147,89 @@ function toggleMonitor(): void {
   monitorOpen.value = !monitorOpen.value;
 }
 
+function activateRelativeTab(delta: number): void {
+  const tabs = sessions.tabs;
+  if (tabs.length < 2) return;
+  const idx = tabs.findIndex((t) => t.id === sessions.activeTabId);
+  const next = (idx + delta + tabs.length) % tabs.length;
+  setActiveTab(tabs[next].id);
+}
+
+/** 命令面板条目：壳层能做的、不带参数的常规动作。业务动作（连接编辑等）
+ *  仍由各自组件负责，这里只调它们已经暴露的入口。 */
+const paletteCommands = computed<PaletteCommand[]>(() => {
+  const hint = (id: string): string | undefined => shortcutBindings[id] || undefined;
+  return [
+    { id: "new-connection", label: "新建连接", hint: hint("new-connection"), run: () => openConnectionDialog() },
+    { id: "settings", label: "打开设置", hint: hint("settings"), run: () => { ui.showSettings = true; } },
+    {
+      id: "toggle-ai",
+      label: ui.showAiPanel ? "隐藏 AI 助手" : "显示 AI 助手",
+      hint: hint("toggle-ai"),
+      run: () => { ui.showAiPanel = !ui.showAiPanel; persistUi(); },
+    },
+    {
+      id: "toggle-monitor",
+      label: monitorOpen.value ? "隐藏监控面板" : "显示监控面板",
+      hint: hint("toggle-monitor"),
+      run: () => toggleMonitor(),
+    },
+    {
+      id: "toggle-sidebar",
+      label: ui.sidebarCollapsed ? "显示侧栏" : "隐藏侧栏",
+      hint: hint("toggle-sidebar"),
+      run: () => { ui.sidebarCollapsed = !ui.sidebarCollapsed; persistUi(); },
+    },
+    { id: "next-tab", label: "下一个标签", hint: hint("next-tab"), run: () => activateRelativeTab(1) },
+    { id: "prev-tab", label: "上一个标签", hint: hint("prev-tab"), run: () => activateRelativeTab(-1) },
+    {
+      id: "close-tab",
+      label: "关闭当前标签",
+      hint: hint("close-tab"),
+      run: () => { if (sessions.activeTabId) void closeTabAction(sessions.activeTabId); },
+    },
+    {
+      id: "reconnect-tab",
+      label: "重连当前标签",
+      hint: hint("reconnect-tab"),
+      run: () => { if (sessions.activeTabId) void reconnectTab(sessions.activeTabId); },
+    },
+    { id: "quick-commands", label: "快捷命令", run: () => { ui.showQuickCommands = true; } },
+    { id: "multi-window", label: "多窗口模式", run: () => { ui.showMultiWindowPicker = true; } },
+    { id: "feedback", label: "反馈与建议", run: () => { ui.showFeedback = true; } },
+    { id: "about", label: "关于 / 更新日志", run: () => { ui.about = { open: true, mode: "about" }; } },
+  ];
+});
+
 // ── 保险库就绪后的启动序列（版本/更新/统计/MCP 桥/连接列表） ──
 async function onVaultReady(): Promise<void> {
   vault.value = "checking";
   await refreshVaultStatus();
 }
 
+// 标签增删 / 顺序 / 活动页变化落盘，供下次启动恢复标签壳。
+installSessionPersistence();
+
 onMounted(async () => {
   uninstallFontShortcuts = installFontSizeShortcuts();
+  uninstallGlobalShortcuts = installGlobalShortcuts({
+    "command-palette": () => { paletteOpen.value = true; },
+    "new-connection": () => openConnectionDialog(),
+    settings: () => { ui.showSettings = true; },
+    "toggle-ai": () => { ui.showAiPanel = !ui.showAiPanel; persistUi(); },
+    "toggle-monitor": () => toggleMonitor(),
+    "toggle-sidebar": () => { ui.sidebarCollapsed = !ui.sidebarCollapsed; persistUi(); },
+    "next-tab": () => activateRelativeTab(1),
+    "prev-tab": () => activateRelativeTab(-1),
+    "close-tab": () => { if (sessions.activeTabId) void closeTabAction(sessions.activeTabId); },
+    "reconnect-tab": () => { if (sessions.activeTabId) void reconnectTab(sessions.activeTabId); },
+  });
   await refreshVaultStatus();
 });
 
 onUnmounted(() => {
+  uninstallGlobalShortcuts?.();
+  uninstallGlobalShortcuts = null;
   uninstallFontShortcuts?.();
   uninstallFontShortcuts = null;
   stopMcpBridge?.();
@@ -118,7 +255,9 @@ watch(
   vault,
   (state) => {
     if (state !== "ready") return;
-    void reloadConnections();
+    // 连接列表是恢复标签的前提：恢复只拿得到 connectionId，config 必须从
+    // 最新列表里取（连接被删就跳过）。
+    void reloadConnections().then(() => restoreSessionTabs());
     void getAppVersion()
       .then(async (v) => {
         ui.appVersion = v;
@@ -193,6 +332,14 @@ function onStatsDecline(): void {
 function onAiWidthChange(w: number): void {
   ui.aiPanelWidth = w;
   localStorage.setItem("myshell.aiPanelWidth", String(w));
+}
+
+/** 掉线：先把标签翻成 disconnected（错误页 / 断连浮层据此渲染），
+ *  再交给自动重连调度（2s / 5s / 10s，最多三次；手动关闭的标签不排）。 */
+function onTabDisconnected(tabId: string): void {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (tab) tab.status = "disconnected";
+  scheduleAutoReconnect(tabId);
 }
 
 // ── 壳层底部行（命令栏 + 服务器状态栏）──
@@ -350,6 +497,21 @@ function onOpenQuickCommandsManage(cid?: string): void {
               </div>
             </div>
 
+            <!-- 恢复的标签：只恢复了壳，连接尚未建立（启动时不批量拨号） -->
+            <div v-else-if="tab.status === 'disconnected' && !tab.sessionId" class="error-state">
+              <div class="error-icon" aria-hidden="true">
+                <MyIcon :size="30" name="Connection" />
+              </div>
+              <div class="error-title">会话已恢复</div>
+              <div class="error-message">
+                标签来自上次退出时的会话快照，连接尚未建立。
+              </div>
+              <div class="error-actions">
+                <MyButton variant="secondary" @click="closeTabAction(tab.id)">关闭</MyButton>
+                <MyButton variant="primary" @click="reconnectTab(tab.id)">重新连接</MyButton>
+              </div>
+            </div>
+
             <!-- 连接中态 -->
             <div v-else-if="!tab.sessionId" class="connecting-state" role="status" aria-live="polite">
               <div class="connecting-icon" aria-hidden="true">
@@ -366,8 +528,9 @@ function onOpenQuickCommandsManage(cid?: string): void {
                 :source="tab.type === 'ftp' ? 'ftp' : 'ssh'"
                 full-height
                 :status="tab.status"
+                :connection-id="tab.connectionId ?? ''"
                 @reconnect="reconnectTab(tab.id)"
-                @disconnected="tab.status = 'disconnected'"
+                @disconnected="onTabDisconnected(tab.id)"
               />
             </template>
 
@@ -391,7 +554,7 @@ function onOpenQuickCommandsManage(cid?: string): void {
               @terminal-gone="unregisterTerminal"
               @reconnect="reconnectTab(tab.id)"
               @snapshot-consumed="clearReconnectSnapshot(tab.id)"
-              @disconnected="tab.status = 'disconnected'"
+              @disconnected="onTabDisconnected(tab.id)"
               @open-quick-commands-manage="onOpenQuickCommandsManage"
             />
           </div>
@@ -500,6 +663,8 @@ function onOpenQuickCommandsManage(cid?: string): void {
       }
     "
   />
+
+  <CommandPalette :open="paletteOpen" :commands="paletteCommands" @close="paletteOpen = false" />
 </template>
 
 <style scoped>

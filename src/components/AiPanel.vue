@@ -8,7 +8,8 @@ import { MyButton, MyIcon, MyIconButton, MyPopover, MyTextArea, isImeKeyEvent } 
 import { computed, onUnmounted, ref, watch } from "vue";
 import type { Terminal } from "@xterm/xterm";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import MarkdownIt from "markdown-it";
+import type MarkdownIt from "markdown-it";
+import { escapeHtmlText, loadMarkdownIt } from "@/utils/markdown";
 import {
   aiChat,
   aiInspectHealthLocal,
@@ -99,30 +100,42 @@ function capRecentOutput(s: string): string {
 // 安全语义（保留旧版）：html:false —— 模型输出里的原始 HTML 一律转义为纯文本，
 // 不进入 DOM；markdown-it 内置 validateLink 亦会拦截 javascript:/vbscript: 等危险
 // 协议链接（旧版 react-markdown 的 defaultUrlTransform 同样拦截）。因此 v-html 是安全的。
-const md = new MarkdownIt({ html: false, linkify: true, breaks: false, typographer: false });
+// 首屏不解析 markdown-it：动态 chunk 到达前用纯文本占位，mdReady 翻转后
+// v-html 自动重算（mdHtml 读取 mdReady 建立响应式依赖）。
+let md: MarkdownIt | null = null;
+const mdReady = ref(false);
 
-// 旧版 quirk（保留）：react-markdown 里只有带 language-xxx 的围栏代码块才走"块级代码"
-// 分支；无语言标注的围栏/缩进代码块会退化为内联 code 样式。这里用空 info 判定复现。
-function renderInlineCode(content: string): string {
-  return `<code class="ai-code-inline">${md.utils.escapeHtml(content)}</code>`;
-}
+void loadMarkdownIt()
+  .then((MarkdownItCtor) => {
+    const inst = new MarkdownItCtor({ html: false, linkify: true, breaks: false, typographer: false });
 
-md.renderer.rules.code_block = (tokens, idx) => renderInlineCode(tokens[idx].content);
+    // 旧版 quirk（保留）：react-markdown 里只有带 language-xxx 的围栏代码块才走"块级代码"
+    // 分支；无语言标注的围栏/缩进代码块会退化为内联 code 样式。这里用空 info 判定复现。
+    function renderInlineCode(content: string): string {
+      return `<code class="ai-code-inline">${inst.utils.escapeHtml(content)}</code>`;
+    }
 
-md.renderer.rules.fence = (tokens, idx, _options, env) => {
-  const token = tokens[idx];
-  const info = token.info.trim();
-  if (!info) return renderInlineCode(token.content);
-  // 旧版仅给带语言标注的块渲染"插入终端 / 复制"操作按钮
-  const pasteBtn = env.canPaste
-    ? `<button type="button" class="ai-code-btn" data-action="paste" title="把命令插入当前终端（需自行按回车执行）">插入终端</button>`
-    : "";
-  return (
-    `<div class="ai-code-block"><div class="ai-code-actions">${pasteBtn}` +
-    `<button type="button" class="ai-code-btn" data-action="copy">复制</button></div>` +
-    `<pre class="ai-code-pre"><code>${md.utils.escapeHtml(token.content)}</code></pre></div>`
-  );
-};
+    inst.renderer.rules.code_block = (tokens, idx) => renderInlineCode(tokens[idx].content);
+
+    inst.renderer.rules.fence = (tokens, idx, _options, env) => {
+      const token = tokens[idx];
+      const info = token.info.trim();
+      if (!info) return renderInlineCode(token.content);
+      // 旧版仅给带语言标注的块渲染"插入终端 / 复制"操作按钮
+      const pasteBtn = env.canPaste
+        ? `<button type="button" class="ai-code-btn" data-action="paste" title="把命令插入当前终端（需自行按回车执行）">插入终端</button>`
+        : "";
+      return (
+        `<div class="ai-code-block"><div class="ai-code-actions">${pasteBtn}` +
+        `<button type="button" class="ai-code-btn" data-action="copy">复制</button></div>` +
+        `<pre class="ai-code-pre"><code>${inst.utils.escapeHtml(token.content)}</code></pre></div>`
+      );
+    };
+
+    md = inst;
+    mdReady.value = true;
+  })
+  .catch((e) => console.error("[AiPanel] markdown-it load failed:", e));
 
 // ── 多模型状态（选择器只展示已启用的供应商） ──
 const aiModels = ref<AiModel[]>([]);
@@ -422,6 +435,11 @@ function toggleSelExpand(id: string): void {
 }
 
 function mdHtml(content: string): string {
+  if (!md) {
+    // 读取 mdReady 以建立响应式依赖：chunk 到位后 v-html 自动重算。
+    void mdReady.value;
+    return `<p>${escapeHtmlText(content)}</p>`;
+  }
   // canPaste 参与渲染依赖收集：终端挂载/切换后重渲染，代码块按钮随 canPaste 增减
   // （与旧版 MessageBubble 每次渲染读取 canPaste 一致）。
   return md.render(content, { canPaste: !!activeTerm.value });

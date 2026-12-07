@@ -22,6 +22,7 @@ import { sessions, connect, reconnectOne, getTab, getTerminal } from "../store/s
 import { showMcpConfirm, ui } from "../store/ui";
 import { captureTerminalToDataUrl } from "../utils/screenshot";
 import { stripFromAnsiPosition } from "../utils/ansi";
+import { execHardTimeoutOutcome, execWatchdogOutcome } from "./mcpExecTimeout";
 
 interface McpGuiCommand {
   action: string;
@@ -520,8 +521,45 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         flushTaskOutput?.();
         settled = true;
         stopOutput?.();
-        mcpExecLocks.delete(processKey);
-        if (taskId) mcpExecTasks.delete(taskId);
+        // 超时不是结束：命令可能仍占着这个终端。锁和取消句柄都留着，下一条
+        // ssh_exec 会被明确拒绝（busy），而不是把第二条命令送进仍在跑第一条
+        // 的 shell；之后由用户或调用方 `ssh_cancel` 发 Ctrl+C 才解锁。
+        const execStatus = result.status ?? (result.ok ? "succeeded" : "failed");
+        const stillOwnsTerminal =
+          commandSent &&
+          (execStatus === "timed_out" ||
+            result.completed === false ||
+            (execStatus === "failed" && result.possible_remote_still_running === true));
+        if (!stillOwnsTerminal) {
+          mcpExecLocks.delete(processKey);
+          if (taskId) mcpExecTasks.delete(taskId);
+        } else if (taskId) {
+          mcpExecTasks.set(taskId, {
+            connectionId: connection_id,
+            cancel: () => {
+              const sessionId = taskSessionId;
+              mcpExecTasks.delete(taskId);
+              mcpExecLocks.delete(processKey);
+              if (!sessionId) return;
+              void sshSend(sessionId, "\x03")
+                .then(() => {
+                  updateTask({
+                    status: "cancelled",
+                    phase: "cancelled",
+                    error: "命令超时后已发送 Ctrl+C（ssh_cancel）",
+                  });
+                })
+                .catch((e) => {
+                  updateTask({
+                    status: "failed",
+                    phase: "failed",
+                    error: `取消发送失败，远端进程可能仍在运行: ${e}`,
+                    possible_remote_still_running: true,
+                  });
+                });
+            },
+          });
+        }
         const payload: Record<string, unknown> = {
           ...result,
           command_sent: commandSent,
@@ -598,14 +636,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       watchdog = setTimeout(() => {
         finishExec({
           ok: false,
-          status: commandSent ? "timed_out" : "failed",
-          phase: commandSent ? "timed_out" : "failed",
-          possible_remote_still_running: commandSent,
-          error:
-            `命令在本机 GUI 侧未能在 ${Math.round((timeoutMs + 9_000) / 1000)} 秒内完成` +
-            `（可能原因：确认弹窗未处理、会话重连失败或终端长时间无输出）。` +
-            `命令是否已执行：${commandSent ? "已发送到远端，可能仍在运行" : "尚未发送"}。` +
-            "请重试，或改用 nohup 后台执行 + 轮询日志。",
+          ...execWatchdogOutcome(Math.round((timeoutMs + 9_000) / 1000), commandSent),
         });
       }, timeoutMs + 9_000);
 
@@ -931,12 +962,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             // later cancel_task can target it without racing an automatic Ctrl-C.
             finishExec({
               ok: false,
-              status: "timed_out",
-              phase: "timed_out",
-              possible_remote_still_running: commandSent,
-              error:
-                `命令超时（${event.payload.timeout || 30}秒未完成）。未自动中断；` +
-                "远端进程可能仍在运行，如需终止请显式调用 cancel_task，或用 nohup 后台执行并轮询日志。",
+              ...execHardTimeoutOutcome(Math.round(timeoutMs / 1000), commandSent),
               completed: false,
               exit_code: null,
               stdout: outputBuf,

@@ -25,6 +25,7 @@ import {
 } from "@/utils/importers";
 import { ui } from "@/store/ui";
 import { reloadConnections } from "@/store/connections";
+import { isRestoreEnabled, setRestoreEnabled } from "@/store/sessionRestore";
 
 defineOptions({ name: "DataSection" });
 
@@ -35,6 +36,14 @@ const emit = defineEmits<{
 }>();
 
 const MIN_LEN = 6;
+
+// ── 会话恢复 ──
+const restoreEnabled = ref(isRestoreEnabled());
+
+function onRestoreToggle(v: unknown): void {
+  restoreEnabled.value = Boolean(v);
+  setRestoreEnabled(restoreEnabled.value);
+}
 
 // ── 导入导出 ──
 const exportBusy = ref(false);
@@ -288,6 +297,23 @@ async function handleRollback(version: string): Promise<void> {
 </script>
 
 <template>
+  <!-- 会话恢复 -->
+  <section class="settings-block">
+    <h2 class="block-title">会话</h2>
+    <div class="field-row">
+      <span class="field-label">启动恢复</span>
+      <div class="field-control">
+        <MyCheckbox
+          :model-value="restoreEnabled"
+          label="启动时恢复上次打开的标签"
+          @update:model-value="onRestoreToggle"
+        />
+        <span class="field-hint">只恢复标签壳，不自动连接服务器；点标签上的「重新连接」才建立会话。</span>
+      </div>
+    </div>
+    <p class="block-hint">最多保留 20 个标签。关闭后不再写入快照，下次启动从空白工作区开始。</p>
+  </section>
+
   <!-- 导入导出 -->
   <section class="settings-block">
     <h2 class="block-title">配置导入导出</h2>

@@ -154,6 +154,23 @@ watch(
   () => void nextTick(recomputeTabsOverflow),
 );
 
+// 切到被滚出视口的标签时，把它滚回可见区（只动标签条自身，不触发页面滚动）。
+watch(
+  () => sessions.activeTabId,
+  () => {
+    void nextTick(() => {
+      const wrap = tabsScrollRef.value;
+      if (!wrap) return;
+      const active = wrap.querySelector<HTMLElement>(".tab-item.is-active");
+      if (!active) return;
+      const left = active.offsetLeft;
+      const right = left + active.offsetWidth;
+      if (left < wrap.scrollLeft) wrap.scrollLeft = left;
+      else if (right > wrap.scrollLeft + wrap.clientWidth) wrap.scrollLeft = right - wrap.clientWidth;
+    });
+  },
+);
+
 onMounted(() => {
   tabsRo = new ResizeObserver(() => recomputeTabsOverflow());
   if (tabsScrollRef.value) tabsRo.observe(tabsScrollRef.value);
@@ -299,17 +316,17 @@ function openQuickCommands(): void {
           />
         </div>
 
-        <!-- 溢出收纳：标签条放不下（有标签被裁）时出现，点击打开同一个
-             「当前会话」面板查看/切换/关闭全部标签。 -->
-        <button
-          v-if="tabsOverflow"
-          class="tabs-overflow"
-          title="更多标签页…"
-          @click="toggleSessionsPanel"
-        >
-          …
-        </button>
       </div>
+      <!-- 溢出收纳：标签条放不下时出现（固定在条尾，不随标签滚动），
+           点击打开同一个「当前会话」面板查看/切换/关闭全部标签。 -->
+      <button
+        v-if="tabsOverflow"
+        class="tabs-overflow"
+        title="更多标签页…"
+        @click="toggleSessionsPanel"
+      >
+        …
+      </button>
     </div>
 
     <!-- 右：壳层动作钮。「当前会话」触发钮从标签条移到这一组的最左：
@@ -469,9 +486,16 @@ function openQuickCommands(): void {
   flex: 1;
   min-width: 0;
   height: 100%;
-  /* 浏览器式：标签等分收缩塞满条宽，不出现横向滚动条（用户指定）。
-     极端多标签时每个压到 min-width 出省略号，悬停 title 看全。 */
-  overflow: hidden;
+  /* 固定宽度 + 横向滚动：标签永远保持可读宽度（160px），不再压到 3 个
+     字符；溢出的标签滚出视口，滚动条隐藏，活动标签由脚本滚回可见区。
+     全量列表仍由条尾的 … 钮提供。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.tabs-scroll::-webkit-scrollbar {
+  display: none;
 }
 .tab-item {
   position: relative;
@@ -490,15 +514,10 @@ function openQuickCommands(): void {
      —— 折中：primary 基色 + 非活动态 0.72 不透明度，活动态回到 1。 */
   opacity: 0.72;
   white-space: nowrap;
-  /* 浏览器式等分收缩（用户指定，替代 2026-11-12 的「不收缩+滚动」方案）：
-     flex:1 1 0 让所有标签均分条宽；max-width 14em 保证标签少时不单个
-     占满整条；min-width 6em 保证「图标 + 3-4 个字」可读。
-     阶段 269 删掉独立状态点后，标签右侧不再需要那 ~13px（状态点 + gap），
-     min/max 各回收 1em，同样条宽能多显示 1-2 个标签；
-     再多放不下就裁切，由条尾 … 溢出钮收纳。 */
-  flex: 1 1 0;
-  max-width: 14em;
-  min-width: 6em;
+  /* 固定宽度：多标签时保持「图标 + 约 8 个汉字」的可读宽度，溢出交给
+     横向滚动，不再把每个标签压到 3 个字符。 */
+  flex: 0 0 160px;
+  width: 160px;
   transition:
     background var(--duration-fast) var(--ease-in-out),
     opacity var(--duration-fast) var(--ease-in-out);

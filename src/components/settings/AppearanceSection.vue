@@ -1,6 +1,6 @@
 <!-- 外观 — 界面（深浅/主题色/字号/实心度/动效）/ 终端配色 / 背景（四模式）/ 终端字体 / 终端渲染 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { ThemeMode } from "@/utils/theme";
 import { open } from "@tauri-apps/plugin-dialog";
 import { MyButton, MyIcon, MyIconButton, MySegmented, MySlider, MyToggle } from "myui";
@@ -21,11 +21,23 @@ import {
   setThemeChoice,
   setUiFontPx,
   setMotionEnabled,
+  setTerminalScrollback,
   UI_FONT_PX_MIN,
   UI_FONT_PX_MAX,
   UI_FONT_PX_DEFAULT,
+  TERMINAL_SCROLLBACK_MIN,
+  TERMINAL_SCROLLBACK_MAX,
+  TERMINAL_SCROLLBACK_DEFAULT,
 } from "@/store/ui";
 import { primaryFont, setPrimaryFont } from "@/composables/useTerminalFont";
+import {
+  SHORTCUT_ACTIONS,
+  formatComboFromEvent,
+  resetAllShortcuts,
+  setShortcut,
+  setShortcutRecording,
+  shortcutBindings,
+} from "@/store/shortcuts";
 import {
   rendererBackend,
   setRendererBackend,
@@ -373,6 +385,11 @@ function onGpuToggle(v: string | number | boolean): void {
   void setGpuDisabled(Boolean(v));
 }
 
+/** MySlider 的 update 值可能是 number[]（范围滑杆），终端回滚是单值。 */
+function onScrollbackChange(v: number | number[]): void {
+  setTerminalScrollback(Array.isArray(v) ? (v[0] ?? TERMINAL_SCROLLBACK_DEFAULT) : v);
+}
+
 const RENDERER_OPTIONS: { id: RendererBackend; label: string; desc: string }[] = [
   { id: "auto", label: "自动（推荐）", desc: "WebGL（终端背景透明，需 GPU 合成；不可用时自动回退 Canvas）" },
   { id: "canvas", label: "Canvas", desc: "最稳定，光标/选区直接画在画布上" },
@@ -398,6 +415,45 @@ function onRendererChange(v: string | number | boolean): void {
   if (!RENDERER_OPTIONS.some((o) => o.id === v)) return;
   setRendererBackend(v as RendererBackend);
 }
+
+// ── 快捷键录制 ──
+const recordingShortcutId = ref<string | null>(null);
+function startShortcutRecording(id: string): void {
+  recordingShortcutId.value = id;
+  setShortcutRecording(true);
+}
+
+function stopShortcutRecording(): void {
+  if (recordingShortcutId.value === null) return;
+  recordingShortcutId.value = null;
+  setShortcutRecording(false);
+}
+
+function onShortcutKey(event: KeyboardEvent): void {
+  const id = recordingShortcutId.value;
+  if (!id) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === "Escape") {
+    stopShortcutRecording();
+    return;
+  }
+  if (event.key === "Backspace" || event.key === "Delete") {
+    setShortcut(id, "");
+    stopShortcutRecording();
+    return;
+  }
+  const combo = formatComboFromEvent(event);
+  if (!combo) return;
+  setShortcut(id, combo);
+  stopShortcutRecording();
+}
+
+onUnmounted(() => {
+  // 设置页在录制中被卸载时必须解除全局监听的挂起，否则整个应用的快捷键
+  // 会永久失效（录制标志没人复位）。
+  setShortcutRecording(false);
+});
 </script>
 
 <template>
@@ -726,6 +782,29 @@ function onRendererChange(v: string | number | boolean): void {
   <section class="settings-block">
     <h2 class="block-title">终端渲染</h2>
     <div class="field-row">
+      <span class="field-label">回滚缓冲</span>
+      <div class="field-control">
+        <div class="slider-slot">
+          <MySlider
+            :model-value="ui.terminalScrollback"
+            :min="TERMINAL_SCROLLBACK_MIN"
+            :max="TERMINAL_SCROLLBACK_MAX"
+            :step="1000"
+            unit="行"
+            aria-label="终端回滚缓冲行数"
+            @update:model-value="onScrollbackChange"
+          />
+        </div>
+        <MyButton variant="ghost-primary" size="small" @click="setTerminalScrollback(TERMINAL_SCROLLBACK_DEFAULT)">
+          复位
+        </MyButton>
+      </div>
+    </div>
+    <p class="block-hint">
+      每个终端保留的历史行数（默认 10000，xterm 原生默认只有 1000）。调大后长日志可以往回翻，代价是每个标签多占内存；已打开的终端立即生效。
+    </p>
+
+    <div class="field-row">
       <span class="field-label">渲染后端</span>
       <div class="field-control">
         <MySegmented
@@ -750,6 +829,33 @@ function onRendererChange(v: string | number | boolean): void {
       </div>
     </div>
     <p class="block-hint">仅影响新打开的终端标签页。</p>
+  </section>
+
+  <!-- 快捷键 -->
+  <section class="settings-block">
+    <h2 class="block-title">快捷键</h2>
+    <div class="shortcut-list">
+      <div v-for="action in SHORTCUT_ACTIONS" :key="action.id" class="shortcut-row">
+        <span class="shortcut-label">{{ action.label }}</span>
+        <button
+          type="button"
+          class="shortcut-key"
+          :class="{ 'is-recording': recordingShortcutId === action.id }"
+          :aria-label="`${action.label} 的快捷键，当前 ${shortcutBindings[action.id] || '未绑定'}`"
+          @click="startShortcutRecording(action.id)"
+          @keydown="onShortcutKey"
+          @blur="stopShortcutRecording"
+        >
+          {{ recordingShortcutId === action.id ? "按下新组合键…" : shortcutBindings[action.id] || "未绑定" }}
+        </button>
+      </div>
+    </div>
+    <div class="shortcut-actions">
+      <MyButton variant="secondary" size="small" @click="resetAllShortcuts()">恢复全部默认</MyButton>
+    </div>
+    <p class="block-hint">
+      点击按键框后按下新组合。Esc 取消录制，Backspace 解除绑定；同一组合只保留给一个动作（重复时会从旧动作上摘除）。
+    </p>
   </section>
 </template>
 
@@ -959,5 +1065,52 @@ function onRendererChange(v: string | number | boolean): void {
 .theme-count {
   font-size: var(--fs-xs);
   color: var(--text-tertiary);
+}
+
+/* ─── 快捷键 ─── */
+.shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 560px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.shortcut-label {
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.shortcut-key {
+  min-width: 180px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-xs);
+  text-align: center;
+  cursor: pointer;
+}
+
+.shortcut-key:hover {
+  border-color: var(--accent-primary);
+}
+
+.shortcut-key.is-recording {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  box-shadow: 0 0 0 2px var(--accent-subtle);
+}
+
+.shortcut-actions {
+  margin-top: 10px;
 }
 </style>
