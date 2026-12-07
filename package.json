@@ -1,7 +1,7 @@
 {
   "name": "myshell",
   "private": true,
-  "version": "2.23.1",
+  "version": "2.24.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,7 +14,8 @@
     "test:ts": "vue-tsc --noEmit",
     "test": "vitest run",
     "test:rust": "cd src-tauri && cargo build",
-    "test:compile": "npm run test:ts && npm run test:rust"
+    "test:compile": "npm run test:ts && npm run test:rust",
+    "bench:terminal": "vitest bench --run --silent=false src/components/terminal-bench.bench.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -27,7 +28,6 @@
     "@xterm/addon-webgl": "^0.18.0",
     "@xterm/xterm": "^5.5.0",
     "fflate": "^0.8.3",
-    "html2canvas": "^1.4.1",
     "markdown-it": "^14.1.0",
     "myui": "git+https://gitee.com/argustang/my-ui.git#v1.50.2",
     "reka-ui": "^2.11.0",
