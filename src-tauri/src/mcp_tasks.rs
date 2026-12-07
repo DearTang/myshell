@@ -476,8 +476,23 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
             map
         }
     };
-    result.insert("stdout".into(), out.stdout.clone().into());
-    result.insert("stderr".into(), out.stderr.clone().into());
+    // GUI 任务带一份前端裁好的 stdout（去命令回显、sentinel 回显、提示符）——那才是
+    // 调用方该看的命令输出；输出文件里是 PTY 原文。以前原文无条件覆盖裁剪版，
+    // 默认通道下 AI 拿到的全是终端噪音。PTY 合流，裁剪版没有独立的 stderr；
+    // `stdout_raw` 标记的是前端来不及裁剪的超时输出，仍按原文处理。
+    let trimmed_stdout = record
+        .result
+        .get("stdout")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .filter(|_| record.result.get("stdout_raw").is_none())
+        .map(str::to_string);
+    let merged = trimmed_stdout.is_some();
+    let trimmed_len = trimmed_stdout.as_ref().map_or(0, |s| s.len() as u64);
+    if !merged {
+        result.insert("stdout".into(), out.stdout.clone().into());
+        result.insert("stderr".into(), out.stderr.clone().into());
+    }
     result.insert("truncated".into(), out.truncated.into());
     result.insert("total_bytes".into(), out.total_bytes.into());
     result.insert("stdout_bytes".into(), out.stdout_bytes.into());
@@ -499,13 +514,23 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
         "possible_remote_still_running".into(),
         record.possible_remote_still_running.into(),
     );
+    let next_cursor = if merged {
+        Value::Null
+    } else {
+        Value::String(out.next_cursor)
+    };
     serde_json::json!({
         "task_id": record.task_id, "kind": record.kind, "connection": record.connection,
         "connection_id": record.connection_id, "session_id": record.session_id, "tab_id": record.tab_id,
         "status": record.status, "phase": record.phase, "result": Value::Object(result),
-        "error": record.error, "next_cursor": out.next_cursor, "stdout": out.stdout, "stderr": out.stderr,
-        "truncated": out.truncated, "total_bytes": out.total_bytes, "stdout_bytes": out.stdout_bytes,
-        "stderr_bytes": out.stderr_bytes, "exit_code": record.result.get("exit_code").cloned().unwrap_or(Value::Null),
+        "error": record.error, "next_cursor": next_cursor,
+        "stdout": trimmed_stdout.clone().unwrap_or(out.stdout),
+        "stderr": if merged { String::new() } else { out.stderr },
+        "truncated": out.truncated, "total_bytes": out.total_bytes,
+        "stdout_bytes": if merged { trimmed_len } else { out.stdout_bytes },
+        "stderr_bytes": if merged { 0 } else { out.stderr_bytes },
+        "streams_merged": merged,
+        "exit_code": record.result.get("exit_code").cloned().unwrap_or(Value::Null),
         "timed_out": record.status == TaskStatus::TimedOut,
         "possible_remote_still_running": record.possible_remote_still_running,
         "cancel_requested": record.cancel_requested,
@@ -767,6 +792,37 @@ mod tests {
         ))
         .unwrap();
         assert!(s.read_output("ssh-3", Some("bad"), 10).is_err());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    /// GUI 通道的终态带一份前端裁好的 stdout（没有命令回显、sentinel 回显和
+    /// 提示符）。status 查询必须给调用方这一份，而不是输出文件里的 PTY 原文。
+    #[test]
+    fn gui_trimmed_stdout_wins_over_the_raw_pty_capture() {
+        let (s, path) = store();
+        let mut record = TaskRecord::new("gui-1".into(), "exec_gui", "prod".into(), "completed");
+        record.status = TaskStatus::Succeeded;
+        record.result = serde_json::json!({
+            "stdout": "hello\n",
+            "exit_code": 0,
+            "executed_in": "gui",
+        });
+        s.put(record.clone()).unwrap();
+        s.append_output("gui-1", false, b"$ echo hello\r\nhello\r\n$ __MYSSHELL_DONE")
+            .unwrap();
+        let out = s.read_output("gui-1", None, 4096).unwrap();
+        let json = json_record(&record, out, "f".into());
+        assert_eq!(json["stdout"], "hello\n");
+        assert_eq!(json["stderr"], "");
+        assert_eq!(json["streams_merged"], true);
+        assert!(json["next_cursor"].is_null());
+
+        // `stdout_raw` 标记的是前端来不及裁剪的超时输出：按原文给。
+        record.result = serde_json::json!({ "stdout": "tail", "stdout_raw": true });
+        let out = s.read_output("gui-1", None, 4096).unwrap();
+        let json = json_record(&record, out, "f".into());
+        assert!(json["stdout"].as_str().unwrap().contains("hello"));
+        assert_eq!(json["streams_merged"], false);
         let _ = fs::remove_dir_all(path);
     }
 }

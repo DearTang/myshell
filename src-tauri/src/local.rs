@@ -45,7 +45,17 @@ pub struct LocalSession {
 #[serde(rename_all = "camelCase")]
 struct LocalOutputPayload {
     session_id: String,
-    data: Vec<u8>,
+    data_b64: String,
+}
+
+impl LocalOutputPayload {
+    fn new(session_id: String, data: Vec<u8>) -> Self {
+        use base64::Engine as _;
+        Self {
+            session_id,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+        }
+    }
 }
 
 /// Per-read chunk size forwarded to the frontend. Bounded so a chatty command
@@ -170,10 +180,7 @@ pub async fn connect(
             match reader.read(&mut buf) {
                 Ok(0) => break, // EOF — shell exited
                 Ok(n) => {
-                    let payload = LocalOutputPayload {
-                        session_id: reader_sid.clone(),
-                        data: buf[..n].to_vec(),
-                    };
+                    let payload = LocalOutputPayload::new(reader_sid.clone(), buf[..n].to_vec());
                     reader_sink.emit("ssh_output", &payload);
                 }
                 Err(e) => {

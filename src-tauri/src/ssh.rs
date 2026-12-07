@@ -333,7 +333,21 @@ impl client::Handler for SshClient {
 #[serde(rename_all = "camelCase")]
 struct SshOutputPayload {
     session_id: String,
-    data: Vec<u8>,
+    /// Base64 instead of a JSON number array: the old `data: Vec<u8>` encoding
+    /// turned every byte into a JSON number token (≈3–4× payload expansion and
+    /// by far the dominant cost of the output path). The frontend decodes
+    /// this back to the exact bytes before handing them to xterm.
+    data_b64: String,
+}
+
+impl SshOutputPayload {
+    fn new(session_id: String, data: Vec<u8>) -> Self {
+        use base64::Engine as _;
+        Self {
+            session_id,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+        }
+    }
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1359,10 +1373,7 @@ async fn channel_reader(
                         if !held.is_empty() {
                             sink.emit(
                                 "ssh_output",
-                                &SshOutputPayload {
-                                    session_id: session_id.clone(),
-                                    data: held,
-                                },
+                                &SshOutputPayload::new(session_id.clone(), held),
                             );
                         }
                     }
@@ -1653,10 +1664,7 @@ async fn channel_reader(
                         if !held.is_empty() {
                             sink.emit(
                                 "ssh_output",
-                                &SshOutputPayload {
-                                    session_id: session_id.clone(),
-                                    data: held,
-                                },
+                                &SshOutputPayload::new(session_id.clone(), held),
                             );
                         }
                     }
@@ -1685,12 +1693,9 @@ async fn channel_reader(
                             );
                             sink.emit(
                                 "ssh_output",
-                                &SshOutputPayload {
-                                    session_id: session_id.clone(),
-                                    data: "\r\n\x1b[33m[ZMODEM] 已恢复远端终端设置（stty sane）\x1b[0m\r\n"
+                                &SshOutputPayload::new(session_id.clone(), "\r\n\x1b[33m[ZMODEM] 已恢复远端终端设置（stty sane）\x1b[0m\r\n"
                                         .as_bytes()
-                                        .to_vec(),
-                                },
+                                        .to_vec()),
                             );
                         }
                         tty_saw_prompt = false;
@@ -1754,10 +1759,7 @@ async fn channel_reader(
                             if !tail.is_empty() {
                                 sink.emit(
                                     "ssh_output",
-                                    &SshOutputPayload {
-                                        session_id: session_id.clone(),
-                                        data: tail,
-                                    },
+                                    &SshOutputPayload::new(session_id.clone(), tail),
                                 );
                             }
                         }
@@ -1805,10 +1807,7 @@ async fn channel_reader(
                         if !text.is_empty() {
                             sink.emit(
                                 "ssh_output",
-                                &SshOutputPayload {
-                                    session_id: session_id.clone(),
-                                    data: text,
-                                },
+                                &SshOutputPayload::new(session_id.clone(), text),
                             );
                         }
                         send_data(&data_tx, &[CAN; 8]).await;
@@ -1987,10 +1986,7 @@ fn handle_incoming_data(
                         // Passthrough fallback for legacy JS bridge.
                         sink.emit(
                             "zmodem_raw",
-                            &SshOutputPayload {
-                                session_id: session_id.to_string(),
-                                data: passthrough_bytes,
-                            },
+                            &SshOutputPayload::new(session_id.to_string(), passthrough_bytes),
                         );
                         return Vec::new();
                     }
@@ -2672,14 +2668,12 @@ fn flush_buffer(sink: &dyn EventSink, session_id: &str, buffer: &mut Vec<u8>) {
     if buffer.is_empty() {
         return;
     }
-    let payload = SshOutputPayload {
-        session_id: session_id.to_string(),
-        data: std::mem::take(buffer),
-    };
+    let len = buffer.len();
+    let payload = SshOutputPayload::new(session_id.to_string(), std::mem::take(buffer));
     log::debug!(
         "[ssh:{}] [OUT] flush {} bytes → ssh_output",
         session_id,
-        payload.data.len()
+        len
     );
     sink.emit("ssh_output", &payload);
 }
@@ -2691,14 +2685,12 @@ fn flush_zmodem_buffer(sink: &dyn EventSink, session_id: &str, buffer: &mut Vec<
     if buffer.is_empty() {
         return;
     }
-    let payload = SshOutputPayload {
-        session_id: session_id.to_string(),
-        data: std::mem::take(buffer),
-    };
+    let len = buffer.len();
+    let payload = SshOutputPayload::new(session_id.to_string(), std::mem::take(buffer));
     log::debug!(
         "[ssh:{}] flush {} bytes → zmodem_raw",
         session_id,
-        payload.data.len()
+        len
     );
     sink.emit("zmodem_raw", &payload);
 }
@@ -3548,5 +3540,126 @@ mod upload_caps_tests {
             assert!(install_hint_for(pm).is_some(), "{} 应有安装命令", pm);
         }
         assert!(install_hint_for("brew").is_none());
+    }
+}
+
+#[cfg(test)]
+mod output_payload_tests {
+    use super::SshOutputPayload;
+
+    #[test]
+    fn output_payload_is_base64_and_round_trips_binary() {
+        let raw = b"hello \x1b[31m\xe4\xb8\xad\xe6\x96\x87\x00\xff";
+        let payload = SshOutputPayload::new("s1".to_string(), raw.to_vec());
+        let value = serde_json::to_value(&payload).expect("serialize");
+        assert_eq!(value["sessionId"], "s1");
+        assert_eq!(value["dataB64"], "aGVsbG8gG1szMW3kuK3mlocA/w==");
+        assert!(value.get("data").is_none(), "旧 JSON 数字数组字段必须移除");
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(value["dataB64"].as_str().expect("base64 string"))
+            .expect("decode");
+        assert_eq!(decoded, raw);
+    }
+}
+
+/// 输出路径吞吐基准：`flush_buffer` 是每个 SSH 数据块都要走的同步路径
+/// （mem::take + serde_json 序列化 + sink 调用）。10 MiB / 8 KiB 分块跑一遍，
+/// 打印 MiB/s 作为回归基线；断言只防挂死，不设硬性性能门槛（CI 机器差异大）。
+#[cfg(test)]
+mod throughput_tests {
+    use super::{flush_buffer, EventSink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyPayload {
+        session_id: String,
+        data: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct CountingSink {
+        encoded_bytes: Arc<AtomicUsize>,
+    }
+
+    impl EventSink for CountingSink {
+        fn emit_raw(&self, event: &str, payload: serde_json::Value) {
+            assert_eq!(event, "ssh_output");
+            // 真实 Tauri 路径还会把 Value 再序列化成 JSON 文本；这里同样
+            // 做一次序列化。两套基准共用完全相同的 sink，避免把解码/收集
+            // 开销算进其中一套。
+            let encoded = serde_json::to_vec(&payload).expect("serialize output payload");
+            self.encoded_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// 同口径对照：旧版 `data: Vec<u8>`（JSON 数字数组）的完整输出路径。
+    /// 与 base64 基准跑相同的 10 MiB / 8 KiB 分块与 JSON 序列化，避免
+    /// 拿「旧版只测到 Value」对比「新版测到 JSON 文本」得出错误结论。
+    #[test]
+    fn legacy_json_array_throughput_10mib() {
+        use crate::EventSinkExt;
+
+        const TOTAL: usize = 10 * 1024 * 1024;
+        const CHUNK: usize = 8 * 1024;
+        let sink = CountingSink {
+            encoded_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut buffer: Vec<u8> = Vec::with_capacity(CHUNK);
+        let start = Instant::now();
+        let mut written = 0usize;
+        while written < TOTAL {
+            let n = CHUNK.min(TOTAL - written);
+            buffer.resize(n, b'x');
+            let payload = LegacyPayload {
+                session_id: "bench".to_string(),
+                data: std::mem::take(&mut buffer),
+            };
+            sink.emit("ssh_output", &payload);
+            written += n;
+        }
+        let elapsed = start.elapsed();
+        let mib = TOTAL as f64 / (1024.0 * 1024.0);
+        println!(
+            "legacy JSON-array throughput: {:.1} MiB/s ({} JSON bytes, {:?})",
+            mib / elapsed.as_secs_f64(),
+            sink.encoded_bytes.load(Ordering::Relaxed),
+            elapsed
+        );
+        assert_eq!(written, TOTAL);
+    }
+
+    #[test]
+    fn flush_buffer_throughput_10mib() {
+        const TOTAL: usize = 10 * 1024 * 1024;
+        const CHUNK: usize = 8 * 1024;
+        let sink = CountingSink {
+            encoded_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut buffer: Vec<u8> = Vec::with_capacity(CHUNK);
+        let start = Instant::now();
+        let mut written = 0usize;
+        while written < TOTAL {
+            let n = CHUNK.min(TOTAL - written);
+            buffer.resize(n, b'x');
+            flush_buffer(&sink, "bench", &mut buffer);
+            written += n;
+        }
+        let elapsed = start.elapsed();
+        let mib = TOTAL as f64 / (1024.0 * 1024.0);
+        println!(
+            "flush_buffer throughput: {:.1} MiB/s ({} JSON bytes, {:?})",
+            mib / elapsed.as_secs_f64(),
+            sink.encoded_bytes.load(Ordering::Relaxed),
+            elapsed
+        );
+        assert_eq!(written, TOTAL);
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "flush path too slow: {elapsed:?} for {mib:.0} MiB"
+        );
     }
 }

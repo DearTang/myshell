@@ -125,13 +125,14 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 
 ## 四、失败要按 `error_kind` 分支，不要匹配中文
 
-每个失败结果都带机器可读的分类与下一步建议：
+每个失败结果都带机器可读的分类与下一步建议。协商到协议 2025-06-18 的客户端在 `structuredContent` 里读它们，更旧的协议版本仍是顶层扁平字段：
 
 ```jsonc
-{ "content": [{ "type": "text", "text": "错误: ..." }],
+{ "content": [{ "type": "text", "text": "错误: ...（error_kind=permission_denied）。远端拒绝了该操作..." }],
   "isError": true,
-  "error_kind": "permission_denied",
-  "hint": "远端拒绝了该操作（权限/策略原因，不是确认弹窗被取消）..." }
+  "structuredContent": {
+    "error_kind": "permission_denied",
+    "hint": "远端拒绝了该操作（权限/策略原因，不是确认弹窗被取消）..." } }
 ```
 
 | `error_kind` | 含义 | 适配层/agent 该做什么 |
@@ -178,6 +179,11 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 - `exit_code`：退出码；未知为 `null`。
 - `timed_out`：是否因运行/空闲上限结束。
 - `possible_remote_still_running`：是否仍可能存在远端进程；为 `true` 时重试或重发非幂等命令前必须确认。
+- `delivered`：命令是否已写入远端。`false` 表示什么都没发生，可以安全重试；`true` 且没有结果时先确认，非幂等命令不要盲目重发。
+- `completed`：只有确认跑完才是 `true`；`false` 时 `exit_code: null` 是未知，不是 0。
+- `hint`：非终态或超时时给出下一步（继续 `ssh_wait`、先 `ssh_status`、或 `ssh_cancel`）。
+
+`ssh_exec` 的 `timeout` 只结束本地等待，远端进程不会被杀。超时后先看 `delivered`：停在确认或建连阶段的命令尚未发送，GUI 侧会报 `failed` 并提示可安全重试；已发送的命令报 `timed_out`，带 `task_id`，用 `ssh_status` / `ssh_wait` 跟进。
 
 ### 终止请求：`ssh_cancel`
 
@@ -199,7 +205,9 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 | `gui_version` / `versions_match` | GUI 版本与 GUI/MCP 版本是否一致；版本不一致时按结果升级或重装匹配组件 |
 | `error_log_path` | 错误日志路径，报障时直接提供 |
 | `detailed` / `error` | 详细诊断信息与探针错误；预检不 ready 时先看这里 |
-| `ready` / `next_action` | 一句话结论与下一步 |
+| `ready` / `ready_scope` | 仅表示 GUI / IPC / 保险库 / 附件目录 / 版本匹配这些前置条件齐备，不代表执行通道可用 |
+| `exec_gui_ready` / `sftp_ready` / `zmodem_ready` | 各执行通道在本机一侧是否可用；远端是否支持 SFTP 或 lrzsz 取决于具体服务器，用 `transfer_preflight` 逐台探测 |
+| `next_action` | 下一步 |
 
 **不要**在收到 `vault_locked` 后把它当第一反应——门禁的调用内 20 秒等待已经覆盖了短场景，先重试**同一个**工具；只有重试仍以同样方式失败时，才转 `vault_status` 轮询。
 
@@ -217,16 +225,15 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
                    { "connection": "/production/node-01", "command_b64": "<base64 命令一>" },
                    { "connection": "node-02", "command_b64": "<base64 命令二>" }
                  ],
-                 "max_concurrency": 4,
-                 "format": "json" } }
+                 "max_concurrency": 4 } }
 ```
 
 - `targets` 逐机给出 `connection` 与命令，不同目标可以执行不同命令；命令同样优先用 `command_b64`。
 - `max_concurrency` 控制整批并发，**默认 4**，不要默认全量并发压垮目标机。
 - **一次确认覆盖整批**，对话框列出全部目标及命令。
 - `timeout` 是**每台**的秒数；`retry_failed_only: true` 配合返回的 `batch_id`，只重跑该批失败目标，不重跑已成功目标。
-- `format` 支持 `json` / `csv`；每台的完整输出写入 `<附件目录>/myshell-batch/<batch_id>/<连接名>.log`。**读这些文件**，不要只信内联摘要。
-- `summary` = `{total, ok, failed, duration_ms}`，每个目标一条 `{connection, ok, exit_code, bytes, error_kind, log}`。
+- 结果同时写 `manifest.json` 与 `summary.csv`；每台的完整输出写入 `<附件目录>/myshell-batch/<batch_id>/<连接名>.log`。**读这些文件**，不要只信内联摘要。
+- `summary` = `{total, ok, failed, timed_out, skipped, duration_ms}`；`results` 每台一条 `{connection, ok, exit_code, bytes, log, stdout_log, stderr_log, truncated, interrupted}`，失败时带 `error` 与 `error_kind`，超时带 `timed_out`，重试时被跳过的主机带 `skipped`。
 
 **部分失败是正常结果**：一台连不上不会中止其他主机。上报成功前先看 `summary.failed` 与每台的 `error_kind`。
 
@@ -261,6 +268,36 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 **IPC 连接被拒绝**时，错误是「MyShell GUI 已退出或崩溃」+ `error_kind: connect_failed`，不再是裸的 `os error 10061`。端口文件陈旧时工具会自动重启 GUI；持续失败才让用户手动打开。活着但不应答的 GUI 报 `ipc_unresponsive`，**绝不**启动第二个实例（会撞单实例守卫）。
 
 **TERM**：`gui` 通道在远端 shell 没有 TERM 时会声明 `TERM=xterm-256color`（用户自设的值一律不覆盖），因此 `clear` 等依赖 terminfo 的命令行为可预期。`pipe` 通道没有 PTY，不作此承诺。
+
+## 五之七、结构化结果与工具注解（协议 2025-06-18）
+
+`initialize` 回显客户端请求的协议版本；协商到 `2025-06-18` 时：
+
+- `tools/list` 的每个工具都带 `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）与 `outputSchema`。注解是给客户端的提示，不是权限边界，真正的门仍是服务端的确认框。
+- 每个工具的业务字段放在 `structuredContent` 里，与它的 `outputSchema` 对应；`content` 只留一行摘要（图片照常放在 `content`）。`outputSchema` 刻意宽松：不设 `required`、允许额外字段，因为同一工具的成功、超时与失败结果字段各不相同。
+- 失败结果同样走 `structuredContent`（`error_kind` / `hint` / `vault_state`），`isError: true` 不变。
+
+更旧的协议版本（如 `2024-11-05`）继续收到扁平字段，行为不变。
+
+> **破坏性变化（所有协议版本）**：`list_connections` 与 `sftp_list` 的返回由数组改为对象，分别是 `{ connections, count, cache_hit }` 与 `{ path, entries, total, offset, limit, has_more, include_hidden, sort }`。
+
+`sftp_list` 支持本地分页：`limit` / `offset` / `include_hidden`（默认 `true`）/ `sort`（`name` / `name_desc` / `size` / `size_desc` / `mtime` / `mtime_desc`，目录优先的分组不变）。目录一次读全后裁剪，所以 `limit` 省的是 token 而不是远端工作。
+
+保险库锁定时 `list_connections` 返回 `isError` + `error_kind: vault_locked` 与空列表，不带连接名、分组，也不带数量；连接缓存同时清空。
+
+`initialize` 的 `instructions` 只保留规则；流程细节用 `resources/read` 读取 `myshell://guide/execution`、`myshell://guide/safety`、`myshell://guide/transfers`。
+
+---
+
+## 五之八、超时之后：终端仍然「忙」
+
+`gui` 通道的命令超时不等于结束：结果保留 `delivered` / `completed` / `task_id`，GUI 侧每条连接的互斥锁也继续持有。此时对同一连接再发 `ssh_exec` 会得到 `error_kind: busy`（附已运行秒数与最长剩余等待），命令不会被送进仍在跑上一条的 shell。要真正结束它，调用 `ssh_cancel(task_id)`：GUI 收到 IPC 后向该终端发 Ctrl+C 并释放锁。`ssh_run` 不占这把锁。
+
+`ssh_status` 的 `stdout` 与 `ssh_exec` 同源（前端已裁掉命令回显、sentinel 回显与提示符），结果带 `streams_merged: true`、`stderr: ""`、`next_cursor: null`；PTY 原文仍在 `output_file`。服务端在 `command_sent: true` 之后不会自动改用无头通道重跑——那会在用户看不到的地方执行第二条命令。
+
+## 五之九、不可配置的确认底线
+
+除用户可编辑的黑名单外，服务端还有一层不可配置的确认底线（与「命令替换 / 写重定向 / 读凭据」同层）：命令名来自变量或 `$'…'`、`builtin` 与 `.` 内建、执行 `./` `../` `/tmp/` `/dev/shm/` 下的文件、`ssh` / `install` / `sponge` / `unlink` / `patch` / `setfacl` / `visudo` / `rclone`、数据库与存储命令（`mysql` / `psql` / `redis-cli` / `zfs` / `lvremove` …）、`tar -x`、`awk -i inplace`、`find -fprint*`、`journalctl --vacuum*` 一律要求人工确认。理由：黑名单会被持久化成用户规则文件的快照，新增默认规则到不了老用户；而命令名拼接（`$'rm'`）本来就不匹配文本正则。
 
 ---
 
@@ -314,6 +351,9 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 - [ ] `completed: false` 时把 `exit_code: null` 当未知，不当 0
 - [ ] `busy` 时按 `hint` 的秒数等待，或改 `ssh_run`，不做紧密重试
 - [ ] `user_denied` 视为硬性停止
+- [ ] 协商 2025-06-18 时从 `structuredContent` 读结果与 `error_kind`；旧协议仍读顶层字段
+- [ ] 工具列表用 `annotations` 决定是否提示用户，不拿它当权限判断
+- [ ] `sftp_list` 大目录用 `limit` + `offset` 翻页，直到 `has_more` 为 false
 
 
 ## 文件类工具的确认在 GUI 内渲染（阶段 187）

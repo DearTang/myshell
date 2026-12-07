@@ -178,14 +178,13 @@ impl EventSink for CliSink {
         // Other events are logged to stderr so they don't pollute JSON output.
         match event {
             "ssh_output" => {
-                if let Some(data) = payload.get("data").and_then(|d| d.as_array()) {
-                    let bytes: Vec<u8> = data
-                        .iter()
-                        .filter_map(|b| b.as_u64().map(|v| v as u8))
-                        .collect();
-                    use std::io::Write;
-                    let _ = std::io::stdout().write_all(&bytes);
-                    let _ = std::io::stdout().flush();
+                use base64::Engine as _;
+                if let Some(encoded) = payload.get("dataB64").and_then(|v| v.as_str()) {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                        use std::io::Write;
+                        let _ = std::io::stdout().write_all(&bytes);
+                        let _ = std::io::stdout().flush();
+                    }
                 }
             }
             _ => {

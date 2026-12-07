@@ -11135,3 +11135,238 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 
 **取舍**：
 - 多标签时名称只在标签上显示约 3 个字符 + 省略号，完整 `用户@host` 仍由悬停 title 提供。
+
+### 阶段 272 — 评估整改：终端可用性、交互补齐与组件拆分
+
+**需求**：按上一轮评估报告逐项落实 P0（快修）/ P1（体验）/ P2（基准）建议。
+
+**P0 实现**：
+- **终端回滚缓冲显式化**：`new Terminal({ scrollback })` 从 xterm 默认的 1000 改为 `ui.terminalScrollback`（默认 10000，范围 1000–50000），设置 → 外观 → 终端渲染区新增滑杆，运行期热更新（xterm 支持实例上改 `options.scrollback`）。
+- **Vue 全局错误处理**：`src/main.ts` 注册 `app.config.errorHandler` → `writeFrontendLog`。此前 Vue 3 在 `handleError` 里自行吞掉组件异常，既不冒泡到 `window.error` 也不落盘，渲染崩溃在日志里完全缺失。
+- **删除死依赖 `html2canvas`**：`src/utils/screenshot.ts` 只在注释里解释为何不用它，全仓无调用；从 `package.json` 与 `pnpm-lock.yaml` 移除。
+- **markdown-it 按需加载**：新增 `src/utils/markdown.ts` 提供动态 import 单例 + 纯文本降级；`AiPanel.vue` / `AboutDialog.vue` 改为动态 chunk。首屏 JS 1,606.20 → 1,519.44 KB（gzip 513.94 → 477.26 KB），markdown-it 落到独立 chunk（104.65 KB / gzip 46.64 KB）。
+- **多行粘贴确认**：在 xterm 容器捕获阶段拦截 `paste`，非空行 ≥2 时弹 myui 确认框（预览前 4 行），确认后走 `t.paste(text)`；单行粘贴不打扰。
+- **sessions store 补测试**：新增 `src/store/sessions.test.ts`（10 例），覆盖 connect 成功/失败与主机密钥标记、reconnectOne 的 tab.id 不变量与「优先用连接列表最新配置」、closeTab 的活动页回退、广播目标筛选、closeDisconnected。
+
+**P1 实现**：
+- **会话标签持久化与启动恢复**：新增 `src/store/sessionRestore.ts`。标签的连接 id / 类型 / 活动索引落 `localStorage`（最多 20 个），保险库就绪且连接列表加载完后恢复成 **disconnected 标签壳**——不自动拨号，避免用户还没解锁完就堆出一串失败弹窗。设置 → 数据 → 会话区提供开关。
+- **SFTP 同步终端目录**：`sessions` 新增 cwd 探针注册表（`registerCwdProbe` / `requestTerminalCwd`），TerminalPanel 注册 xterm 会话里的哨兵探针；SFTP 面板工具栏新增「跳转到同一连接终端的当前目录」按钮（同连接存在已连接终端时才出现）。探针只在用户点击时触发，避免在用户正输入命令时往 PTY 插查询。
+- **断线指数退避自动重连**：`sessions.scheduleAutoReconnect` 按 2s / 5s / 10s 重试三次；用户手动关闭的标签（`manuallyClosedTabs`）永久豁免；手动点「重新连接」会取消挂起的定时器。
+- **全局快捷键与命令面板**：新增 `src/store/shortcuts.ts`（10 个动作、可编辑绑定、同一组合只保留给一个动作、localStorage 持久化）与 `src/components/CommandPalette.vue`（Ctrl+Shift+P，过滤 + 方向键导航 + 回车执行）。绑定在设置 → 外观 → 快捷键区录制（Esc 取消、Backspace 解绑）。全局监听在捕获阶段，终端内组合键不会漏进 PTY。
+- **标签条固定宽度横向滚动**：`.tab-item` 从等分收缩（`flex:1 1 0` + min/max em）改为固定 160px + 容器横向滚动（滚动条隐藏）；活动标签被滚出视口时自动滚回。条尾「…」溢出钮改为固定在滚动容器外。
+- **拆分 TerminalPanel**（2453 → 1108 行）：抽出 `useXtermSession.ts`（xterm 创建、渲染器降级、就绪门控、OSC 52、输出订阅、哨兵过滤、cwd 探针、fit 护栏）、`useZmodemSession.ts`（ZMODEM 事件订阅与 UI 状态、选择器、静默失败提示）、`useDropUpload.ts`（拖拽上传通道选择、冲突出口、落点判定）、`useTerminalSearch.ts`（Ctrl+F 搜索）、`TerminalDropOverlay.vue`（拖拽浮层纯展示）。
+
+**P2 实现**：
+- **Rust 输出吞吐基准**：新增 `ssh::throughput_tests::flush_buffer_throughput_10mib`，10 MiB 按 8 KiB 分块走 `flush_buffer`（含 mem::take + serde_json 序列化 + sink 调用），打印 MiB/s 作为回归基线，断言只防挂死。实测 **22.9 MiB/s**（1280 次事件 / 437 ms）。
+- 多语言、named pipe + ACL、协议广度（Telnet / 串口 / RDP / VNC / X11）按评估结论**不做**：多语言需先抽全部硬编码中文词条，收益依赖出海计划；named pipe 改传输层收益有限；协议全家桶会把项目拖进 MobaXterm 赛道，与「AI 可编排 + 安全边界」的定位冲突。
+
+**验证**：
+- `npm run test:ts` 通过；`npx vitest run` 8 文件 61 例全通过（新增 `sessions.test.ts` / `sessionRestore.test.ts` / `shortcuts.test.ts` / `CommandPalette.test.ts`，前端测试从 449 行增至 938 行）。
+- `cargo test --lib` 183 例全通过（含新吞吐基准）；`cargo check --lib --bins` 通过。
+- `npm run build` 通过；`node scripts/audit-myui-imports.mjs` OK（43 个 SFC 无漏导入）。
+- 命令面板经 Edge headless 真实挂载截图确认：面板 560×402 @ 148,99、10 条命令、输入框 508×19、过滤「设置」后剩 1 条、高亮与快捷键提示列排版正常。探针文件验收后已删除。
+
+**取舍**：
+- 恢复的标签只建壳不自动连接：启动即批量拨号会在用户未解锁时产生一串失败弹窗。
+- 自动重连只覆盖「本次运行中连上过又掉线」的标签，恢复出的标签保持 disconnected 等用户点重连。
+- 快捷键默认全用 Ctrl+Shift 组合，避开终端与 shell 常用键；用户可在设置里改。
+- 标签条固定 160px 而非等分：牺牲「标签铺满整条」的观感，换回可读宽度（阶段 271 的取舍被本阶段推翻）。
+- ZMODEM 数据面本就在 Rust，本次只是把前端事件订阅与 UI 状态搬到 composable，不改协议行为。
+
+**五问重启检查（阶段 272）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 落实评估报告的 P0/P1/P2 建议：终端回滚缓冲、错误日志、多行粘贴确认、会话恢复、自动重连、SFTP 目录同步、快捷键与命令面板、标签条滚动、TerminalPanel 拆分（2453→1108 行）、Rust 吞吐基准。 |
+| 我想去哪里？ | 终端可用性与交互补齐到与主流工具同档，组件结构可维护，性能有基线。 |
+| 我要去哪里？ | 真机验证终端输入/输出、拖拽上传、SFTP 联动、自动重连的实际表现。 |
+| 什么可能导致偏离？ | 组件拆分后闭包时序（ZMODEM 与拖拽上传的跨生命周期交互）只有静态检查覆盖；WebView2 与 Edge headless 的渲染差异。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` → 连一台机器 → 拖入文件上传 → 断网看自动重连 → Ctrl+Shift+P 开命令面板。 |
+
+### 阶段 273 — 输出编码性能整改、组件深拆与 CI
+
+**需求**：延续阶段 272 的未完成项：用基准定位并消除 SSH 输出瓶颈，把 TerminalPanel 降到 800 行以内，补 CI。
+
+**输出编码（性能）**：
+- 基准先暴露根因：`SshOutputPayload { data: Vec<u8> }` 被 serde_json 展开成数字数组，10 MiB 原始字节产生约 42 MB JSON 文本；序列化是输出路径的主要成本。
+- `ssh_output` / `zmodem_raw` 载荷改为 `dataB64: String`（标准 base64），本地 PTY 的 `LocalOutputPayload` 同步迁移；前端 `api.ts` 解码回 `Uint8Array` 后交 xterm，逐字节保持中文、ANSI 与任意二进制不变。
+- 消费者全部迁移：Vue 前端、`myshell-cli` 的 stdout sink、`myshell-mcp` 的 ZMODEM 事件桥。旧 `data` 字段彻底移除，无兼容垫片。
+- 基准升级为同口径：旧 JSON 数组与 base64 都跑完整 `EventSinkExt::emit` + JSON 文本序列化，且共用同一个 sink（不在基准里做 base64 解码 / 数组收集）。实测 base64 **14.8 MiB/s**，旧数组 **3.7 MiB/s**（约 4 倍）；JSON 文本 **14,026,240 B vs 41,981,440 B**。
+- 回归测试：Rust 固定 base64 期望值并往返二进制；前端覆盖 UTF-8、ANSI、NUL、0xFF 与空输入。
+
+**组件深拆**：
+- `useTerminalAppearance`：主题 / 字体 / 字号 / 回滚缓冲的 computed 与热更新。
+- `useTerminalActions`：截图、打开截图目录、修复 tty，以及壳层动作注册的 sessionId 迁移。
+- `TerminalSearchBar`：搜索条模板与样式独立；打开时自动聚焦，Esc / Enter / Shift+Enter / 上下匹配语义保持不变。
+- 拆分时补了生命周期回归：ZMODEM 取消只向绑定的 sessionId 发 abort；面板销毁不向重连后的新会话发 abort。3 个回归用例覆盖 sid 切换与 dispose 后退订。
+- `TerminalPanel.vue` 从阶段 272 的 1108 行降到 **592 行**（相较最初 2453 行减少 1861 行），只保留 props/emit、业务键盘处理、广播尺寸同步与装配模板。
+
+**CI**：
+- 新增 `.github/workflows/ci.yml`：push / PR / 手动触发；前端 `vue-tsc`、Vitest、myui 导入审计、生产构建；Rust `cargo check --lib --bins`、`cargo test --lib`、输出吞吐基准。
+- 性能基准只记录 MiB/s 与 JSON 字节数，不设硬性速度门槛（runner 差异大）。
+
+**验证**：
+- `npm run test:ts` 通过；`npx vitest run` 10 文件 67 例通过。
+- `cargo test --lib` 185 例通过（含输出编码回归与两套吞吐基准）；`cargo check --lib --bins`、CLI/MCP 单独检查通过。
+- `npm run build` 通过；myui 导入审计 OK（44 个 SFC）。
+- Edge 实际渲染 `TerminalSearchBar`：自动聚焦、输入更新、Enter / Shift+Enter、Esc 关闭、无结果状态与横向溢出均检查；真实 myui 组件下无控制台异常。
+
+**取舍**：
+- base64 会增加约 33% 的载荷长度，但相比 JSON 数字数组的 3–4 倍膨胀仍显著更小，且序列化更快；本轮用同口径基准确认收益后才切换。
+- 不改传输层为 named pipe、不引入多语言与额外协议：仍按阶段 272 的定位取舍执行。
+- 真实 SSH / PTY / ZMODEM 的真机回归仍待执行；本地测试覆盖编码与组件装配，不替代网络与终端驱动验证。
+
+**五问重启检查（阶段 273）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | SSH/本地输出改 base64（同口径约 4 倍吞吐）、TerminalPanel 拆到 592 行、补 CI 与编码/ZMODEM 生命周期回归测试。 |
+| 我想去哪里？ | 输出路径有可测量性能提升，终端组件边界清晰，变更自动进入 CI。 |
+| 我要去哪里？ | 真机验证大日志输出、中文/ANSI、ZMODEM 与 CLI 交互输出。 |
+| 什么可能导致偏离？ | base64 切换涉及 GUI/CLI/MCP 三个消费者；真机驱动与 WebView 行为无法由本地单测完全覆盖。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` 连服务器执行 `cat` 大日志与 `sz` 下载，再用 `myshell-cli ssh <连接>` 对比交互输出。 |
+
+### 阶段 274 — 终端写入性能基线与 CI 对齐
+
+**需求**：补齐阶段 272 尚未完成的前端性能基准：记录 10 万行文本经 xterm `write()` 到完整渲染的耗时，并接入 CI；顺带修正发布暂存区过期的 baseline。
+
+**实现**：
+- 新增 `src/components/terminal-bench.bench.ts`：固定 120×30 视口、10000 行回滚，输入 10 万行 / 7.2 MB ASCII 文本；预热一次后测三轮，等待 xterm 写入回调与两帧渲染，记录 `elapsedMs`、字节数和实际缓冲行数。
+- 使用 xterm 默认 DOM 渲染器。jsdom 缺少 `matchMedia` 与 canvas，因此在基准文件内补最小 API 垫片；不新增依赖、不模拟真实 GPU 性能。
+- Vitest 5.1.2 已移除 `bench()` API，改为独立 `it()` + 三次采样，避免混入普通单测或依赖尚不稳定的新基准接口。
+- 新增 `npm run bench:terminal`，CI 前端任务在单测后运行；`--silent=false` 保证三次耗时进入 CI 日志。与 Rust 基准一样，不设硬性速度门槛。
+- 修正 `RELEASE_NOTES_STAGING.md` 的顶部 baseline 为当前已发布版本 v2.23.1，与文件底部保持一致，并补入终端基准条目。
+
+**验证**：
+- `npm run bench:terminal` 通过；10 万行 / 7,200,000 B，三次耗时 **339.2 / 445.4 / 297.9 ms**，缓冲 10030 行（10000 回滚 + 30 可见行）。
+- 基准断言实际缓冲上限；预热不计入结果，文本在计时前生成，避免把分配成本误算为终端写入成本。
+- 该结果是 jsdom + DOM 渲染器基线，不代表 Canvas/WebGL 或 WebView2 真机性能。
+
+**取舍**：
+- 使用 jsdom 而非为单次基准引入 Playwright / Chromium：保持依赖与 CI 成本最小，得到可重复的解析与 DOM 更新基线。
+- 不自动保存或比较历史结果：机器差异大，当前阶段只要求可观测基线；待积累跨版本数据后再决定回归阈值。
+
+**五问重启检查（阶段 274）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 补了 10 万行 xterm 写入基准、npm 脚本与 CI 步骤，并修正发布暂存 baseline。 |
+| 我想去哪里？ | 前端终端性能与 Rust 输出性能都有可重复、可观测的基线。 |
+| 我要去哪里？ | 跨版本积累基准数据，再决定是否引入基于历史分位数的回归告警。 |
+| 什么可能导致偏离？ | jsdom 的 DOM 更新与真实 WebView2 Canvas/WebGL 渲染差距较大，不能把本机数字当作用户体验承诺。 |
+| 下一步最小可验证动作？ | 下次改动 xterm 写入或渲染配置前后各跑一次 `npm run bench:terminal`，比较同机三次中位数。 |
+
+### 阶段 275 — 首屏重组件异步加载
+
+**需求**：承接阶段 274 构建留下的主包告警，减少欢迎页与保险库门禁阶段必须解析的 JS；不调高阈值掩盖问题，不新增依赖。
+
+**实现**：
+- `App.vue` 将 `TerminalPanel`、`SftpPanel`、`MultiWindowGrid`、`AiPanel`、`SettingsDrawer`、`ConnectionDialog`、`QuickCommandsPanel`、`AboutDialog`、`FeedbackDialog`、`RecycleDialog`、`StatsConsentDialog`、`MultiWindowPicker` 改为 `defineAsyncComponent`。
+- `McpConfirmDialog`、`BroadcastDupDialog` 保持静态导入与同步挂载，安全确认不经过分包请求；`MasterPasswordGate` 同样保持同步。
+- 工作区类异步组件提供轻量 `PanelLoading` 占位（`role=status`、`aria-live=polite`、200ms 延迟、30s 超时）；占位样式内联，避免作用域样式在异步包装器中丢失，并用 `height:100%` 适配终端堆叠与多窗口格子。
+- 不预取、不自动加载设置内部类目；打开后才请求对应分包。已挂载标签保持原有生命周期，不改变 xterm 容器尺寸保持逻辑。
+
+**验证**：
+- 生产构建通过。主包 `index-54C_oxaF.js`：**1,520.610 → 535.620 KB**，gzip **477.760 → 174.810 KB**；`TerminalPanel` 独立为 622.965 KB，`SettingsDrawer` 119.697 KB，`AboutDialog` 146.108 KB。
+- 全部 JS 分包合计 1,635,741 B，较改动前 1,625,261 B 增加约 10 KB（异步包装与共享 chunk），主包减小的解析/启动成本换首次打开的本地分包请求。
+- `vue-tsc` 随构建通过；Vitest 与导入审计在最终验证阶段复跑。
+- Edge 实际挂载真实 App 壳层（仅 Tauri IPC 测试桩）：欢迎页不请求 Terminal/Settings/AI/SFTP 分包；打开设置、AI、新建连接均能加载并渲染；双击本地连接后 `TerminalPanel` 分包加载、xterm 挂载、输入通过 `local_send`；真实 `connect()` 打开 SFTP 后分包加载并调用 `sftp_list_dir`，无页面异常。
+- 设置页截图确认九个类目与外观控件正常；终端截图确认标签、xterm 区域与底部命令栏可用；SFTP 截图确认工具栏、表格与空目录状态正常。临时探针已删除。
+
+**取舍**：
+- 安全确认不异步化：宁可让主包保留这两个小组件，也不让高危操作确认取决于分包请求。
+- 接受首次打开有一帧空窗/轻量占位：本地分包通常远低于 200ms 延迟门槛；不添加骨架屏复杂度。
+- 不拆设置内部类目、不拆 myui 基础包：本阶段只解决明确的主包启动成本，避免为压数字制造大量碎片请求。
+
+**五问重启检查（阶段 275）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 把终端、SFTP、AI、设置与对话框移出主包，保留安全确认同步加载。 |
+| 我想去哪里？ | 欢迎页与门禁不再解析重组件，首屏主包从 1.52 MB 降到 0.54 MB。 |
+| 我要去哪里？ | 真机 WebView2 下复核首次打开终端/设置的延迟与缓存行为。 |
+| 什么可能导致偏离？ | 开发服务器验证不能代表生产 chunk 加载；测试桩未覆盖真实 Tauri 事件与 GPU 渲染。 |
+| 下一步最小可验证动作？ | 用生产预览打开应用，断网缓存后首次建终端与设置，确认本地 chunk 加载且确认门无延迟。 |
+
+### 阶段 276 — MCP 协议体检修复：完成判定、锁定泄露、annotations / outputSchema / structuredContent
+
+**需求**：外部审计列出的问题——`ssh_exec` GUI 通道超时后无法判断命令是否还在跑；`vault_status=locked` 时 `list_connections` 仍返回连接名；26 个工具全部缺 `annotations` 与 `outputSchema`；另有超时语义、状态枚举、重复载荷、instructions 过长、`sftp_list` 无分页、`mcp_health` 的 `ready` 含义过宽、确认框应显示解码后的命令。
+
+**根因与实现**：
+- **完成判定**：任务载荷（`ssh_status` / `ssh_wait` / `zmodem_status` / 超时的 `ssh_exec`）统一经 `explain_task_payload` 补三个字段：`delivered`（命令是否已写入远端；GUI 上报过 `command_sent` 时以它为准，否则按阶段推断，发送前阶段为 confirming / connecting / reconnecting / awaiting_confirmation / sending_command / waiting_for_lock）、`completed`（仅 `succeeded` 为 true）、`hint`（非终态或超时时的下一步）。前端 `useMcpBridge.ts` 的硬超时与看门狗改用纯函数 `mcpExecTimeout.ts`：命令未发送时报 `failed` 并提示可以安全重试，不再一律报 `timed_out` +「远端进程可能仍在运行」；已发送时提示先查 `ssh_status`，删掉了原来对已发送命令也写「请重试」的文案。
+- **锁定泄露**：门禁失败路径清空 `connection_cache`；`list_connections` 返回前再核一次保险库状态，锁定则清缓存并返回 `locked_connections_result`（空列表，连数量都不给）。缓存原本只按 5 秒 TTL 与版本失效，不看锁定状态。
+- **annotations / outputSchema**：26 个工具定义各加一行 `annotations`；`outputSchema` 按工具名集中在 `output_schema()`，刻意宽松（不设 `required`、`additionalProperties: true`），失败字段 `error` / `error_kind` / `hint` / `vault_state` 统一并入。
+- **structuredContent**：唯一出口 `to_structured_result`——工具内部保持扁平写法，出口把业务字段搬进 `structuredContent`，`content` 文本若是 JSON 则换成一行摘要（自然语言提示与图片保留），任务载荷里与顶层重复的嵌套 `result` 去掉。只在客户端协商到 2025-06-18 时启用，旧协议客户端继续拿扁平字段。
+- **协议协商**：`initialize` 回显客户端请求的受支持版本，否则回 `2025-06-18`；新增 `resources/list` / `resources/read`。`initialize` / `tools/list` / `resources/*` 这四个不依赖会话的方法抽成 `control_response()`——`main` 一启动就初始化数据库，不抽出来就没法测协议响应的形状。
+- **文案**：instructions 从约 9600 字节压到 3200 字节以内，流程细节迁到三份资源 `myshell://guide/execution` / `safety` / `transfers`；26 个工具描述全部改写（单条上限 1100 字节，有测试锁住）；`ssh_exec.timeout` 说明改为「本地等待，远端不被杀」；`ssh_status` / `ssh_cancel` / `ssh_wait` / `zmodem_status` 与旧版 ZMODEM 状态统一为七态，不再出现 `Done` / `Failed` / `done`。
+- **`sftp_list` 分页**：新增 `limit` / `offset` / `include_hidden`（默认 true，保持原行为）/ `sort`，返回 `{path, entries, total, offset, limit, has_more, include_hidden, sort}`；目录一次读全后本地裁剪。
+- **`mcp_health`**：新增 `exec_gui_ready` / `sftp_ready` / `zmodem_ready` 与 `ready_scope`，明确 `ready` 只覆盖前置条件。
+- **用户拒绝**：9 处拒绝出口统一为 `denied_result()`，带 `error_kind: user_denied` 与 `hint`。
+- **确认框明文**：核实 `command_b64` 在 `resolve_command_arg` 处即解码，GUI 弹窗（`showMcpConfirm(command)`）与原生弹窗拿到的都是明文；补回归测试锁住解码这一步。
+
+**改动文件**：`src-tauri/src/bin/myshell-mcp.rs`、`src/composables/useMcpBridge.ts`、`src/composables/mcpExecTimeout.ts`（新）、`src/composables/mcpExecTimeout.test.ts`（新）、`docs/mcp-integration-spec.md`、`README.md`、`RELEASE_NOTES_STAGING.md`、`AGENTS.md`。
+
+**验证**：`cargo test --bin myshell-mcp` 59 通过（基线 42 + 新增 17）；`cargo check` 通过（4 个警告均为既有：`std::io::Write` 未使用导入、`revoke_session_allowed` / `gui_ipc_connect_error_kind` 仅测试引用、一处 doc comment）；`rustfmt --check` 新增代码全部合规（仅剩 `decode_output_b64` 一处既有差异，未动）；`npm run test:ts` 通过；`npx vitest run` 11 个文件 70 个用例通过。**未做运行时验证**：MCP 二进制未重新构建安装，需要打包安装后由真实 MCP 客户端连接 GUI 与远端复测（见下方最小动作）。
+
+**取舍**：
+- 超时后不自动降级到 headless 重跑：同一条非幂等命令可能执行两遍，选择返回可执行的 `ssh_status` 恢复提示。
+- `include_hidden` 默认 `true`：改默认值会让 `.env` 这类文件从列目录里消失，属于静默行为变化。
+- outputSchema 宽松而非严格：同一工具的成功 / 超时 / 失败字段各不相同，严格 schema 会让客户端把合法结果判成校验失败。
+- `list_connections` 与 `sftp_list` 的返回由数组变为对象：去重载荷带来的破坏性变化，旧协议客户端同样受影响。
+- 顺手修正两处与实现不符的描述：`ssh_write_text` 原写「覆盖已有文件总是确认」，实际只对敏感路径确认；`ssh_run` 原写返回 `description` 字段，实际没有。
+- `AGENTS.md` 只改与本次直接相关的三处：工具清单改为指向 `tool_definitions()`（原文「Tools (22)」早已过时）、新增一条线上形状说明、门禁豁免名单与第 2 步对齐阶段 198 的「调用内等待 20 秒」契约（原文写「立即返回、不等待」，与后文矛盾）。其余过时描述未动。
+
+**顺带纠正的既有文档错误**：`README.md` 与接入规范里 `ssh_exec_many` 的 `format: json/csv` 参数在 schema 中并不存在，已改为「结果写 manifest.json 与 summary.csv」，`summary` / `results` 的字段清单按实现校正。
+
+**遗留**：`AGENTS.md` 里「`ssh_run` 已始终走 exec 通道」的说法与实现不符（`show_in_gui` 开启时走 GUI 通道），未改。本机 `sccache` 守护进程启动失败（端口被系统排除，`os error 10013`），本次检查用 `--config "build.rustc-wrapper=''"` 绕过，未改用户配置。
+
+**五问重启检查（阶段 276）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 按审计清单修完 MCP 的三类问题：完成判定、锁定泄露、注解 / 输出 Schema / 结构化结果，以及超时语义、状态枚举、instructions 压缩、目录分页、健康检查通道就绪度。 |
+| 我想去哪里？ | 重新打包安装后由真实 MCP 客户端复测。 |
+| 我要去哪里？ | 若旧客户端反馈拿不到数据，先确认它协商的协议版本——只有 2025-06-18 才走 `structuredContent`。 |
+| 什么可能导致偏离？ | ① `delivered` 在阶段未知时按「可能已发送」处理，宁可不给安全重试的承诺；② GUI 侧完成判定仍靠 sentinel，sentinel 回显缺失时无法早于硬超时收尾；③ 资源内容与 instructions 是两份文本，需同步维护。 |
+| 下一步最小可验证动作？ | 新客户端发 `initialize`（2025-06-18）→ `tools/list` 看 26 个工具都有 `annotations` / `outputSchema` → `mcp_health` 看三个 `*_ready` → `sftp_list` 传 `limit: 2` → 对已保存连接 `ssh_exec` 一条 `sleep 40` 且 `timeout: 5`，确认返回 `delivered: true` / `completed: false` 与 `hint`，再 `ssh_status` 拿到终态。 |
+| 目标是什么？ | 调用方不必猜：每个结果都说明命令发没发出去、跑没跑完、下一步做什么。 |
+
+---
+
+## 阶段 277：MCP 执行通道与确认门加固（第二轮）
+
+**需求**：真实客户端实测暴露的问题——GUI 通道 30s 超时后调用方只能猜命令是否还在跑；超时后前端立刻释放 per-connection 锁，下一条命令可能被送进仍在运行的 shell；黑名单可被 `$'rm'` / `builtin` / `./script` / `install` 等形态绕过；`ssh_status` 的 stdout 是 PTY 原文（含回显与提示符），与 `ssh_exec` 的裁剪版不一致。
+
+**改动**：
+- **超时 ≠ 结束**：GUI 通道 `timed_out` / `completed:false` / `failed + possible_remote_still_running` 时，前端保留 per-connection 锁与取消句柄（`mcpExecLocks` / `mcpExecTasks`），下一条 `ssh_exec` 得到结构化 `busy`（含剩余等待秒数），`ssh_cancel` 发 Ctrl+C 后解锁；陈旧锁自愈阈值不变。
+- **不自动降级 headless**：命令已送出（`command_sent`）后 GUI 报错不回退无头重跑，返回带 `ssh_status(task_id)` 提示的结构化失败；`ssh_exec` GUI 等待比前端硬超时多 2s（`GUI_SETTLE_GRACE_SECS`）。
+- **`ssh_status` 输出与 `ssh_exec` 同源**：`json_record` 优先取任务记录里前端裁好的 `stdout`（去命令回显 / sentinel 回显 / 提示符），配 `streams_merged: true`、`next_cursor: null`、`stderr: ""`；`stdout_raw` 标记的超时输出仍给原文。
+- **内置确认底线**（`builtin_floor_violation`，不可配置）：命令名来自变量 / `$'…'`、`builtin`、`.`、`./` / `/tmp/` / `/dev/shm/` 下的可执行文件、`ssh` / `install` / `sponge` / `unlink` / `patch` / `setfacl` / `visudo` / `rclone` / 数据库与存储命令（`mysql` / `psql` / `redis-cli` / `zfs` / `lvremove` …）、`tar -x` / `awk -i inplace` / `find -fprint*` / `journalctl --vacuum*`。理由：黑名单会被持久化成用户规则快照，新默认规则到不了老用户，而命令名拼接根本不匹配文本正则。
+- **执行类工具接受 sftp 类型连接**（该类型本来就是 SSH）；`list_connections` 每个条目带 `supported`（仅 ssh / sftp）。
+- **`ssh_run`（GUI）硬超时 = `max_runtime_secs`**（原固定 1 小时，与参数承诺相悖），上限 7 天（前端 `setTimeout` 约 24.8 天上限）。
+- **`~` 展开**：`sftp_list` / `sftp_download` / `sftp_upload` / `sftp_mkdir` / `ssh_read_text` 的远端路径统一经 `expand_remote_home`。
+- **`transfer_preflight` 实测可写性**：SFTP 可用时以登录用户身份 `test -w`（原直接报 null），`upload_project` 在目标不可写时提前失败。
+- **`zmodem_download` 目标目录确认**：`local_dir` 不在附件目录 / 临时目录时必须人工确认（与 `sftp_download` 同一规则；目标文件名要等 offer 才知道，故不查覆盖）。
+- **协议加固**：`read_message_raw` 的 `Content-Length` 上限 64 MiB；坏帧不再带走整个会话，回 JSON-RPC `Parse error` 后继续；`resources/templates/list`、`prompts/list` 明确回空列表；`notifications/cancelled` 结束 `ssh_exec` 本地等待（任务留给 `ssh_status`）并回 `-32800`。
+- **日志脱敏**：`redact_command` 对上送/落盘的命令做形态脱敏（`-p<密码>`、`--password=`、`Authorization:`、`token=` 等）。
+- **不可信声明**：instructions 声明远端输出 / 文件内容 / 连接名均为数据；锁定期间 `ssh_status` / `zmodem_status` 只回调度状态（复用 `hide_task_details`）。
+
+**验证**：`cargo check --bin myshell-mcp` 通过（`RUSTC_WRAPPER=` 绕过本机 sccache 端口排除故障）；`cargo test --lib` 187 通过（含新增 `builtin_floor_catches_command_name_bypasses_and_whole_data_tools`、`gui_trimmed_stdout_wins_over_the_raw_pty_capture`）；`cargo test --bin myshell-mcp` 59 通过；`npm run test:ts` 通过；`npx vitest run` 11 个文件 70 个用例通过。**未做**：MCP 二进制未打包实测（GUI 通道超时与 busy 锁行为需在装包后对真实连接复测）。
+
+**取舍**：
+- 超时不自动无头重跑：非幂等命令可能执行两遍，选择结构化恢复提示 + 保留终端锁。
+- 内置底线会误伤少数良性用法（`./gradlew`、`mysql -e 'SELECT 1'`），确认一次即可；比静默放行安全。
+- `zmodem_download` 只对「目录不在附件/临时目录」确认，不逐文件覆盖检查（文件名未知）。
+- `read_message_raw` 对超大 `Content-Length` 选择断开而非跳过（帧长未知无法安全对齐）。
+
+**五问重启检查（阶段 277）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修完第二轮审计：超时后保持终端忙、`ssh_status` 与 `ssh_exec` 输出同源、内置确认底线、协议解析加固、锁定时任务输出脱敏。 |
+| 我想去哪里？ | 打包安装后用真实客户端复测 GUI 超时 → `ssh_status` → `ssh_cancel` 全链路。 |
+| 我要去哪里？ | 若超时后 `ssh_exec` 仍报 timed_out 且 stdout 为空，先看前端 `finalizeOutput` 是否拿到 sentinel 回显；`streams_merged: false` 说明走的是原文路径。 |
+| 什么可能导致偏离？ | ① 内置底线是正则 + token 位置判定，会随 shell 语法演化漏检；② 前端保留锁依赖 `client_pid`，旧版 MCP 全部落 `:0` 共享；③ `hide_task_details` 与新增字段需保持同步。 |
+| 下一步最小可验证动作？ | `ssh_exec` 一条 `sleep 90`（timeout 5）→ `delivered:true` / `timed_out:true` → 立刻再发 `ssh_exec("echo x", timeout 5)` 应得 `error_kind: busy` 并带剩余秒数 → `ssh_cancel(task_id)` 后同一条命令应成功，且 `ssh_status` 的 stdout 无 `$` 提示符。 |
+| 目标是什么？ | 调用方永远知道命令发没发、跑没跑完、该查还是该取消；危险命令不能靠拼命令名绕过确认。 |
+

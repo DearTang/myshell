@@ -57,6 +57,12 @@
 - **myui 组件导入审计**（`node scripts/audit-myui-imports.mjs`）：扫描全部 `.vue`，比对「模板里用到的 myui 组件」与「实际 import 的名字」。本项目**没有** `app.use(MyUI)` 全局注册，myui 组件必须逐个 SFC 显式导入；漏掉时 Vue 不报错，而是把 `<MyIconButton>` 退化成未知自定义元素 `<myiconbutton>`，写在它身上的 class 照常生效——按钮于是变成「有底色、有边框、没有内容」的空盒子。`vue-tsc` 抓不到这类问题（Volar 无法判断某个标签是否会在运行时被全局注册，未知标签一律放行）
 - **几何探针页**：`npm run dev` 后浏览器打开 `/popover-probe.html`、`/preset-probe.html`、`/drawer-probe.html`、`/sidebar-probe.html`，页面左上角直接输出实测的 `getBoundingClientRect()` 与排版判定。用于排查「规则进了产物却没匹配到元素」这类从源码看不出来的排版问题
 
+### 快捷键与命令面板
+- **命令面板**：Ctrl+Shift+P 打开，列出壳层可执行的动作（新建连接、打开设置、显示/隐藏 AI 助手、监控面板、侧栏、切换标签、关闭与重连当前标签、快捷命令、多窗口、反馈、关于），支持输入过滤、上下方向键导航、回车执行、Esc 关闭
+- **快捷键可改**：设置 → 外观 → 快捷键区逐条录制组合键（Esc 取消、Backspace 解除绑定）；同一组合只保留给一个动作，重复时从旧动作上摘除，避免「按了没反应」
+- **会话标签持久化**：关闭应用前打开的标签会记下来（最多 20 个），下次启动恢复成未连接的标签壳，点「重新连接」才建立会话——启动时不批量拨号，避免用户还没解锁完就堆出一串失败弹窗。可在设置 → 数据 → 会话里关闭
+- **标签条固定宽度横向滚动**：标签固定 160px，多开时标签名不再被压到三个字符；滚出视口的标签横向滚动查看，活动标签自动滚回可见区，条尾「…」可打开全量会话列表
+
 ### 连接管理
 - 支持 **SSH**、**SFTP**、**FTP** 协议
 - 连接分组管理（树形结构）
@@ -74,6 +80,11 @@
 ### 终端功能
 - 基于 xterm.js 的高性能终端模拟
 - **终端内搜索**：Ctrl+F 打开搜索条，输入即增量查找，Enter / Shift+Enter 上下一个，Esc 关闭并把焦点还给终端；无结果时显示提示
+- **终端回滚缓冲可配置**：每个终端保留的历史行数可调（1000–50000，默认 10000；xterm 原生默认只有 1000，长日志翻不动），设置 → 外观 → 终端渲染里改，已打开的终端立即生效
+- **首屏按需加载**：终端、SFTP、AI、设置与对话框在主包外独立加载，欢迎页不再预先解析 xterm / Canvas / WebGL 和整个设置中心；主 JS 从 1,520.6 KB 降到 535.6 KB（gzip 477.8 KB 降到 174.8 KB）。安全确认组件保持同步加载，不引入确认门延迟
+- **终端输出编码优化**：SSH 与本地 PTY 的原始字节改用 base64 字符串跨越 IPC，不再把每个字节展开成 JSON 数字；同口径基准吞吐由 3.7 MiB/s 提升到 14.8 MiB/s（约 4 倍），10 MiB 输出的 JSON 文本由约 42 MB 降到 14 MB，大日志输出更不容易卡顿
+- **多行粘贴确认**：从网页复制一段多行命令直接粘进终端会逐行执行（`rm -rf` 之类没有回头路）。现在非空行 ≥2 时先弹确认框并预览前 4 行，确认后才送进 PTY；单行粘贴不打扰
+- **断线自动重连**：连接掉线后按 2s / 5s / 10s 自动重试三次；用户手动关闭的标签不重连，手动点「重新连接」会取消挂起的重试
 - **Unicode 11 宽度表**：CJK 与 emoji 按现代终端口径计算宽度，中文输出与 TUI 对齐不再错位一列
 - **键盘输入即时生效**：单 pane 与多窗口模式下敲字符立刻回显、回车即刻执行，窗口尺寸实时同步给远端（此前输入被前端门禁整条吞掉，表现为「敲了没反应、enter 无效」）
 - **终端底色与菜单同源**：会话窗口的底色由一层玻璃 div 承载（颜色随主题色、透明度随「界面实心度」滑杆），xterm 自身背景恒透明只负责画字；命令输入框也不再是自己一块实底。顶栏 / 侧栏 / 终端区 / 命令栏四块实测同步变化，拖滑杆时整窗一起变透或变实。终端配色预设从此只管 16 色与光标，不再决定底色。最透档保留约 30% 的薄玻璃（对齐 ompDesktop，不随清晰度再降），避免终端浅色文字压在壁纸上读不清
@@ -97,6 +108,7 @@
 ### 文件传输
 - SFTP/FTP/FTPS 文件浏览器
 - 文件操作：上传、下载、重命名、删除
+- **与终端目录联动**：同一连接存在已连接的终端时，SFTP 工具栏出现「跳转到终端当前目录」按钮，一键定位到终端 `cd` 到的位置（复用终端的哨兵探针取 `$PWD`，3 秒超时回退）
 - **FTPS（显式/隐式 TLS）**：连接对话框选 explicit（AUTH TLS，默认 21）或 implicit（默认 990），rustls + Mozilla 根证书链，证书校验始终开启
 - **FTP/FTPS 上传下载**：与 SFTP 同一套传输 UI（进度浮层 / 取消 / 错误列表）；FTP 无并行数据连接能力，下载按顺序执行
 - **文件夹递归下载**：勾选文件夹一键下载整个子树（空目录保留，符号链接循环有深度保护），本地按 `<目标目录>/<文件夹名>/...` 镜像；远端文件名严格按单一路径组件校验（反斜杠/盘符/保留设备名等非法名报错跳过），构建目标前检查符号链接，杜绝越出下载目录
@@ -217,16 +229,21 @@ Vault 解锁：使用 `--passphrase` 参数，或交互式提示。
 ```
 
 > **安全模型**：MCP server 不存储 vault 密码，也不持有解密密钥。所有服务器访问必须经过 MyShell GUI——ssh_exec 在 GUI 终端标签页内执行（用户已在 GUI 中解锁 vault），SFTP 工具通过 IPC 向 GUI 请求解密后的连接凭证。GUI↔MCP 的 localhost IPC 桥要求**每条命令携带随机会话令牌**（写入用户配置目录的端口文件中，受用户目录 ACL 保护；令牌缺失/错误一律在分发动作前拒绝），本机其他用户的进程无法再窃取凭证。端口文件带看门狗自愈（被误删后 5 秒内自动重发布），MCP 在启动 GUI 前探测 myshell.exe 进程存活，不会对运行中的 GUI 盲目启动第二实例。**所有工具（除 `vault_status` / `mcp_health` 与任务状态查询）都要求保险库已解锁**：GUI 未运行时 MCP 自动拉起应用（含识别并清理崩溃残留的 IPC 端口文件）；保险库锁定时先把 MyShell 窗口置顶（密码门正对用户），再**在本次调用内等待解锁，最长 20 秒**——期间输入主密码则本次调用直接继续执行，超时才返回结构化的「保险库未解锁」错误（20 秒上限刻意低于客户端约 30 秒请求预算，不会死等成传输超时）。锁定状态下连 `list_connections` 都不可用，AI 无法获取任何连接元数据。
-暴露 27 个 MCP 工具：`vault_status`、`mcp_health`、`list_connections`、`ssh_exec`、`ssh_exec_many`、`ssh_run`、`ssh_status`、`ssh_wait`、`ssh_cancel`、`ssh_read_text`、`ssh_write_text`、`sftp_list`、`sftp_download`、`sftp_upload`、`sftp_mkdir`、`sftp_remove`、`sftp_rename`、`upload_project`、`download_project`、`transfer_preflight`、`test_connection`、`screenshot_terminal`、`open_in_gui`、`zmodem_download`、`zmodem_upload`、`zmodem_status`。连接参数支持 name / group-path / host-IP；重名场景按工具类型消歧。
+暴露 26 个 MCP 工具：`vault_status`、`mcp_health`、`list_connections`、`ssh_exec`、`ssh_exec_many`、`ssh_run`、`ssh_status`、`ssh_wait`、`ssh_cancel`、`ssh_read_text`、`ssh_write_text`、`sftp_list`、`sftp_download`、`sftp_upload`、`sftp_mkdir`、`sftp_remove`、`sftp_rename`、`upload_project`、`download_project`、`transfer_preflight`、`test_connection`、`screenshot_terminal`、`open_in_gui`、`zmodem_download`、`zmodem_upload`、`zmodem_status`。连接参数支持 name / group-path / host-IP；重名场景按工具类型消歧。每个工具都带 `annotations`（只读 / 破坏性 / 幂等 / 开放世界）与 `outputSchema`。
 
-- **预检与版本诊断**：`mcp_health` 报告 GUI/IPC、保险库、附件目录、`gui_version` / `mcp_version` / `versions_match`、`error_log_path` 与 `detailed` 诊断，是批量调用、传输、截图前的入口。`vault_status` 与 `mcp_health` 免登录门禁；保险库锁定时工具调用内最多等待 20 秒解锁，仍失败才用 `vault_status` 兜底轮询。
+- **预检与版本诊断**：`mcp_health` 报告 GUI/IPC、保险库、附件目录、`gui_version` / `mcp_version` / `versions_match`、`error_log_path` 与 `detailed` 诊断，是批量调用、传输、截图前的入口。`ready` 只代表这些前置条件；`exec_gui_ready` / `sftp_ready` / `zmodem_ready` 说明各执行通道在本机一侧是否可用（远端是否支持 SFTP 或 lrzsz 仍需对具体连接调 `transfer_preflight`）。`vault_status` 与 `mcp_health` 免登录门禁；保险库锁定时工具调用内最多等待 20 秒解锁，仍失败才用 `vault_status` 兜底轮询。
 - **执行与等待分离**：`ssh_exec` 超时返回 `task_id`；`ssh_status` 支持 `cursor` / `next_cursor` 增量读取，状态为 `running` / `confirming` / `succeeded` / `failed` / `cancelled` / `timed_out` / `unknown`。`ssh_wait(task_id, timeout)` 超时**只结束等待，不杀任务**。`ssh_run` 支持 `max_runtime_secs` 与 `idle_timeout_secs`。
+- **超时后不用猜**：任务结果带 `delivered`（命令是否已写入远端）、`completed`（是否确认跑完）与 `hint`（下一步）。等待超时不是终止——远端进程不会被杀死，`delivered: false` 表示什么都没发生、可以安全重试，`delivered: true` 时先 `ssh_status` 再决定。
 - **完整输出与取消语义**：任务返回 `truncated`、`total_bytes`、`stdout_bytes`、`stderr_bytes`、`output_file`、`exit_code`、`timed_out`、`possible_remote_still_running`；截断时读完整输出文件。`ssh_cancel` 对 SSH 命令与 ZMODEM 传输统一发出终止请求，但**请求受理不等于已经退出**，需继续查询状态。
-- **批量执行**：`ssh_exec_many` 用 `targets` 逐机指定命令，`max_concurrency` 默认 4，支持 JSON/CSV；部分失败用 `batch_id` + `retry_failed_only` 只补失败目标。一次确认覆盖整批，每台完整输出落盘。
+- **目录分页**：`sftp_list` 支持 `limit` / `offset` / `include_hidden` / `sort`，返回 `entries` 与 `total` / `has_more`；目录一次读全后本地分页，不传 `limit` 时行为与之前一致。
+- **批量执行**：`ssh_exec_many` 用 `targets` 逐机指定命令，`max_concurrency` 默认 4，结果写 `manifest.json` 与 `summary.csv`；部分失败用 `batch_id` + `retry_failed_only` 只补失败目标。一次确认覆盖整批，每台完整输出落盘。
 - **安全传参与文件写入**：复杂命令用 `command_b64`；`ssh_read_text` 直接读远端文本；凭据、配置、脚本用 `ssh_write_text` + `content_b64` 经 SFTP 写入，**不要用 heredoc/echo**。`ssh_exec` 可选 `exec_channel`（`gui` 默认可见终端 / `pipe` 直连 SSH exec）。
 - **传输通道与覆盖确认**：`transfer_preflight` 在上传/下载前检查条件。`sftp_upload` 支持 `remote_dir` + `remote_name`，兼容 `remote_path`；覆盖需人工确认。**明确指定 SFTP 时不要先试 ZMODEM**；仅在 SFTP 不可用且允许换通道时使用 `zmodem_*`。
 - **截图与 GUI 联动**：`screenshot_terminal(return_image: true)` 保存截图并返回图片；`open_in_gui` 打开或聚焦指定连接的终端/SFTP 标签页。
 - **失败恢复与人工确认**：失败带机器可读 `error_kind` 与 `hint`；`delivered: true` 的非幂等命令先确认再重试。**超时先查询状态，再决定等待或重试**。命令与不可逆文件操作需在 MyShell 界面内确认，AI 无法绕过；用户拒绝即硬停止，不重试、不换工具绕过。完整场景选型与恢复表见 [MCP 接入规范](docs/mcp-integration-spec.md)。
+- **超时后终端保持忙**：`gui` 通道命令超时后不会自动改用无头通道重跑（非幂等命令可能执行两次）；阻塞期间对同一连接的下一命令直接得到 `error_kind: busy` 与剩余等待秒数，要真正结束就 `ssh_cancel(task_id)`（发 Ctrl+C 并释放锁）。`ssh_status` 返回与 `ssh_exec` 同一份裁剪输出（`streams_merged: true`），PTY 原文只在 `output_file`。
+- **不可配置的确认底线**：命令名拼接（`$'rm'`、变量、`builtin`）、`.` 内建、执行 `./` 或 `/tmp/` 下的文件、`install` / `sponge` / `unlink` / `patch`、数据库与存储命令（`mysql` / `psql` / `redis-cli` / `zfs` / `lvremove` …）、`tar -x` / `awk -i inplace` / `find -fprint*` 即使用户清空黑名单也要求人工确认。
+- **结构化结果**：客户端协商到协议 2025-06-18 时，所有工具的业务字段放进 `structuredContent`（与各自的 `outputSchema` 对应），`content` 只留一行摘要与图片；更旧的协议版本继续收到扁平字段，行为不变。`initialize` 的 instructions 只保留规则，流程细节通过 `resources/read` 读取 `myshell://guide/execution`、`myshell://guide/safety`、`myshell://guide/transfers`。
 
 ## 更新日志
 
@@ -1192,9 +1209,9 @@ AI 助手集成。
 
 | 层级 | 技术 |
 |------|------|
-| 前端框架 | Vue 3 + TypeScript + Element Plus + myui（统一界面框架） |
+| 前端框架 | Vue 3 + TypeScript + myui（统一界面框架，Element Plus 已移除） |
 | 桌面框架 | Tauri v2 |
-| 终端模拟 | xterm.js + FitAddon + WebLinksAddon |
+| 终端模拟 | xterm.js + FitAddon + WebLinksAddon + SearchAddon |
 | 后端语言 | Rust |
 | SSH 协议 | russh + russh-sftp |
 | FTP 协议 | suppaftp |
@@ -1208,16 +1225,26 @@ AI 助手集成。
 myShell/
 ├── src/                      # Vue 3 前端（myui 组件库）
 │   ├── components/           # UI 组件
-│   │   ├── App.tsx           # 主应用入口
-│   │   ├── Sidebar.tsx       # 连接管理侧边栏
-│   │   ├── TerminalPanel.tsx # 终端面板
-│   │   ├── SftpPanel.tsx     # SFTP 文件浏览器
-│   │   ├── CommandBar.tsx    # 命令历史栏
-│   │   ├── SettingsPanel.tsx # 设置面板
+│   │   ├── App.vue           # 应用外壳（AppShell）
+│   │   ├── AppSidebar.vue    # 连接管理侧边栏
+│   │   ├── TerminalPanel.vue # 终端面板（xterm 生命周期装配）
+│   │   ├── TerminalDropOverlay.vue # 拖拽上传浮层（纯展示）
+│   │   ├── CommandPalette.vue # 命令面板（Ctrl+Shift+P）
+│   │   ├── SftpPanel.vue     # SFTP 文件浏览器
+│   │   ├── CommandBar.vue    # 命令历史栏
+│   │   ├── SettingsDrawer.vue # 设置抽屉
 │   │   └── ...
+│   ├── composables/          # 跨组件复用的组合式函数
+│   │   ├── useXtermSession.ts  # xterm 实例 / 渲染器 / 输出管道 / cwd 探针
+│   │   ├── useZmodemSession.ts # ZMODEM 会话事件与 UI 状态
+│   │   ├── useDropUpload.ts    # 拖拽上传（通道选择 / 冲突 / 落点判定）
+│   │   ├── useTerminalSearch.ts # 终端内搜索
+│   │   ├── useTerminalAppearance.ts # 主题 / 字体 / 字号 / 回滚缓冲热更新
+│   │   └── useTerminalActions.ts # 截图 / 修复 tty / 壳层动作注册
+│   ├── store/                # Pinia 之外的响应式单例（ui / sessions / shortcuts…）
 │   ├── utils/                # 工具函数
 │   ├── api.ts                # Tauri 命令封装
-│   └── main.tsx              # 入口文件
+│   └── main.ts               # 入口文件
 ├── src-tauri/                # Rust 后端
 │   ├── src/
 │   │   ├── main.rs           # Tauri 命令定义
@@ -1312,6 +1339,15 @@ npm run test:rust
 # 同时检查
 npm run test:compile
 ```
+
+### 性能基准
+
+```bash
+# 10 万行（7.2 MB）文本完整写入 xterm，预热后测 3 次
+npm run bench:terminal
+```
+
+基准使用 xterm 默认 DOM 渲染器，覆盖解析、缓冲维护与渲染节流后的 DOM 更新，输出 `elapsedMs`。它不替代 Canvas/WebGL 与真实 WebView2 的性能验证，也不设硬性速度门槛；Rust 输出吞吐基准由 CI 单独运行。
 
 ## 配置文件
 

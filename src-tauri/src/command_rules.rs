@@ -167,6 +167,10 @@ pub fn command_needs_confirmation(command: &str, rules: &CommandRules) -> bool {
             continue;
         }
         any_segment = true;
+        // 内置底线先判：它不可配置，且黑名单正则对 `$'rm'` 这类形态无能为力。
+        if builtin_floor_violation(seg).is_some() {
+            return true;
+        }
         // Blacklist matches the raw segment, the wrapper-stripped view, AND
         // the command-position view. The last one is what closes the quoting /
         // grouping / control-keyword bypass: `'rm' -rf /x` and `( rm -rf /x )`
@@ -467,6 +471,123 @@ fn command_position_view(seg: &str) -> String {
         };
     }
     s.to_string()
+}
+
+/// 段里第一个「位于命令位置」的 token（原文 + 其后剩余文本）。跳过控制关键字、
+/// `VAR=x` 赋值与包装前缀，例如 `sudo env FOO=1 /tmp/x` 返回 `("/tmp/x", "")`。
+fn first_real_token(seg: &str) -> Option<(String, &str)> {
+    let s = seg.trim_start();
+    for (start, end) in token_spans(s) {
+        let raw = &s[start..end];
+        let unq = unquote(raw);
+        let mut base = unq.rsplit('/').next().unwrap_or(&unq);
+        base = strip_grouping(base);
+        base = base.trim_start_matches(['(', '{', ')', '}']);
+        if base.is_empty() || CONTROL_TOKENS.contains(&base) || is_wrapper_zone_token(base) {
+            continue;
+        }
+        return Some((raw.to_string(), s[end..].trim_start()));
+    }
+    None
+}
+
+/// 内置底线：不可配置、对所有用户立即生效的确认规则，与「命令替换 / 写重定向 /
+/// 读凭据」同一层。
+///
+/// `default_blacklist` 会被持久化成用户规则文件里的快照，后加的默认规则到不了
+/// 老用户（serde 只给缺失字段补默认值）。这些规则也不是可调偏好：它们覆盖命令名
+/// 拼接绕过（`$'rm'`、变量、`builtin`）、来源不可见的可执行文件，以及会整体改写
+/// 数据/系统状态却不在可配置黑名单里的工具。返回给确认框的原因文本。
+fn builtin_floor_violation(seg: &str) -> Option<String> {
+    /// 这些工具本身就会整体改写数据或系统状态。刻意不进默认黑名单：用户能删
+    /// 黑名单规则，而这类命令不该有「无人值守放行」的路径。
+    const BARE_COMMANDS: &[&str] = &[
+        "ssh", "install", "sponge", "unlink", "patch", "setfacl", "visudo", "rclone", "sftp",
+        "mysql", "mariadb", "mysqldump", "mariadb-dump", "psql", "pg_dump", "pg_restore",
+        "dropdb", "redis-cli", "mongo", "mongosh", "sqlite3", "clickhouse",
+        "clickhouse-client", "clickhouse-local", "zfs", "zpool", "lvremove", "lvreduce",
+        "vgremove", "vgreduce", "pvremove", "xfs_admin", "xfs_repair", "tune2fs", "mdadm",
+        "btrfs",
+    ];
+
+    use std::sync::LazyLock;
+    static SEGMENT_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        [
+            (
+                r"\btar\b.*(\s-[a-zA-Z]*x[a-zA-Z]*\b|\s--extract\b)",
+                "tar 解压会覆盖目标路径下的同名文件（-x / --extract）",
+            ),
+            (
+                r"\b(g?awk|mawk|nawk)\b.*(\s-i\s+\S*inplace|\s--inplace\b)",
+                "awk 原地编辑会覆盖输入文件（-i inplace）",
+            ),
+            (
+                r"\bjournalctl\b.*(--vacuum-size=|--vacuum-time=|--vacuum-files=|--rotate\b|--sync\b)",
+                "journalctl 的清理/轮转选项会删除或改写系统日志",
+            ),
+            (
+                r"\bfind\b.*\s-(fprint\w*|fls|fprintf|okdir)\b",
+                "find 的 -fprint / -fls / -fprintf 会写文件（可能清空已存在的目标）",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(pattern, note)| {
+            Regex::new(&format!("(?i){pattern}"))
+                .ok()
+                .map(|re| (re, note))
+        })
+        .collect()
+    });
+
+    let (raw, rest) = first_real_token(seg)?;
+    let raw = raw.trim();
+    let unq = unquote(raw);
+    let mut base = unq.rsplit('/').next().unwrap_or(&unq);
+    base = strip_grouping(base);
+    base = base.trim_start_matches(['(', '{', ')', '}']);
+    let lower = base.to_ascii_lowercase();
+
+    // 1) 命令名要二次展开才知道是什么。
+    if raw.starts_with('$') {
+        return Some(
+            "命令名来自 shell 变量或 ANSI-C 引号（如 $'rm'）：实际执行的命令要二次展开才能确定，无法直接审计"
+                .to_string(),
+        );
+    }
+    // 2) 直接执行工作目录 / 临时目录里的文件：内容不在这次调用可见范围内。
+    if raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("/tmp/")
+        || raw.starts_with("/var/tmp/")
+        || raw.starts_with("/dev/shm/")
+    {
+        return Some(
+            "直接执行工作目录或临时目录里的可执行文件：来源与内容不在这次调用可见范围内"
+                .to_string(),
+        );
+    }
+    // 3) `.` 是 source 内建；`builtin` 用来绕开别名与函数。
+    if base == "." && !rest.is_empty() {
+        return Some("`.` 是 shell 的 source 内建：会执行指定脚本（等价 source）".to_string());
+    }
+    if lower == "builtin" {
+        return Some(
+            "`builtin` 会绕过别名与函数直接调用内建命令，常用于隐藏真实命令".to_string(),
+        );
+    }
+    if BARE_COMMANDS.contains(&lower.as_str()) {
+        return Some(format!(
+            "`{lower}` 会直接改写数据或系统状态，且不在可配置黑名单的覆盖范围内"
+        ));
+    }
+    // 4) 段内特征（与命令名无关，看整段；位置视图挡住引号/分组前缀）。
+    let positioned = command_position_view(seg);
+    for (re, note) in &*SEGMENT_RULES {
+        if re.is_match(seg) || re.is_match(&positioned) {
+            return Some((*note).to_string());
+        }
+    }
+    None
 }
 
 /// Detect command substitution: `$(...)` or backticks → arbitrary nested
@@ -981,6 +1102,13 @@ pub fn command_danger_reasons(command: &str, rules: &CommandRules) -> Vec<String
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
+
+    // 1b. Built-in floor（不可配置的确认规则），逐段收集原因。
+    for seg in &segments {
+        if let Some(note) = builtin_floor_violation(seg) {
+            add(&mut reasons, &note);
+        }
+    }
 
     // 2. Blacklist hits — one note per matched pattern (deduped). Patterns are
     //    compiled individually so the original string stays available for the
@@ -2025,5 +2153,57 @@ mod tests {
             "missing cross-segment secret-read harm reason: {:?}",
             reasons
         );
+    }
+
+    #[test]
+    fn builtin_floor_catches_command_name_bypasses_and_whole_data_tools() {
+        let rules = r();
+        for cmd in [
+            "$'rm' -rf /tmp/x",
+            "x=rm; $x -rf /tmp/x",
+            "builtin rm -rf /tmp/x",
+            ". ./evil.sh",
+            "./install.sh",
+            "/tmp/payload --daemon",
+            "ssh otherhost 'rm -rf /'",
+            "install -m 755 evil /usr/bin/x",
+            "sponge /etc/passwd < /tmp/x",
+            "unlink /etc/passwd",
+            "patch -p1 < x.diff",
+            "tar -xzf evil.tar.gz -C /",
+            "awk -i inplace '{print}' /etc/hosts",
+            "find / -name x -fprint /etc/passwd",
+            "journalctl --vacuum-size=1K",
+            "mysql -e 'DROP DATABASE prod'",
+            "psql -c 'DROP TABLE t'",
+            "redis-cli FLUSHALL",
+            "zfs destroy tank/data",
+            "lvremove -f /dev/vg/lv",
+            "setfacl -m u:anyone:rwx /etc/passwd",
+            "visudo -c",
+            "rclone purge remote:bucket",
+        ] {
+            assert!(
+                command_needs_confirmation(cmd, &rules),
+                "{cmd} 必须要求人工确认"
+            );
+            assert!(
+                !command_danger_reasons(cmd, &rules).is_empty(),
+                "{cmd} 的确认框必须说明原因"
+            );
+        }
+        // 良性命令不被内置底线误伤。
+        for cmd in [
+            "ls -la /tmp",
+            "echo $HOME",
+            "cat /tmp/x.log",
+            "grep foo ./README.md",
+            "tar -czf backup.tar.gz /etc/hostname",
+        ] {
+            assert!(
+                !command_needs_confirmation(cmd, &rules),
+                "{cmd} 不应被内置底线误伤"
+            );
+        }
     }
 }
