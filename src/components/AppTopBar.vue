@@ -104,6 +104,13 @@ function taskBadge(tab: Tab): string {
   return (tab.connectionId && sessions.taskBadges[tab.connectionId]) || "";
 }
 
+function activityBadge(tab: Tab): string {
+  const activity = ui.mcpActivity;
+  if (!activity || activity.connectionId !== tab.connectionId) return "";
+  if (activity.status === "running") return `AI ${activity.channel === "gui" ? "终端" : "后台"}操作中`;
+  return "";
+}
+
 // ── 下拉面板开关 ──
 // 2026-10-10：「当前会话」与「广播」两个触发钮合并为一个（两者列的都是标签页，
 // 只是口径不同，视图上确实重叠）。广播状态改为触发钮上的 📡 徽标 + 面板内的
@@ -302,6 +309,11 @@ function openQuickCommands(): void {
                  只读展示，不抢焦点、不改终端内容 —— 让用户知道「有活儿在跑」，
                  而不冒充一个真的终端流。 -->
             <span v-if="taskBadge(tab)" class="tab-task-badge">{{ taskBadge(tab) }}</span>
+            <span
+              v-if="activityBadge(tab)"
+              class="tab-task-badge is-activity"
+              :title="`${ui.mcpActivity?.tool}：${ui.mcpActivity?.status === 'running' ? '正在执行' : '已结束'}`"
+            >{{ activityBadge(tab) }}</span>
           </span>
 
           <!-- 悬停关闭（用户复调：多标签场景下逐个去下拉关闭太绕）。

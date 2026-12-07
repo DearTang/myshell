@@ -8,8 +8,13 @@ import { toast } from "myui";
 import {
   checkCommandConfirmation,
   checkCommandDangerReasons,
+  addCommandHistory,
+  auditRecordCommand,
+  focusMainWindow,
   mcpConfirmResult,
   mcpExecResult,
+  mcpCheckSessionAllowed,
+  mcpSetSessionAllowed,
   mcpTaskUpdate,
   onSshOutput,
   readFileBase64,
@@ -18,11 +23,12 @@ import {
   sshSend,
 } from "../api";
 import { connectionsStore } from "../store/connections";
-import { sessions, connect, reconnectOne, getTab, getTerminal } from "../store/sessions";
-import { showMcpConfirm, ui } from "../store/ui";
+import { sessions, connect, reconnectOne, getTab, getTerminal, setActiveTab } from "../store/sessions";
+import { showMcpConfirm, setMcpSessionAllowed, mcpSessionAllowed, revokeMcpSessionAllowed, ui } from "../store/ui";
 import { captureTerminalToDataUrl } from "../utils/screenshot";
 import { stripFromAnsiPosition } from "../utils/ansi";
 import { execHardTimeoutOutcome, execWatchdogOutcome } from "./mcpExecTimeout";
+import { upsertMcpActivity } from "./mcpActivity";
 
 interface McpGuiCommand {
   action: string;
@@ -46,14 +52,32 @@ interface McpGuiCommand {
   /** 调用方进程标识（myshell-mcp 的 pid）：exec 通道按 (连接, pid) 隔离终端
    *  标签 —— 每个 MCP 客户端进程一条独立持久 shell，多进程不串台。 */
   client_pid?: number;
+  client_instance_id?: string;
   /** `mcp_confirm`（不可逆文件操作确认）：被请求的操作名称，如「上传文件（可能覆盖）」 */
   operation?: string;
   /** `mcp_confirm`：目标连接名，用于弹窗标题 */
   connection_name?: string;
-  /** `mcp_confirm`：完整详情（路径、目标对象），展示给用户判断影响面 */
+  /** `mcp_confirm`：完整详情（路径、目标对象），展示给用户判断影响面。
+   *  `mcp_activity`：输入摘要（命令已解 base64 并脱敏，截断预览）。 */
   detail?: string;
   /** `exec_task_progress`：MCP 后台任务（ssh_run）的阶段文案。null = 清除角标 */
   label?: string | null;
+  /** `mcp_activity`：工具、通道与状态。detail/result 是截断预览，
+   *  只用于 GUI 内存面板；文件内容类工具不会携带正文。 */
+  tool?: string;
+  channel?: string;
+  operation_id?: string;
+  status?: "running" | "succeeded" | "failed";
+  /** `mcp_activity`：结果摘要（stdout 开头或错误文本）。 */
+  result?: string;
+  error?: string;
+  exit_code?: number | null;
+  duration_ms?: number;
+  started_at?: number;
+  /** `mcp_confirm`：实际授权范围（连接名）。 */
+  scopes?: string[];
+  /** `mcp_activity`：调用方给出的连接名或 ID。 */
+  connection?: string;
 }
 
 // 每连接执行锁：连接 id → 加锁时刻。交互式 PTY 串行执行，上一条没跑完时
@@ -219,8 +243,35 @@ function focusTabIfIdle(tabId: string): void {
   if (sessions.activeTabId === null) sessions.activeTabId = tabId;
 }
 
+/**
+ * 给 MCP 专用标签加可识别后缀。用户手工打开的标签永远不会走这里 ——
+ * 标签名是「哪些输出属于 AI」最直观的线索，也避免用户误在 AI 会话里手动输入。
+ */
+function markMcpTab(tabId: string): void {
+  const tab = getTab(tabId);
+  if (!tab || tab.name.endsWith(" · AI")) return;
+  tab.name = `${tab.name} · AI`;
+}
+
+/**
+ * 人工确认必须出现在用户眼前：聚焦窗口并切到对应连接标签。
+ *
+ * 只有确认路径调用 —— 普通 MCP 执行（exec / ssh_run / 截图 / 后台任务更新）
+ * 一律不聚焦、不切标签。一个用户看不见的确认框会把 AI 卡到超时并按拒绝处理。
+ */
+function revealForConfirmation(connectionId?: string, connectionName?: string): void {
+  void focusMainWindow().catch(() => {});
+  const id =
+    connectionId ||
+    connectionsStore.connections.find((c) => c.name === connectionName)?.id;
+  const tab = id
+    ? sessions.tabs.find((t) => t.connectionId === id && t.type === "terminal")
+    : undefined;
+  if (tab) sessions.activeTabId = tab.id;
+}
+
 export async function startMcpBridge(): Promise<UnlistenFn> {
-  const unlisten = await listen<McpGuiCommand>("mcp-gui-command", (event) => {
+  const unlisten = await listen<McpGuiCommand>("mcp-gui-command", async (event) => {
     const { action, connection_id } = event.payload;
 
     // ── mcp_confirm：不可逆文件操作的人工确认（GUI 内渲染）──
@@ -241,11 +292,26 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       // resolver until the user clicks, and the decision goes back over IPC.
       // dialog 的 command 字段渲染全文并做危险片段高亮；detail 一并传入，
       // 用户能看到完整对象与目标路径。
+      // 不可逆文件操作的确认必须可见：聚焦窗口并切到对应连接。
+      revealForConfirmation(connection_id, connection_name);
       void showMcpConfirm(
         `${operation}\n\n${detail}`,
         connection_name || "MyShell",
         [],
-      ).then((decision) => mcpConfirmResult(request_id, decision));
+        event.payload.scopes?.[0] || connection_name || "MyShell",
+        event.payload.client_instance_id || "",
+      ).then(async (decision) => {
+        const clientInstanceId = event.payload.client_instance_id || "";
+        if (decision === "session") {
+          for (const scope of event.payload.scopes?.length ? event.payload.scopes : [connection_name || "MyShell"]) {
+            const connectionId = connectionsStore.connections.find((c) => c.id === scope || c.name === scope)?.id || scope;
+            const grantKey = `${clientInstanceId}:${connectionId}`;
+            setMcpSessionAllowed(grantKey, true);
+            await mcpSetSessionAllowed(connectionId, clientInstanceId, true).catch(() => {});
+          }
+        }
+        await mcpConfirmResult(request_id, decision);
+      });
       return;
     }
 
@@ -253,6 +319,52 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     if (action === "cancel_task" && event.payload.task_id) {
       const task = mcpExecTasks.get(event.payload.task_id);
       if (task && task.connectionId === connection_id) task.cancel();
+      return;
+    }
+
+    if (action === "mcp_activity") {
+      const connection = event.payload.connection || connection_id || "";
+      const config = connectionsStore.connections.find((c) => c.id === connection || c.name === connection);
+      const tool = event.payload.tool || "MCP";
+      const status = event.payload.status || "running";
+      const channel = event.payload.channel || "headless";
+      const operationId = event.payload.operation_id || `${tool}-${Date.now()}`;
+      const connectionId = config?.id || connection;
+      const connectionName = config?.name || connection || "—";
+      ui.mcpActivity = {
+        operationId,
+        connectionId,
+        connectionName,
+        tool,
+        channel,
+        status,
+      };
+      // 记录全部通道（gui / pipe / ssh_run / ssh_read_text / headless 降级），
+      // 只存内存、不会持久化。同一个 operation_id 的完成事件原地合并。
+      ui.mcpActivityLog = upsertMcpActivity(ui.mcpActivityLog, {
+        operationId,
+        connectionId,
+        connectionName,
+        tool,
+        channel,
+        status,
+        clientPid: event.payload.client_pid ?? 0,
+        detail: event.payload.detail,
+        result: event.payload.result,
+        error: event.payload.error,
+        exitCode: event.payload.exit_code,
+        durationMs: event.payload.duration_ms,
+        startedAt: event.payload.started_at,
+        updatedAt: Date.now(),
+      });
+      // 降级是唯一「命令执行了但终端里什么都没有」的路径：用户以为没执行，
+      // 实际已在后台跑完。只在完成事件提示一次，不反复打扰。
+      if (status !== "running" && channel === "headless_fallback") {
+        toast("这条 MCP 命令未出现在终端：GUI 路径失败，已改为后台执行", {
+          type: "warning",
+          duration: 8000,
+        });
+      }
       return;
     }
 
@@ -384,8 +496,11 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
       // 没有已连接的终端标签页：开一个新标签并等它连上后截图。
       // 复用 exec_in_tab 的新建 tab 路径语义（快照 id 识别本次新建的那个）。
+      // 同样不抢前台：截图是后台请求，连上后只在用户原本没有活动标签时占位。
+      const activeBefore = sessions.activeTabId;
       const idsBefore = new Set(sessions.tabs.map((t) => t.id));
       connect(config);
+      sessions.activeTabId = activeBefore;
       let attempts = 0;
       // 30s 轮询上限（60 × 500ms），与三端超时预算对齐：GUI 侧 IPC 等 45s、
       // MCP 侧读 50s，都比这里大 —— 宁可 GUI 先超时回一条结构化错误，
@@ -405,6 +520,8 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         if (tab?.sessionId && tab.status === "connected") {
           clearInterval(checkInterval);
           activeScreenshotPolls.delete(checkInterval);
+          markMcpTab(tab.id);
+          if (activeBefore === null) focusTabIfIdle(tab.id);
           captureTab(tab.id);
         } else if (attempts >= maxAttempts) {
           clearInterval(checkInterval);
@@ -477,15 +594,19 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         }
       }
       mcpExecLocks.set(processKey, Date.now());
-      // 会话级授权标记：用户在本次确认框点了「本轮会话均允许」时为 true，
-      // 随执行结果回传 MCP（其进程内记住，后续所有确认点直接放行）。
-      let sessionAllowedGranted = false;
-      // MCP 侧传入的会话授权（Rust 进程内标志）。GUI 是权威判定方：用户在顶栏
-      // 撤销后（mcpSessionAllowed=false），此字段被忽略并回带 session_revoked。
-      const mcpClaimsSessionAllowed = event.payload.session_allowed === true;
-      const sessionAllowedByMcp = mcpClaimsSessionAllowed && ui.mcpSessionAllowed;
+      const sessionAllowedGranted = false;
+      const clientInstanceId = event.payload.client_instance_id || "";
+      const grantScope = `${clientInstanceId}:${connection_id}`;
+      let sessionAllowedByMcp = false;
+      if (clientInstanceId) {
+        try {
+          sessionAllowedByMcp = await mcpCheckSessionAllowed(connection_id, clientInstanceId);
+        } catch (e) {
+          console.warn("[mcp-gui] 授权查询失败，按未授权处理:", e);
+        }
+      }
       // 撤销信号：MCP 声称已授权但 GUI 已撤销 → 让 MCP 清除自己的标志
-      const sessionRevoked = mcpClaimsSessionAllowed && !ui.mcpSessionAllowed;
+      const sessionRevoked = event.payload.session_allowed === true && !sessionAllowedByMcp;
 
       // 所有完成路径都要释放锁 + 回传结果。
       // command_sent 必须如实反映「命令是否已经写进 PTY」——MCP 侧据此决定
@@ -565,7 +686,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           command_sent: commandSent,
           executed_in: "gui",
         };
-        if (sessionAllowedGranted) payload.session_allowed = true;
+        if (mcpSessionAllowed(grantScope)) payload.session_allowed = true;
         if (sessionRevoked) payload.session_revoked = true;
         if (taskId) {
           const {
@@ -590,6 +711,17 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             session_id: taskSessionId,
             tab_id: taskTabId,
           });
+        }
+        if (commandSent) {
+          void auditRecordCommand({
+            createdAt: Date.now(),
+            connectionId: connection_id,
+            connectionName: config.name || connection_id,
+            source: "mcp",
+            command,
+            exitCode: typeof result.exit_code === "number" ? result.exit_code : null,
+            result: result.ok ? "执行成功" : result.error || execStatus,
+          }).catch(() => {});
         }
         mcpExecResult(requestId, payload);
       };
@@ -640,16 +772,14 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         });
       }, timeoutMs + 9_000);
 
-      // 进程级标签解析：优先用注册表里本进程自己的标签（且仍存活）；
-      // 旧版 MCP（无 client_pid → pid=0）回落到历史行为「任一同连接终端标签」，
-      // 保证新旧二进制共存期间不炸。
+      // 进程级标签解析：只复用注册表里本进程自己的标签（且仍存活）。
+      // 旧版 MCP（无 client_pid）曾
+      // 回落到「任一同连接终端标签」——那会把 AI 的输出写进用户手工打开的
+      // 会话，违反进程隔离。现在宁可多开一条 AI 专用标签。
       const registeredId = mcpProcessTabs.get(processKey);
-      let existingTab = registeredId
+      const existingTab = registeredId
         ? sessions.tabs.find((t) => t.id === registeredId && t.connectionId === connection_id && t.type === "terminal")
         : undefined;
-      if (!existingTab && !event.payload.client_pid) {
-        existingTab = sessions.tabs.find((t) => t.connectionId === connection_id && t.type === "terminal");
-      }
       if (existingTab) mcpProcessTabs.set(processKey, existingTab.id);
       if (existingTab?.status === "disconnected" || existingTab?.status === "error") {
         updateTask({
@@ -690,17 +820,20 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
           if (needsConfirm) {
             updateTask({ status: "confirming", phase: "awaiting_confirmation", session_id: taskSessionId });
+            // 唯一允许抢前台的 exec 路径：确认框必须可见。普通执行不聚焦。
+            void focusMainWindow().catch(() => {});
+            setActiveTab(tabId);
             const connectionName = config.name || connection_id;
+            const scope = connection_id;
             const reasons = await checkCommandDangerReasons(command).catch(() => [] as string[]);
             if (policyError) {
               reasons.unshift(`⚠ 无法校验命令规则（${policyError}），已按需确认处理`);
             }
-            const decision = await showMcpConfirm(command, connectionName, reasons);
+            const decision = await showMcpConfirm(command, connectionName, reasons, scope, clientInstanceId);
             if (decision === "session") {
-              // 本轮会话均允许：标记本次结果带 session_allowed，并立即执行本条命令。
-              // MCP 服务器收到该标记后在自身进程内记住授权（进程生命周期 = 一轮
-              // AI 会话），后续所有高危命令跳过确认直接执行。
-              sessionAllowedGranted = true;
+              const grantKey = `${clientInstanceId}:${connection_id}`;
+              setMcpSessionAllowed(grantKey, true);
+              await mcpSetSessionAllowed(connection_id, clientInstanceId, true).catch(() => {});
             } else if (decision === "deny") {
               finishExec({
                 ok: false,
@@ -995,6 +1128,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           // 从这一刻起命令已经在远端跑了——后续任何失败（硬超时、sentinel 丢失、
           // IPC 断开）都必须在结果里如实标记，MCP 才知道不能无头重跑。
           commandSent = true;
+          void addCommandHistory(connection_id, command).catch(() => {});
           await new Promise<void>((resolve) => setTimeout(resolve, 80));
           if (done || timedOut) clearInterval(idleCheck);
           if (settled) return;
@@ -1077,12 +1211,17 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // 不能再按 connectionId 找“任一已连接终端标签”——本进程的新标签还在
         // 握手时，其它进程的旧标签可能已连接，那样会登错标签、隔离失效。
         // 用「调用前已有标签 id 快照」识别新增的那一个。
+        //
+        // 不抢前台：connect() 会把新标签设为活动，这里立即恢复用户原来的
+        // 选择。MCP 输出写在后台标签里，用户想看时会自己点过去。
+        const activeBefore = sessions.activeTabId;
         const idsBefore = new Set(sessions.tabs.map((t) => t.id));
         updateTask({
           status: cancelRequested ? "cancelled" : "running",
           phase: cancelRequested ? "cancelling" : "connecting",
         });
         connect(config);
+        sessions.activeTabId = activeBefore;
         let attempts = 0;
         const maxAttempts = Math.min(Math.floor(timeoutMs / 500), 60);
         const checkInterval = setInterval(() => {
@@ -1101,9 +1240,12 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           if (tab && tab.sessionId && tab.status === "connected") {
             clearInterval(checkInterval);
             mcpProcessTabs.set(processKey, tab.id);
+            markMcpTab(tab.id);
             taskSessionId = tab.sessionId;
             taskTabId = tab.id;
             updateTask({ session_id: taskSessionId, tab_id: taskTabId });
+            // 只有用户原本没有打开任何标签时才让 AI 标签占位；有活动标签时
+            // 绝不切换。
             focusTabIfIdle(tab.id);
             runExec(tab.sessionId, tab.id).catch((e) => {
               finishExec({ ok: false, error: `执行失败: ${e}` });
@@ -1136,15 +1278,41 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // open_connection 的语义就是「打开并聚焦」——这里保留切页，它是
         // MCP 客户端显式请求的（如 open_in_gui 工具），不是每次 exec 的副作用。
         sessions.activeTabId = existing.id;
+        if (event.payload.request_id) {
+          const connected = existing.status === "connected" && !!existing.sessionId;
+          void mcpExecResult(event.payload.request_id, {
+            ok: connected,
+            connection_id,
+            tab_id: existing.id,
+            status: existing.status,
+            ...(connected ? {} : { error: existing.errorMessage || "标签尚未连接" }),
+          });
+        }
         return;
       }
     }
 
-    if (wantType === "sftp" && (config.conn_type === "ssh" || config.conn_type === "sftp" || !config.conn_type)) {
-      connect({ ...config, conn_type: "sftp" });
-    } else {
-      connect(config);
-    }
+    const idsBefore = new Set(sessions.tabs.map((t) => t.id));
+    void connect(wantType === "sftp" && (config.conn_type === "ssh" || config.conn_type === "sftp" || !config.conn_type)
+      ? { ...config, conn_type: "sftp" }
+      : config);
+    const requestId = event.payload.request_id;
+    if (!requestId) return;
+    let attempts = 0;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      const tab = sessions.tabs.find((t) => !idsBefore.has(t.id) && t.connectionId === connection_id);
+      if (tab?.status === "error") {
+        window.clearInterval(timer);
+        void mcpExecResult(requestId, { ok: false, connection_id, tab_id: tab.id, error: tab.errorMessage || "连接失败" });
+      } else if (tab?.status === "connected" && tab.sessionId) {
+        window.clearInterval(timer);
+        void mcpExecResult(requestId, { ok: true, connection_id, tab_id: tab.id, status: tab.status });
+      } else if (attempts >= 60) {
+        window.clearInterval(timer);
+        void mcpExecResult(requestId, { ok: false, connection_id, error: "连接超时" });
+      }
+    }, 500);
   });
   // 注册表清理：用户关掉某进程的终端标签后，其注册项随之失效，下次 exec
   // 会为该进程开新标签（而不是复用已死的 tabId）。

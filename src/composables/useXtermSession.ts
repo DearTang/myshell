@@ -11,7 +11,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { onSshClosed, onSshOutput, sshReady } from "@/api";
+import { onSshClosed, onSshOutput, sshReady, type ConnType } from "@/api";
 import { createSentinelFilter } from "@/utils/sentinel-filter";
 import { resolveRenderer } from "@/composables/useRendererPref";
 import type { RendererBackend } from "@/composables/useRendererPref";
@@ -22,7 +22,7 @@ export interface XtermSessionOptions {
   /** 本轮会话 id。 */
   sessionId: string;
   /** 连接类型：本地终端不适用 ssh_ready 握手。 */
-  connType?: "ssh" | "sftp" | "ftp" | "local";
+  connType?: ConnType;
   /** 渲染后端偏好。 */
   rendererBackend: RendererBackend;
   /** 终端配色（xterm ITheme）。 */
@@ -261,6 +261,9 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
   let unlistenOutput: UnlistenFn | null = null;
   let unlistenClosed: UnlistenFn | null = null;
 
+  const cwdCapable = connType === "ssh" || connType === "sftp";
+  const probeRemoteCwd = cwdCapable ? probeCwd : async () => null;
+
   onSshOutput(sid, (data) => {
     if (closed) return;
     const filtered = filterSentinel(data);
@@ -309,7 +312,7 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
       // login banner (MOTD / "Last login") captured during connect is
       // delivered. Local tabs have no hold; ssh_ready is a no-op there but
       // skip the IPC anyway.
-      if (connType !== "local") {
+      if (connType === "ssh" || connType === "sftp") {
         sshReady(sid).catch(() => {});
       }
     })
@@ -360,7 +363,7 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
   // chunk 切开的半行不会被缓存；needle 与回显行的区分靠结果行正则。
   // 3s 超时 → resolve(null)，调用方回退 home（"~"，后端 resolve_path 处理）。
   const CWD_PROBE_TIMEOUT_MS = 3000;
-  function probeRemoteCwd(): Promise<string | null> {
+  function probeCwd(): Promise<string | null> {
     if (cwdProbe) return cwdProbe;
     const token = Math.random().toString(36).slice(2, 10);
     cwdProbe = new Promise<string | null>((resolve) => {

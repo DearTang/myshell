@@ -1,6 +1,6 @@
-<!-- GitHub Actions：前端类型/测试/构建 + Rust 检查/测试 + 性能基准。
-     性能基准只在 push / pull_request / 手动触发时跑，不做硬性速度门槛
-     （不同 runner 的 CPU 差异太大），但会把 MiB/s、JSON 字节数与终端写入耗时写进日志。 -->
+# GitHub Actions：前端类型/测试/构建 + Rust 检查/测试 + 性能基准。
+# 性能基准只在 push / pull_request / 手动触发时跑，不做硬性速度门槛
+# （不同 runner 的 CPU 差异太大），但会把 MiB/s、JSON 字节数与终端写入耗时写进日志。
 name: CI
 
 on:
@@ -32,6 +32,9 @@ jobs:
 
       - name: 类型检查（vue-tsc）
         run: pnpm run test:ts
+
+      - name: 依赖安全审计
+        run: pnpm audit --audit-level=high
 
       - name: 单元测试
         run: pnpm exec vitest run
@@ -79,6 +82,15 @@ jobs:
       - name: 编译检查
         working-directory: src-tauri
         run: cargo check --lib --bins
+
+      - name: 安装 cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Cargo 安全审计
+        working-directory: src-tauri
+        run: cargo audit --deny warnings
 
       - name: 单元测试
         working-directory: src-tauri

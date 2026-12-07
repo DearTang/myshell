@@ -1,4 +1,4 @@
-//! SSH port forwarding (local `-L` and remote `-R` tunnels).
+//! SSH port forwarding (local `-L`, remote `-R`, dynamic SOCKS5 `-D`).
 //!
 //! ## Model
 //!
@@ -19,6 +19,8 @@
 //! * `local` — we bind `bind_host:bind_port` and, per accepted TCP
 //!   connection, open a `direct-tcpip` channel to `target_host:target_port`
 //!   through the SSH connection. Bytes are copied both ways.
+//! * `dynamic` — a loopback-only SOCKS5 listener (no authentication). Each
+//!   CONNECT request selects the destination for a `direct-tcpip` channel.
 //! * `remote` — we ask the server to listen on `bind_host:bind_port`
 //!   (`tcpip_forward`). Every inbound connection arrives as a
 //!   server-initiated `forwarded-tcpip` channel (handled in
@@ -45,7 +47,7 @@ pub struct ForwardRule {
     pub id: String,
     pub name: String,
     pub connection_id: String,
-    /// "local" | "remote"
+    /// "local" | "remote" | "dynamic"
     pub direction: String,
     pub bind_host: String,
     pub bind_port: u16,
@@ -236,7 +238,7 @@ impl ForwardManager {
             .collect()
     }
 
-    // ── Local direction (-L) ────────────────────────────────────────────
+    // ── Local (-L) and dynamic SOCKS5 (-D) directions ─────────────────────
 
     /// Bind `bind_host:bind_port` and start accepting. Each accepted socket
     /// opens a `direct-tcpip` channel to the rule's target through the given
@@ -244,14 +246,40 @@ impl ForwardManager {
     ///
     /// Returns once the listener is bound (so the caller can report the
     /// effective port immediately); the accept loop runs as a detached task.
+    /// Dynamic rules are refused unless they bind to a loopback address.
     pub async fn start_local(
         self: &Arc<Self>,
         rule: &ForwardRule,
         handle: &Arc<russh::client::Handle<crate::ssh::SshClient>>,
         session_id: &str,
     ) -> Result<u16, String> {
+        self.start_listener(rule, handle, session_id, rule.direction == "dynamic")
+            .await
+    }
+
+    /// Start a loopback-only SOCKS5 proxy; CONNECT destinations are chosen by
+    /// each client rather than stored in the rule.
+    pub async fn start_dynamic(
+        self: &Arc<Self>,
+        rule: &ForwardRule,
+        handle: &Arc<russh::client::Handle<crate::ssh::SshClient>>,
+        session_id: &str,
+    ) -> Result<u16, String> {
+        self.start_listener(rule, handle, session_id, true).await
+    }
+
+    async fn start_listener(
+        self: &Arc<Self>,
+        rule: &ForwardRule,
+        handle: &Arc<russh::client::Handle<crate::ssh::SshClient>>,
+        session_id: &str,
+        dynamic: bool,
+    ) -> Result<u16, String> {
         if self.is_active(&rule.id) {
             return Err("该规则已在运行".to_string());
+        }
+        if let Err(e) = validate_dynamic_bind(&rule.bind_host, dynamic) {
+            return Err(e);
         }
         let listener = tokio::net::TcpListener::bind((rule.bind_host.as_str(), rule.bind_port))
             .await
@@ -287,8 +315,8 @@ impl ForwardManager {
         // a borrow of this frame's argument.
         let manager = Arc::clone(self);
         let rule_id = rule.id.clone();
-        let target_host = rule.target_host.clone();
-        let target_port = rule.target_port;
+        let rule_target_host = rule.target_host.clone();
+        let rule_target_port = rule.target_port;
         let handle = Arc::clone(handle);
 
         tokio::spawn(async move {
@@ -298,7 +326,7 @@ impl ForwardManager {
                     _ = stop.notified() => break,
                     a = listener.accept() => a,
                 };
-                let (socket, peer) = match accepted {
+                let (mut socket, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
                         log::warn!("[fwd:{}] accept failed: {}", rule_id, e);
@@ -307,6 +335,26 @@ impl ForwardManager {
                     }
                 };
                 let _ = socket.set_nodelay(true);
+                let (mut socket, target_host, target_port) = if dynamic {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        socks5_connect(&mut socket),
+                    )
+                    .await
+                    {
+                        Ok(Ok((host, port))) => (socket, host, port),
+                        Ok(Err(e)) => {
+                            log::warn!("[fwd:{}] SOCKS5 handshake failed: {}", rule_id, e);
+                            continue;
+                        }
+                        Err(_) => {
+                            log::warn!("[fwd:{}] SOCKS5 handshake timed out", rule_id);
+                            continue;
+                        }
+                    }
+                } else {
+                    (socket, rule_target_host.clone(), rule_target_port)
+                };
                 log::info!(
                     "[fwd:{}] accepted {} → {}:{}",
                     rule_id,
@@ -317,7 +365,7 @@ impl ForwardManager {
 
                 let channel = match handle
                     .channel_open_direct_tcpip(
-                        target_host.clone(),
+                        target_host,
                         target_port as u32,
                         "127.0.0.1",
                         0,
@@ -334,6 +382,15 @@ impl ForwardManager {
                     }
                 };
 
+                if dynamic {
+                    if socket
+                        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
                 let status2 = Arc::clone(&status);
                 let conns2 = Arc::clone(&conns);
                 let rid = rule_id.clone();
@@ -538,6 +595,95 @@ struct RemoteTarget {
     port: u16,
 }
 
+/// A dynamic SOCKS5 listener is never allowed to face a non-loopback interface.
+fn is_loopback_host(host: &str) -> bool {
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_dynamic_bind(host: &str, dynamic: bool) -> Result<(), String> {
+    if dynamic && !is_loopback_host(host) {
+        return Err("动态转发仅允许监听 127.0.0.1 或 ::1，不能暴露到其他地址".into());
+    }
+    Ok(())
+}
+
+/// Negotiate unauthenticated SOCKS5 CONNECT, returning the requested target.
+async fn socks5_connect<T>(socket: &mut T) -> Result<(String, u16), &'static str>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut greeting = [0u8; 2];
+    socket
+        .read_exact(&mut greeting)
+        .await
+        .map_err(|_| "读取 SOCKS5 问候失败")?;
+    if greeting[0] != 5 {
+        return Err("仅支持 SOCKS5");
+    }
+    let mut methods = vec![0u8; greeting[1] as usize];
+    socket
+        .read_exact(&mut methods)
+        .await
+        .map_err(|_| "读取认证方式失败")?;
+    if !methods.contains(&0) {
+        let _ = socket.write_all(&[5, 0xff]).await;
+        return Err("仅支持无认证代理");
+    }
+    socket
+        .write_all(&[5, 0])
+        .await
+        .map_err(|_| "回复 SOCKS5 问候失败")?;
+
+    let mut request = [0u8; 4];
+    socket
+        .read_exact(&mut request)
+        .await
+        .map_err(|_| "读取 CONNECT 请求失败")?;
+    if request[0] != 5 || request[1] != 1 || request[2] != 0 {
+        return Err("仅支持 SOCKS5 CONNECT");
+    }
+    let host = match request[3] {
+        1 => {
+            let mut ip = [0u8; 4];
+            socket
+                .read_exact(&mut ip)
+                .await
+                .map_err(|_| "读取 IPv4 地址失败")?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        4 => {
+            let mut ip = [0u8; 16];
+            socket
+                .read_exact(&mut ip)
+                .await
+                .map_err(|_| "读取 IPv6 地址失败")?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            socket
+                .read_exact(&mut len)
+                .await
+                .map_err(|_| "读取域名长度失败")?;
+            let mut name = vec![0u8; len[0] as usize];
+            socket
+                .read_exact(&mut name)
+                .await
+                .map_err(|_| "读取域名失败")?;
+            String::from_utf8(name).map_err(|_| "域名不是有效 UTF-8")?
+        }
+        _ => return Err("不支持的地址类型"),
+    };
+    let mut port = [0u8; 2];
+    socket
+        .read_exact(&mut port)
+        .await
+        .map_err(|_| "读取目标端口失败")?;
+    Ok((host, u16::from_be_bytes(port)))
+}
+
 fn set_error(status: &Arc<Mutex<TunnelStatus>>, msg: &str) {
     if let Ok(mut s) = status.lock() {
         s.state = "error".into();
@@ -613,6 +759,91 @@ async fn pump_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dynamic rules round-trip through persistence without inventing a new
+    /// field or changing the shape local/remote rules already use.
+    #[test]
+    fn dynamic_rule_round_trips_through_persistence() {
+        let rule = ForwardRule {
+            id: "dyn".into(),
+            name: "SOCKS5".into(),
+            connection_id: "c1".into(),
+            direction: "dynamic".into(),
+            bind_host: "::1".into(),
+            bind_port: 1080,
+            target_host: String::new(),
+            target_port: 0,
+            enabled: true,
+            created_at: "2026-12-07".into(),
+        };
+        let json = serde_json::to_string(&rule).unwrap();
+        let decoded: ForwardRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.direction, "dynamic");
+        assert_eq!(decoded.bind_host, "::1");
+        assert_eq!(decoded.bind_port, 1080);
+        assert!(decoded.target_host.is_empty());
+        assert!(decoded.enabled);
+    }
+
+    /// Dynamic listeners are loopback-only; local listeners keep the historical
+    /// ability to bind other interfaces.
+    #[test]
+    fn dynamic_bind_is_loopback_only() {
+        assert!(validate_dynamic_bind("127.0.0.1", true).is_ok());
+        assert!(validate_dynamic_bind("::1", true).is_ok());
+        assert!(validate_dynamic_bind("[::1]", true).is_ok());
+        for host in ["0.0.0.0", "::", "192.168.1.2", "example.com"] {
+            assert!(validate_dynamic_bind(host, true).is_err(), "{host}");
+        }
+        assert!(validate_dynamic_bind("0.0.0.0", false).is_ok());
+    }
+
+    /// Exercise the wire-level no-auth CONNECT exchange over an in-memory
+    /// duplex stream, including IPv4, IPv6, and domain address forms.
+    #[tokio::test]
+    async fn socks5_connect_negotiates_no_auth_and_parses_targets() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for (request, expected) in [
+                (vec![5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90], ("127.0.0.1".to_string(), 8080)),
+                (vec![5, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 187], ("::1".to_string(), 443)),
+                (vec![5, 1, 0, 3, 11, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm', 1, 187], ("example.com".to_string(), 443)),
+            ] {
+                let (mut client, mut server) = tokio::io::duplex(1024);
+                let server = tokio::spawn(async move {
+                    server.write_all(&[5, 1, 0]).await.unwrap();
+                    server.write_all(&request).await.unwrap();
+                    let mut reply = [0u8; 2];
+                    server.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(reply, [5, 0]);
+                });
+                assert_eq!(socks5_connect(&mut client).await.unwrap(), expected);
+                drop(client);
+                server.await.unwrap();
+            }
+        }).await.expect("SOCKS5 exchange timed out");
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_rejects_password_auth() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 2];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 2]);
+            let mut methods = [0u8; 2];
+            socket.read_exact(&mut methods).await.unwrap();
+            socket.write_all(&[5, 0xff]).await.unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[5, 2, 2, 0]).await.unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0xff]);
+        assert!(socks5_connect(&mut client).await.is_err());
+        server.await.unwrap();
+    }
 
     /// Counters must ACCUMULATE across connections, not be overwritten.
     ///
@@ -761,6 +992,52 @@ mod tests {
         let idx = m.remote_index.lock().unwrap();
         let other = idx.get(&("127.0.0.1".into(), 9000)).cloned();
         assert_eq!(other.as_deref(), Some("r1"));
+    }
+
+    /// A stopped dynamic tunnel must be removable and restartable; stop is
+    /// idempotent and clears session ownership as well as the live state.
+    #[tokio::test]
+    async fn dynamic_tunnel_start_stop_state_is_reusable() {
+        let m = Arc::new(ForwardManager::new());
+        let rule = ForwardRule {
+            id: "dyn".into(),
+            name: "SOCKS5".into(),
+            connection_id: "c1".into(),
+            direction: "dynamic".into(),
+            bind_host: "127.0.0.1".into(),
+            bind_port: 0,
+            target_host: String::new(),
+            target_port: 0,
+            enabled: true,
+            created_at: String::new(),
+        };
+        assert_eq!(validate_dynamic_bind(&rule.bind_host, true), Ok(()));
+        m.bind_session(&rule.id, "s1");
+        m.tunnels.lock().unwrap().insert(
+            rule.id.clone(),
+            Tunnel {
+                status: Arc::new(Mutex::new(TunnelStatus {
+                    rule_id: rule.id.clone(),
+                    state: "listening".into(),
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    connections: 0,
+                    error: String::new(),
+                })),
+                stop: Arc::new(tokio::sync::Notify::new()),
+                connections: Arc::new(Mutex::new(Vec::new())),
+                effective_port: Arc::new(std::sync::atomic::AtomicU16::new(1080)),
+                target: Arc::new(Mutex::new(None)),
+            },
+        );
+        assert!(m.is_active(&rule.id));
+        assert_eq!(m.session_owner_snapshot(), vec![("dyn".into(), "s1".into())]);
+
+        m.stop(&rule.id);
+        m.stop(&rule.id);
+        assert!(!m.is_active(&rule.id));
+        assert!(m.session_owner_snapshot().is_empty());
+        assert!(m.status(&rule.id).is_none());
     }
 
     /// Local direction must reject a second start of the same rule so the UI

@@ -83,11 +83,13 @@ rpassword = "0.1"
 tar = "0.4.46"
 fs2 = "0.4.3"
 flate2 = "1.1.11"
+tokio-serial = "5.5"
 
 # Windows-only: detect process elevation + relaunch as admin (ShellExecuteW
 # "runas"). Pulled in transitively by portable-pty/font-kit; declared here so we
 # can use it directly with the features below.
 [target.'cfg(windows)'.dependencies]
+pageant = "0.2"
 winapi = { version = "0.3", features = [
     "processthreadsapi",
     "securitybaseapi",

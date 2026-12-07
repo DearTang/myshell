@@ -269,13 +269,13 @@ fn find_connection(state: &AppState, name: &str) -> Result<ConnectionConfig, Str
         .ok_or_else(|| format!("未找到连接: {}（使用 myshell-cli list 查看可用连接）", name))
 }
 
-/// Resolve password from keyring and fill into config (mirrors ssh_connect in main.rs).
+/// Resolve credentials for SSH/SFTP, including keyboard-interactive and jumps.
 fn resolve_secrets(state: &AppState, config: &mut ConnectionConfig) -> Result<(), String> {
-    if config.auth_method != "key" && config.password.is_none() {
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive") && config.password.is_none() {
         let key = require_dek(state)?;
         config.password = secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
     }
-    if config.auth_method == "password"
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive")
         && config
             .password
             .as_deref()
@@ -293,7 +293,12 @@ fn resolve_secrets(state: &AppState, config: &mut ConnectionConfig) -> Result<()
     // `ConnectionConfig::private_key_pem` — it must not reach a UI), so the CLI
     // resolves it from the vault here, exactly like the GUI's `ssh_connect`.
     // Without this, key-auth connections would fail with "未导入私钥".
-    if config.auth_method == "key" && config.private_key_pem.is_none() {
+    if config.auth_method == "key" && config.key_passphrase.is_none() {
+        let key = require_dek(state)?;
+        config.key_passphrase =
+            secrets::get_key_passphrase(&config.id, &key)?.map(|p| p.to_string());
+    }
+    if config.auth_method == "key" && !config.use_agent && config.private_key_pem.is_none() {
         let key = require_dek(state)?;
         let db = state.db.lock().map_err(|e| e.to_string())?;
         config.private_key_pem =
@@ -382,6 +387,11 @@ async fn main() {
         transfer_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
         port_forwards: Arc::new(forward::ForwardManager::new()),
         upload_caps: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        telnet_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        serial_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        audit: audit::AuditStore::open(&audit::db_path())
+            .map_err(|e| audit::log_write_failure(&e))
+            .ok(),
     };
 
     // Unlock the vault for every command that actually needs credentials.
@@ -513,8 +523,22 @@ async fn cmd_forward(state: &AppState, action: ForwardAction, json: bool) -> Res
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "该规则引用的连接已不存在".to_string())?
             };
-            if config.conn_type != "local" && config.password.is_none() {
+            if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive")
+                && config.conn_type != "local"
+                && config.password.is_none()
+            {
                 config.password = secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
+            }
+            if config.conn_type != "local" && config.auth_method == "key" {
+                if config.key_passphrase.is_none() {
+                    config.key_passphrase = secrets::get_key_passphrase(&config.id, &key)?
+                        .map(|p| p.to_string());
+                }
+                if !config.use_agent && config.private_key_pem.is_none() {
+                    let db = state.db.lock().map_err(|e| e.to_string())?;
+                    config.private_key_pem = db::get_private_key_pem(&db, &key, &config.id)
+                        .map_err(|e| e.to_string())?;
+                }
             }
             if config.conn_type != "local"
                 && config.proxy_type != "none"

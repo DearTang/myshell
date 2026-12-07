@@ -59,6 +59,8 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
             port INTEGER NOT NULL DEFAULT 22,
             username_enc TEXT,
             auth_method TEXT NOT NULL DEFAULT 'password',
+            use_agent INTEGER NOT NULL DEFAULT 0,
+            jump_connection_id TEXT,
             private_key_pem_enc TEXT,
             private_key_path_enc TEXT,
             conn_type TEXT NOT NULL DEFAULT 'ssh',
@@ -78,7 +80,12 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
             connect_timeout_secs INTEGER,
             keepalive_interval_secs INTEGER,
             app_keepalive_secs INTEGER,
-            suppress_tmout INTEGER NOT NULL DEFAULT 0
+            suppress_tmout INTEGER NOT NULL DEFAULT 0,
+            serial_baud_rate INTEGER,
+            serial_data_bits INTEGER,
+            serial_parity TEXT,
+            serial_stop_bits INTEGER,
+            serial_flow_control TEXT
         );
         CREATE TABLE IF NOT EXISTS known_hosts (
             host TEXT NOT NULL,
@@ -86,6 +93,7 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
             fingerprint TEXT NOT NULL,
             key_type TEXT NOT NULL,
             first_seen TEXT NOT NULL,
+            public_key TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (host, port)
         );
         CREATE TABLE IF NOT EXISTS folders (
@@ -375,6 +383,10 @@ pub fn migrate_legacy_schema(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if !column_exists(&tx, "known_hosts", "public_key") {
+        tx.execute("ALTER TABLE known_hosts ADD COLUMN public_key TEXT NOT NULL DEFAULT ''", [])?;
+    }
+
     tx.execute(
         "CREATE TABLE IF NOT EXISTS folders (path TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
         [],
@@ -395,13 +407,33 @@ pub fn migrate_legacy_schema(conn: &Connection) -> Result<()> {
                  fingerprint TEXT NOT NULL,
                  key_type TEXT NOT NULL,
                  first_seen TEXT NOT NULL,
+                 public_key TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (host, port)
              );
-             INSERT INTO known_hosts (host, port, fingerprint, key_type, first_seen)
-                 SELECT host, 22, fingerprint, key_type, first_seen FROM known_hosts_old_v1;
+             INSERT INTO known_hosts (host, port, fingerprint, key_type, first_seen, public_key)
+                 SELECT host, 22, fingerprint, key_type, first_seen, '' FROM known_hosts_old_v1;
              DROP TABLE known_hosts_old_v1;",
         )?;
         log::info!("[db] known_hosts: rebuilt with (host, port) primary key");
+    }
+
+    for (column, ddl) in [
+        ("serial_baud_rate", "INTEGER"),
+        ("serial_data_bits", "INTEGER"),
+        ("serial_parity", "TEXT"),
+        ("serial_stop_bits", "INTEGER"),
+        ("serial_flow_control", "TEXT"),
+    ] {
+        if !column_exists(&tx, "connections", column) {
+            tx.execute(&format!("ALTER TABLE connections ADD COLUMN {} {}", column, ddl), [])?;
+        }
+    }
+
+    if !column_exists(&tx, "connections", "use_agent") {
+        tx.execute("ALTER TABLE connections ADD COLUMN use_agent INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !column_exists(&tx, "connections", "jump_connection_id") {
+        tx.execute("ALTER TABLE connections ADD COLUMN jump_connection_id TEXT", [])?;
     }
 
     tx.commit()?;
@@ -572,11 +604,46 @@ pub fn set_known_host(
     first_seen: &str,
 ) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO known_hosts (host, port, fingerprint, key_type, first_seen)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO known_hosts (host, port, fingerprint, key_type, first_seen, public_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, '')",
         params![host, port, fingerprint, key_type, first_seen],
     )?;
     Ok(())
+}
+
+pub fn set_known_host_with_key(
+    conn: &Connection,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    key_type: &str,
+    first_seen: &str,
+    public_key: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO known_hosts (host, port, fingerprint, key_type, first_seen, public_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![host, port, fingerprint, key_type, first_seen, public_key],
+    )?;
+    Ok(())
+}
+
+/// Full known_hosts export, including the actual OpenSSH public-key blob.
+pub fn get_known_host_export(conn: &Connection) -> Result<Vec<crate::known_hosts::KnownHostExportRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT host, port, key_type, public_key, fingerprint, first_seen FROM known_hosts ORDER BY host, port",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(crate::known_hosts::KnownHostExportRecord {
+            host: row.get(0)?,
+            port: row.get(1)?,
+            key_type: row.get(2)?,
+            public_key: row.get(3)?,
+            fingerprint: row.get(4)?,
+            first_seen: row.get(5)?,
+        })
+    })?;
+    rows.collect()
 }
 
 /// Forget the stored host key for (host, port). The next connect re-runs
@@ -604,7 +671,7 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
         "SELECT id, name, host_enc, port, username_enc, auth_method, private_key_pem_enc,
                 private_key_path_enc, conn_type, group_path, ftp_tls, ftp_passive,
                 proxy_type, proxy_host_enc, proxy_port, proxy_username, shell_path, shell_args, init_command, created_at, terminal_font,
-                address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout
+                address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout, use_agent, jump_connection_id, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control
          FROM connections WHERE deleted_at IS NULL ORDER BY group_path, name"
     )?;
 
@@ -637,6 +704,13 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
             row.get::<_, Option<i64>>(22)?,    // connect_timeout_secs
             row.get::<_, Option<i64>>(23)?,    // keepalive_interval_secs
             row.get::<_, i64>(24)?,            // suppress_tmout
+            row.get::<_, i64>(25)?,            // use_agent
+            row.get::<_, Option<String>>(26)?, // jump_connection_id
+            row.get::<_, Option<i64>>(27)?,    // serial_baud_rate
+            row.get::<_, Option<i64>>(28)?,    // serial_data_bits
+            row.get::<_, Option<String>>(29)?, // serial_parity
+            row.get::<_, Option<i64>>(30)?,    // serial_stop_bits
+            row.get::<_, Option<String>>(31)?, // serial_flow_control
         ))
     })?;
 
@@ -667,6 +741,13 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
             connect_timeout_i,
             keepalive_interval_i,
             suppress_tmout_i,
+            use_agent_i,
+            jump_connection_id,
+            serial_baud_rate_i,
+            serial_data_bits_i,
+            serial_parity,
+            serial_stop_bits_i,
+            serial_flow_control,
         ) = row?;
         let host = decrypt_field(key, host_enc)?.unwrap_or_default();
         let username = decrypt_field(key, user_enc)?.unwrap_or_default();
@@ -697,6 +778,7 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
             username,
             auth_method,
             password: None,
+            key_passphrase: None,
             private_key_pem: None,
             has_private_key,
             clear_private_key: false,
@@ -718,6 +800,14 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
             connect_timeout_secs,
             keepalive_interval_secs,
             suppress_tmout,
+            use_agent: use_agent_i != 0,
+            jump_connection_id,
+            jump_config: None,
+            serial_baud_rate: serial_baud_rate_i.and_then(|v| u32::try_from(v).ok()),
+            serial_data_bits: serial_data_bits_i.and_then(|v| u8::try_from(v).ok()),
+            serial_parity,
+            serial_stop_bits: serial_stop_bits_i.and_then(|v| u8::try_from(v).ok()),
+            serial_flow_control,
         });
     }
     Ok(configs)
@@ -756,6 +846,7 @@ pub fn get_all_connections_plaintext(conn: &Connection) -> Result<Vec<Connection
             username: String::new(), // encrypted
             auth_method: String::new(),
             password: None,
+            key_passphrase: None,
             private_key_pem: None,
             has_private_key: false,
             clear_private_key: false,
@@ -777,6 +868,14 @@ pub fn get_all_connections_plaintext(conn: &Connection) -> Result<Vec<Connection
             connect_timeout_secs: None,
             keepalive_interval_secs: None,
             suppress_tmout: false,
+            use_agent: false,
+            jump_connection_id: None,
+            jump_config: None,
+            serial_baud_rate: None,
+            serial_data_bits: None,
+            serial_parity: None,
+            serial_stop_bits: None,
+            serial_flow_control: None,
         });
     }
     Ok(configs)
@@ -830,8 +929,8 @@ pub fn save_connection(conn: &Connection, key: &[u8; 32], config: &ConnectionCon
             (id, name, host_enc, port, username_enc, auth_method, private_key_pem_enc,
              private_key_path_enc, conn_type, group_path, ftp_tls, ftp_passive,
              proxy_type, proxy_host_enc, proxy_port, proxy_username, shell_path, shell_args, init_command, created_at, terminal_font,
-             address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+             address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout, use_agent, jump_connection_id, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
         params![
             config.id,
             config.name,
@@ -857,6 +956,13 @@ pub fn save_connection(conn: &Connection, key: &[u8; 32], config: &ConnectionCon
             config.connect_timeout_secs.map(|v| v as i64),
             config.keepalive_interval_secs.map(|v| v as i64),
             config.suppress_tmout as i64,
+            config.use_agent as i64,
+            config.jump_connection_id,
+            config.serial_baud_rate.map(|v| v as i64),
+            config.serial_data_bits.map(|v| v as i64),
+            config.serial_parity,
+            config.serial_stop_bits.map(|v| v as i64),
+            config.serial_flow_control,
         ],
     )?;
     Ok(())
@@ -871,7 +977,7 @@ pub fn get_connection(
         "SELECT id, name, host_enc, port, username_enc, auth_method, private_key_pem_enc,
                 private_key_path_enc, conn_type, group_path, ftp_tls, ftp_passive,
                 proxy_type, proxy_host_enc, proxy_port, proxy_username, shell_path, shell_args, init_command, created_at, terminal_font,
-                address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout
+                address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout, use_agent, jump_connection_id, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control
          FROM connections WHERE id = ?1 AND deleted_at IS NULL"
     )?;
     let mut rows = stmt.query_map(params![id], |row| {
@@ -900,6 +1006,13 @@ pub fn get_connection(
             row.get::<_, Option<i64>>(22)?,    // connect_timeout_secs
             row.get::<_, Option<i64>>(23)?,    // keepalive_interval_secs
             row.get::<_, i64>(24)?,            // suppress_tmout
+            row.get::<_, i64>(25)?,            // use_agent
+            row.get::<_, Option<String>>(26)?, // jump_connection_id
+            row.get::<_, Option<i64>>(27)?,    // serial_baud_rate
+            row.get::<_, Option<i64>>(28)?,    // serial_data_bits
+            row.get::<_, Option<String>>(29)?, // serial_parity
+            row.get::<_, Option<i64>>(30)?,    // serial_stop_bits
+            row.get::<_, Option<String>>(31)?, // serial_flow_control
         ))
     })?;
     match rows.next() {
@@ -928,6 +1041,13 @@ pub fn get_connection(
             connect_timeout_i,
             keepalive_interval_i,
             suppress_tmout_i,
+            use_agent_i,
+            jump_connection_id,
+            serial_baud_rate_i,
+            serial_data_bits_i,
+            serial_parity,
+            serial_stop_bits_i,
+            serial_flow_control,
         ))) => {
             let host = decrypt_field(key, host_enc)?.unwrap_or_default();
             let username = decrypt_field(key, user_enc)?.unwrap_or_default();
@@ -957,6 +1077,7 @@ pub fn get_connection(
                 username,
                 auth_method,
                 password: None,
+                key_passphrase: None,
                 private_key_pem: None,
                 has_private_key,
                 clear_private_key: false,
@@ -978,6 +1099,14 @@ pub fn get_connection(
                 connect_timeout_secs,
                 keepalive_interval_secs,
                 suppress_tmout,
+                use_agent: use_agent_i != 0,
+                jump_connection_id,
+                jump_config: None,
+                serial_baud_rate: serial_baud_rate_i.and_then(|v| u32::try_from(v).ok()),
+                serial_data_bits: serial_data_bits_i.and_then(|v| u8::try_from(v).ok()),
+                serial_parity,
+                serial_stop_bits: serial_stop_bits_i.and_then(|v| u8::try_from(v).ok()),
+                serial_flow_control,
             }))
         }
         Some(Err(e)) => Err(e),
@@ -1096,7 +1225,7 @@ pub fn get_deleted_connections(
         "SELECT id, name, host_enc, port, username_enc, auth_method, private_key_pem_enc,
                 private_key_path_enc, conn_type, group_path, ftp_tls, ftp_passive,
                 proxy_type, proxy_host_enc, proxy_port, proxy_username, shell_path, shell_args, init_command, created_at, terminal_font,
-                address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout, deleted_at
+                address_family, connect_timeout_secs, keepalive_interval_secs, suppress_tmout, use_agent, jump_connection_id, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, deleted_at
          FROM connections WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -1125,7 +1254,14 @@ pub fn get_deleted_connections(
             row.get::<_, Option<i64>>(22)?, // connect_timeout_secs
             row.get::<_, Option<i64>>(23)?, // keepalive_interval_secs
             row.get::<_, i64>(24)?,         // suppress_tmout
-            row.get::<_, String>(25)?,      // deleted_at
+            row.get::<_, i64>(25)?,         // use_agent
+            row.get::<_, Option<String>>(26)?, // jump_connection_id
+            row.get::<_, Option<i64>>(27)?,    // serial_baud_rate
+            row.get::<_, Option<i64>>(28)?,    // serial_data_bits
+            row.get::<_, Option<String>>(29)?, // serial_parity
+            row.get::<_, Option<i64>>(30)?,    // serial_stop_bits
+            row.get::<_, Option<String>>(31)?, // serial_flow_control
+            row.get::<_, String>(32)?,      // deleted_at
         ))
     })?;
     let mut out = Vec::new();
@@ -1155,6 +1291,13 @@ pub fn get_deleted_connections(
             connect_timeout_i,
             keepalive_interval_i,
             suppress_tmout_i,
+            use_agent_i,
+            jump_connection_id,
+            serial_baud_rate_i,
+            serial_data_bits_i,
+            serial_parity,
+            serial_stop_bits_i,
+            serial_flow_control,
             deleted_at,
         ) = row?;
         let host = decrypt_field(key, host_enc)?.unwrap_or_default();
@@ -1183,6 +1326,7 @@ pub fn get_deleted_connections(
             username,
             auth_method,
             password: None,
+            key_passphrase: None,
             private_key_pem: None,
             has_private_key,
             clear_private_key: false,
@@ -1204,6 +1348,14 @@ pub fn get_deleted_connections(
             connect_timeout_secs,
             keepalive_interval_secs,
             suppress_tmout,
+            use_agent: use_agent_i != 0,
+            jump_connection_id,
+            jump_config: None,
+            serial_baud_rate: serial_baud_rate_i.and_then(|v| u32::try_from(v).ok()),
+            serial_data_bits: serial_data_bits_i.and_then(|v| u8::try_from(v).ok()),
+            serial_parity,
+            serial_stop_bits: serial_stop_bits_i.and_then(|v| u8::try_from(v).ok()),
+            serial_flow_control,
         };
         out.push((config, deleted_at));
     }

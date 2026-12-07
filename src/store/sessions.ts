@@ -12,6 +12,10 @@ import {
   localDisconnect,
   ftpConnect,
   ftpDisconnect,
+  telnetConnect,
+  telnetDisconnect,
+  serialConnect,
+  serialDisconnect,
   resetKnownHost,
 } from "../api";
 import { connectionsStore } from "./connections";
@@ -149,7 +153,8 @@ function patchTab(tabId: string, patch: Partial<Tab>): void {
 /** 打开一个连接（terminal / sftp / ftp / local）。语义与旧 handleConnect 一致。 */
 export async function connect(config: ConnectionConfig): Promise<void> {
   const connType = config.conn_type ?? "ssh";
-  const display = connType === "local" ? config.name : `${config.username}@${config.host}`;
+  const display = connType === "local" || connType === "serial" ? config.name
+    : connType === "telnet" ? `${config.host}:${config.port}` : `${config.username}@${config.host}`;
 
   const newTabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const newTab: Tab = {
@@ -171,6 +176,12 @@ export async function connect(config: ConnectionConfig): Promise<void> {
       patchTab(newTabId, { sessionId: ftpId, ftpSessionId: ftpId, status: "connected", errorMessage: undefined });
     } else if (connType === "local") {
       const sessionId = await localConnect(config);
+      patchTab(newTabId, { sessionId, status: "connected", errorMessage: undefined });
+    } else if (connType === "telnet") {
+      const sessionId = await telnetConnect(config);
+      patchTab(newTabId, { sessionId, status: "connected", errorMessage: undefined });
+    } else if (connType === "serial") {
+      const sessionId = await serialConnect(config);
       patchTab(newTabId, { sessionId, status: "connected", errorMessage: undefined });
     } else {
       const sessionId = await sshConnect(config);
@@ -214,6 +225,10 @@ export async function reconnectOne(tabId: string): Promise<boolean> {
         await ftpDisconnect(tab.ftpSessionId);
       } else if (tab.connType === "local") {
         await localDisconnect(tab.sessionId);
+      } else if (tab.connType === "telnet") {
+        await telnetDisconnect(tab.sessionId);
+      } else if (tab.connType === "serial") {
+        await serialDisconnect(tab.sessionId);
       } else {
         await sshDisconnect(tab.sessionId);
       }
@@ -234,6 +249,12 @@ export async function reconnectOne(tabId: string): Promise<boolean> {
       patchTab(tabId, { sessionId: ftpId, ftpSessionId: ftpId, status: "connected", errorMessage: undefined });
     } else if (connType === "local") {
       const sessionId = await localConnect(config);
+      patchTab(tabId, { sessionId, status: "connected", errorMessage: undefined });
+    } else if (connType === "telnet") {
+      const sessionId = await telnetConnect(config);
+      patchTab(tabId, { sessionId, status: "connected", errorMessage: undefined });
+    } else if (connType === "serial") {
+      const sessionId = await serialConnect(config);
       patchTab(tabId, { sessionId, status: "connected", errorMessage: undefined });
     } else {
       const sessionId = await sshConnect(config);
@@ -327,6 +348,10 @@ export async function closeTab(tabId: string): Promise<void> {
         if (tab.status === "connected") await ftpDisconnect(tab.ftpSessionId);
       } else if (tab.connType === "local") {
         if (tab.status === "connected") await localDisconnect(tab.sessionId);
+      } else if (tab.connType === "telnet") {
+        if (tab.status === "connected") await telnetDisconnect(tab.sessionId);
+      } else if (tab.connType === "serial") {
+        if (tab.status === "connected") await serialDisconnect(tab.sessionId);
       } else {
         // SSH/SFTP 关页一律断开：后端幂等；不断会泄漏后端会话与 TCP
         await sshDisconnect(tab.sessionId);

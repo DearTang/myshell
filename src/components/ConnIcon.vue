@@ -17,6 +17,8 @@ export const CONN_ICON_NAME: Record<ConnType, string> = {
   sftp: "Sftp",
   ftp: "Ftp",
   local: "LocalTerminal",
+  telnet: "Network",
+  serial: "Cable",
 };
 
 /**
@@ -29,6 +31,8 @@ export const CONN_COLOR: Record<ConnType, string> = {
   sftp: "var(--accent-secondary)",
   ftp: "var(--warning)",
   local: "var(--text-secondary)",
+  telnet: "var(--accent-secondary)",
+  serial: "var(--text-secondary)",
 };
 </script>
 

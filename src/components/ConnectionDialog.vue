@@ -11,7 +11,7 @@
      密码输入用 MyInput attrs 透传 :type="password|text"（显隐由主密码验证门禁控制，
      不用 EP 的 show-password —— 那会绕过揭示门禁）。 -->
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { ComponentPublicInstance } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -26,6 +26,7 @@ import {
   type SelectOption,
 } from "myui";
 import {
+  getConnections,
   readTextFile,
   revealConnectionPassword,
   revealConnectionProxyPassword,
@@ -59,6 +60,8 @@ const TYPE_OPTIONS: { value: ConnType; label: string; defaultPort: number }[] = 
   { value: "sftp", label: "SFTP", defaultPort: 22 },
   { value: "ftp", label: "FTP", defaultPort: 21 },
   { value: "local", label: "本地", defaultPort: 0 },
+  { value: "telnet", label: "Telnet", defaultPort: 23 },
+  { value: "serial", label: "串口", defaultPort: 0 },
 ];
 
 /// Quick-pick shell presets for conn_type='local'. The user can still type a
@@ -80,6 +83,7 @@ const FIELD_FOCUS_ORDER = [
   "port",
   "username",
   "password",
+  "jumpConnection",
   "shellPath",
   "proxyHost",
   "proxyPort",
@@ -92,6 +96,8 @@ const FIELD_FOCUS_ORDER = [
 ] as const;
 
 const initialType: ConnType = props.config?.conn_type ?? props.initialConnType ?? "ssh";
+const isSsh = computed(() => connType.value === "ssh" || connType.value === "sftp");
+const isNetwork = computed(() => isSsh.value || connType.value === "ftp" || connType.value === "telnet");
 
 const connType = ref<ConnType>(initialType);
 const name = ref(props.config?.name || "");
@@ -100,6 +106,16 @@ const port = ref(String(props.config?.port || (initialType === "ftp" ? 21 : 22))
 const username = ref(props.config?.username || "");
 const authMethod = ref(props.config?.auth_method || "password");
 const password = ref(props.config?.password || "");
+const keyPassphrase = ref("");
+const useAgent = ref(props.config?.use_agent === true);
+const jumpConnectionId = ref(props.config?.jump_connection_id || "");
+const jumpConnections = ref<ConnectionConfig[]>([]);
+const showKeyPassphrase = ref(false);
+const serialBaudRate = ref(String(props.config?.serial_baud_rate ?? 115200));
+const serialDataBits = ref(String(props.config?.serial_data_bits ?? 8));
+const serialParity = ref(props.config?.serial_parity || "none");
+const serialStopBits = ref(String(props.config?.serial_stop_bits ?? 1));
+const serialFlowControl = ref(props.config?.serial_flow_control || "none");
 // 私钥永远不会从后端回到这里（Rust 侧 skip_serializing）——打开编辑时一律为空，
 // 「已存储」状态由 has_private_key 这个布尔量表达。
 const privateKeyPem = ref<string | undefined>(undefined);
@@ -188,6 +204,7 @@ onUnmounted(() => {
   password.value = "";
   privateKeyPem.value = undefined;
   proxyPassword.value = "";
+  keyPassphrase.value = "";
   showPassword.value = false;
   showProxyPassword.value = false;
 });
@@ -221,11 +238,13 @@ function handleTypeChange(t: ConnType): void {
   fieldErrors.value = {};
   const prev = port.value;
   const n = parseInt(prev, 10);
-  const isDefault = n === 22 || n === 21 || prev === "";
+  const isDefault = n === 22 || n === 21 || n === 23 || prev === "";
   if (!isDefault) return;
   if (t === "ftp") {
     port.value = "21";
-  } else if (t === "local") {
+  } else if (t === "telnet") {
+    port.value = "23";
+  } else if (t === "local" || t === "serial") {
     // local terminals have no port
   } else {
     port.value = "22";
@@ -239,6 +258,18 @@ function handleTypeChange(t: ConnType): void {
 function validate(): Record<string, string> {
   const errs: Record<string, string> = {};
 
+  if (connType.value === "serial") {
+    if (!name.value.trim()) errs.name = "请填写连接名称";
+    if (!host.value.trim()) errs.host = "请填写串口设备路径";
+    const baud = Number(serialBaudRate.value);
+    if (!Number.isInteger(baud) || baud <= 0) errs.serialBaudRate = "波特率必须为正整数";
+    const bits = Number(serialDataBits.value);
+    if (!Number.isInteger(bits) || bits < 5 || bits > 8) errs.serialDataBits = "数据位必须为 5-8";
+    const stop = Number(serialStopBits.value);
+    if (!Number.isInteger(stop) || stop < 1 || stop > 2) errs.serialStopBits = "停止位必须为 1 或 2";
+    return errs;
+  }
+
   // Local terminal — no host/port/auth, just a shell to spawn.
   if (connType.value === "local") {
     if (!name.value.trim()) errs.name = "请填写连接名称";
@@ -248,7 +279,7 @@ function validate(): Record<string, string> {
 
   if (!name.value.trim()) errs.name = "请填写连接名称";
   if (!host.value.trim()) errs.host = "请填写主机地址";
-  if (!username.value.trim()) errs.username = "请填写用户名";
+  if (isSsh.value && !username.value.trim()) errs.username = "请填写用户名";
 
   const portNum = parseInt(port.value, 10);
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
@@ -256,11 +287,14 @@ function validate(): Record<string, string> {
   }
 
   const isEditing = !!props.config?.id;
-  if (authMethod.value === "password" && !isEditing && !password.value) {
+  if (isSsh.value && (authMethod.value === "password" || authMethod.value === "keyboard-interactive") && !isEditing && !password.value) {
     errs.password = "请填写密码";
   }
+  if (isSsh.value && authMethod.value === "key" && !useAgent.value && !isEditing && !privateKeyPem.value) {
+    errs.password = "请选择私钥或启用 SSH Agent";
+  }
 
-  if (proxyType.value !== "none") {
+  if (isNetwork.value && proxyType.value !== "none") {
     if (!proxyHost.value.trim()) errs.proxyHost = "代理主机地址不能为空";
     const pp = parseInt(proxyPort.value, 10);
     if (!Number.isInteger(pp) || pp < 1 || pp > 65535) {
@@ -270,7 +304,7 @@ function validate(): Record<string, string> {
 
   // Advanced options (SSH/SFTP only). Empty = use backend default; when
   // filled, must be a sane positive integer (cap at 1 hour).
-  if (connType.value === "ssh" || connType.value === "sftp") {
+  if (isSsh.value || connType.value === "telnet") {
     if (connectTimeout.value.trim()) {
       const ct = parseInt(connectTimeout.value, 10);
       if (!Number.isInteger(ct) || ct < 1 || ct > 3600) {
@@ -301,6 +335,19 @@ function buildConfig(): ConnectionConfig | null {
     .replace(/^\/+|\/+$/g, "")
     .replace(/\/+/g, "/");
   const group = trimmedGroup ? `/${trimmedGroup}` : "/";
+
+  if (connType.value === "serial") {
+    return {
+      id: props.config?.id || crypto.randomUUID(), name: name.value.trim(),
+      host: host.value.trim(), port: 0, username: "", auth_method: "password",
+      conn_type: "serial", group_path: group,
+      serial_baud_rate: Number(serialBaudRate.value), serial_data_bits: Number(serialDataBits.value),
+      serial_parity: serialParity.value, serial_stop_bits: Number(serialStopBits.value),
+      serial_flow_control: serialFlowControl.value,
+      terminal_font: terminalFont.value.trim() || undefined,
+      created_at: props.config?.created_at || new Date().toISOString(),
+    };
+  }
 
   // Local terminal — no host/port/auth, just a shell to spawn.
   if (connType.value === "local") {
@@ -335,15 +382,18 @@ function buildConfig(): ConnectionConfig | null {
     host: host.value.trim(),
     port: portNum,
     username: username.value.trim(),
-    auth_method: authMethod.value,
-    password: passwordToSend,
+    auth_method: isSsh.value ? authMethod.value : "password",
+    password: authMethod.value === "keyboard-interactive" ? (password.value || undefined) : passwordToSend,
+    key_passphrase: authMethod.value === "key" && !useAgent.value ? (keyPassphrase.value || undefined) : undefined,
+    use_agent: authMethod.value === "key" && useAgent.value,
+    jump_connection_id: isSsh.value && jumpConnectionId.value ? jumpConnectionId.value : undefined,
     private_key_pem: authMethod.value === "key" ? privateKeyPem.value : undefined,
     clear_private_key: clearPrivateKey.value,
     conn_type: connType.value,
     group_path: group,
     ftp_tls: connType.value === "ftp" ? ftpTls.value : "none",
     ftp_passive: connType.value === "ftp" ? ftpPassive.value : true,
-    proxy_type: proxyType.value,
+    proxy_type: isNetwork.value ? proxyType.value : "none",
     proxy_host: proxyType.value !== "none" ? proxyHost.value.trim() : undefined,
     proxy_port: proxyPortNum,
     proxy_username:
@@ -352,7 +402,7 @@ function buildConfig(): ConnectionConfig | null {
         : undefined,
     proxy_password: proxyType.value !== "none" && proxyPassword.value ? proxyPassword.value : undefined,
     terminal_font: terminalFont.value.trim() || undefined,
-    address_family: addressFamily.value,
+    address_family: isNetwork.value ? addressFamily.value : "auto",
     connect_timeout_secs: connectTimeout.value.trim() ? parseInt(connectTimeout.value, 10) : undefined,
     keepalive_interval_secs: keepaliveInterval.value.trim()
       ? parseInt(keepaliveInterval.value, 10)
@@ -506,6 +556,22 @@ const shellPresetOptions: SelectOption[] = [
 const authOptions: SelectOption[] = [
   { value: "password", label: "密码认证" },
   { value: "key", label: "私钥认证" },
+  { value: "keyboard-interactive", label: "键盘交互认证" },
+];
+const jumpOptions = computed<SelectOption[]>(() => [
+  { value: "", label: "不使用跳板机" },
+  ...jumpConnections.value
+    .filter((c) => c.id !== props.config?.id && c.conn_type !== "local" && c.conn_type !== "ftp")
+    .map((c) => ({ value: c.id, label: `${c.group_path || "/"}${c.group_path === "/" ? "" : "/"}${c.name} (${c.host})` })),
+]);
+const serialParityOptions: SelectOption[] = [
+  { value: "none", label: "无校验 (None)" }, { value: "even", label: "偶校验 (Even)" },
+  { value: "odd", label: "奇校验 (Odd)" }, { value: "mark", label: "标记 (Mark)" },
+  { value: "space", label: "空格 (Space)" },
+];
+const serialFlowOptions: SelectOption[] = [
+  { value: "none", label: "无流控" }, { value: "software", label: "软件流控 (XON/XOFF)" },
+  { value: "hardware", label: "硬件流控 (RTS/CTS)" },
 ];
 const ftpTlsOptions: SelectOption[] = [
   { value: "none", label: "不加密 (FTP)" },
@@ -537,6 +603,20 @@ const folderOptions = computed<SelectOption[]>(() => [
 // MySelect 的 update:modelValue 载荷类型是 unknown；各下拉按域收窄
 function onAuthMethod(v: unknown): void {
   authMethod.value = v as string;
+}
+function onSerialBaud(v: string): void { serialBaudRate.value = v; }
+function onSerialDataBits(v: string): void { serialDataBits.value = v; }
+function onSerialParity(v: unknown): void { serialParity.value = v as string; }
+function onSerialStopBits(v: string): void { serialStopBits.value = v; }
+function onSerialFlow(v: unknown): void { serialFlowControl.value = v as string; }
+function onKeyPassphraseInput(v: string): void {
+  keyPassphrase.value = v;
+}
+function onUseAgent(v: boolean | (string | number | boolean)[]): void {
+  useAgent.value = v === true;
+}
+function onJumpConnection(v: unknown): void {
+  jumpConnectionId.value = v as string;
 }
 function onShellPreset(v: unknown): void {
   shellPath.value = v as string;
@@ -593,6 +673,13 @@ function onKeepaliveInput(v: string): void {
   keepaliveInterval.value = v;
   clearFieldError("keepaliveInterval");
 }
+onMounted(async () => {
+  try {
+    jumpConnections.value = await getConnections();
+  } catch {
+    // The existing connection remains editable; jump selection stays empty.
+  }
+});
 </script>
 
 <template>
@@ -661,7 +748,7 @@ function onKeepaliveInput(v: string): void {
             <div class="row">
               <div class="col-2">
                 <div class="form-field">
-                  <label class="form-field-label">主机地址<span class="req">*</span></label>
+                  <label class="form-field-label">{{ connType === 'serial' ? '串口设备路径' : '主机地址' }}<span class="req">*</span></label>
                   <div
                     class="conn-field"
                     :class="{ 'is-error': !!fieldErrors.host }"
@@ -670,7 +757,7 @@ function onKeepaliveInput(v: string): void {
                     <MyInput
                       :model-value="host"
                       :clearable="false"
-                      placeholder="192.168.1.100"
+                       :placeholder="connType === 'serial' ? 'COM3 或 /dev/ttyUSB0' : '192.168.1.100'"
                       autofocus
                       aria-label="主机地址"
                       @update:model-value="handleHostChange"
@@ -678,7 +765,7 @@ function onKeepaliveInput(v: string): void {
                   </div>
                 </div>
               </div>
-              <div class="col-1">
+              <div v-if="connType !== 'serial'" class="col-1">
                 <div class="form-field">
                   <label class="form-field-label">端口<span class="req">*</span></label>
                   <div
@@ -696,7 +783,7 @@ function onKeepaliveInput(v: string): void {
                 </div>
               </div>
             </div>
-            <div class="form-field">
+            <div v-if="isSsh" class="form-field">
               <label class="form-field-label">用户名<span class="req">*</span></label>
               <div
                 class="conn-field"
@@ -761,7 +848,7 @@ function onKeepaliveInput(v: string): void {
             本地终端在本机启动一个 shell（PowerShell / CMD / WSL 等），等同打开一个本地命令行窗口。「启动命令」会在 shell 就绪后自动执行一次（如打开即跑 claude）。需要管理员权限？在「设置 → 管理员权限」以管理员重启 MyShell，所有本地连接即获得管理员权限。
           </div>
         </div>
-        <div v-else class="field-group">
+        <div v-else-if="isSsh" class="field-group">
           <div class="field-group-label">认证方式</div>
           <div class="form-field">
             <label class="form-field-label">认证类型</label>
@@ -775,7 +862,7 @@ function onKeepaliveInput(v: string): void {
               />
             </div>
           </div>
-          <div v-if="authMethod === 'password'" class="form-field">
+          <div v-if="authMethod === 'password' || authMethod === 'keyboard-interactive'" class="form-field">
             <label class="form-field-label">密码<span v-if="!config" class="req">*</span></label>
             <div class="pw-row">
               <div
@@ -803,7 +890,15 @@ function onKeepaliveInput(v: string): void {
               />
             </div>
           </div>
-          <div v-else class="form-field">
+          <div v-if="authMethod === 'key'" class="form-field">
+            <div class="tmout-row">
+              <MyCheckbox :model-value="useAgent" @update:model-value="onUseAgent">
+                使用本机 SSH Agent
+              </MyCheckbox>
+            </div>
+            <div class="tmout-hint">Windows 支持 Pageant / OpenSSH 命名管道，其他平台使用 SSH_AUTH_SOCK。</div>
+          </div>
+          <div v-if="authMethod === 'key' && !useAgent" class="form-field">
             <label class="form-field-label">私钥文件</label>
             <div class="key-row">
               <MyButton
@@ -831,7 +926,43 @@ function onKeepaliveInput(v: string): void {
             </div>
             <div v-if="keyErr" class="key-err">{{ keyErr }}</div>
             <div class="key-hint">私钥将以主密码加密后存入本地数据库，原文件不会被修改。</div>
+            <div class="form-field">
+              <label class="form-field-label">私钥口令（可选）</label>
+              <div class="pw-row">
+                <div class="conn-field pw-grow">
+                  <MyInput
+                    :model-value="keyPassphrase"
+                    :clearable="false"
+                    :type="showKeyPassphrase ? 'text' : 'password'"
+                    placeholder="留空保持不变；新密钥无口令也留空"
+                    @update:model-value="onKeyPassphraseInput"
+                  />
+                </div>
+                <MyIconButton
+                  :title="showKeyPassphrase ? '隐藏口令' : '显示口令'"
+                  class="reveal-btn"
+                  :label="showKeyPassphrase ? '隐藏口令' : '显示口令'"
+                  size="14"
+                  :name="showKeyPassphrase ? 'Hide' : 'View'"
+                  @click="showKeyPassphrase = !showKeyPassphrase"
+                />
+              </div>
+              <div class="tmout-hint">口令单独加密存入系统钥匙串，不写入普通数据库。</div>
+            </div>
           </div>
+        </div>
+
+        <div v-if="connType === 'serial'" class="field-group">
+          <div class="field-group-label">串口参数</div>
+          <div class="row">
+            <div class="col-1"><div class="form-field"><label class="form-field-label">波特率</label><MyInput :model-value="serialBaudRate" placeholder="115200" @update:model-value="onSerialBaud" /></div></div>
+            <div class="col-1"><div class="form-field"><label class="form-field-label">数据位</label><MyInput :model-value="serialDataBits" placeholder="8" @update:model-value="onSerialDataBits" /></div></div>
+          </div>
+          <div class="row">
+            <div class="col-1"><div class="form-field"><label class="form-field-label">校验位</label><MySelect :model-value="serialParity" :options="serialParityOptions" :filterable="false" :clearable="false" @update:model-value="onSerialParity" /></div></div>
+            <div class="col-1"><div class="form-field"><label class="form-field-label">停止位</label><MyInput :model-value="serialStopBits" placeholder="1" @update:model-value="onSerialStopBits" /></div></div>
+          </div>
+          <div class="form-field"><label class="form-field-label">流控</label><MySelect :model-value="serialFlowControl" :options="serialFlowOptions" :filterable="false" :clearable="false" @update:model-value="onSerialFlow" /></div>
         </div>
 
         <!-- FTP 选项 -->
@@ -863,8 +994,26 @@ function onKeepaliveInput(v: string): void {
           </div>
         </div>
 
+        <!-- 跳板机：仅单跳，目标自身代理优先。 -->
+        <div v-if="connType === 'ssh' || connType === 'sftp'" class="field-group">
+          <div class="field-group-label">跳板机（ProxyJump）</div>
+          <div class="form-field">
+            <label class="form-field-label">通过已保存的连接</label>
+            <div class="conn-field">
+              <MySelect
+                :model-value="jumpConnectionId"
+                :options="jumpOptions"
+                :filterable="false"
+                :clearable="false"
+                @update:model-value="onJumpConnection"
+              />
+            </div>
+            <div class="tmout-hint">先认证跳板机，再由跳板机打开到目标的通道；目标自身的 SOCKS5 / HTTP 代理设置优先，选择跳板后不会重复套用目标代理。</div>
+          </div>
+        </div>
+
         <!-- 代理设置 -->
-        <div v-if="connType !== 'local'" class="field-group">
+        <div v-if="isNetwork" class="field-group">
           <div class="field-group-label">代理设置</div>
           <div class="form-field">
             <label class="form-field-label">代理类型</label>
@@ -950,8 +1099,8 @@ function onKeepaliveInput(v: string): void {
           </template>
         </div>
 
-        <!-- 高级选项（SSH/SFTP） -->
-        <div v-if="connType === 'ssh' || connType === 'sftp'" class="field-group">
+        <!-- 高级选项（SSH/SFTP；Telnet 复用连接超时） -->
+        <div v-if="isSsh || connType === 'telnet'" class="field-group">
           <div class="field-group-label">高级选项</div>
           <div class="form-field">
             <label class="form-field-label">地址族</label>
@@ -1001,12 +1150,12 @@ function onKeepaliveInput(v: string): void {
               </div>
             </div>
           </div>
-          <div class="tmout-row">
+          <div v-if="isSsh" class="tmout-row">
             <MyCheckbox :model-value="suppressTmout" @update:model-value="onSuppressTmout">
               防止 shell 空闲自动登出（TMOUT）
             </MyCheckbox>
           </div>
-          <div v-if="suppressTmout" class="tmout-hint">
+          <div v-if="isSsh && suppressTmout" class="tmout-hint">
             登录后自动执行 export TMOUT=0，阻止服务器按空闲时间踢人。不额外开通道，受限账号也可用。
           </div>
         </div>

@@ -32,63 +32,52 @@ use std::sync::{Arc, Mutex};
 //
 // ── 会话授权（确认框里的「本轮会话均允许」）────────────────────────────
 //
-// 用户在确认框里点过「本轮会话均允许」后，同一台连接上的后续高危操作不再确认。
-// 按连接记，而不是进程级布尔：进程级会让「在测试机上点过一次」变成「对所有
-// 生产机都免确认」。命中即刷新时间，空闲 10 分钟后失效——授权跟着用户还在的
-// 那段注意力走，而不是跟着 MCP 进程活一整天。MCP 进程生命周期即一轮 AI 会话，
-// 授权不落盘。拒绝不受影响：拒绝永远是硬性停止。
+// Session grants live only in the GUI and are keyed by the MCP client instance
+// plus the stable connection id. This process has no fallback grant cache:
+// if the GUI cannot be queried, the safe answer is always "not allowed".
 
-/// 连接名 → 最近一次使用该连接的会话授权的时刻。
-static SESSION_GRANTS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, std::time::Instant>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static CLIENT_INSTANCE_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 
-/// 会话授权空闲多久后失效。
-const SESSION_GRANT_IDLE_SECS: u64 = 600;
-
-fn lock_session_grants() -> std::sync::MutexGuard<'static, HashMap<String, std::time::Instant>> {
-    SESSION_GRANTS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// 上次使用距 `now` 还在空闲窗口内，授权才有效。
-fn grant_is_live(last_used: std::time::Instant, now: std::time::Instant) -> bool {
-    now.saturating_duration_since(last_used).as_secs() < SESSION_GRANT_IDLE_SECS
-}
-
-/// 连接 `scope` 上是否有仍然有效的会话授权；命中即刷新空闲计时。
-fn session_allowed(scope: &str) -> bool {
-    let now = std::time::Instant::now();
-    let mut grants = lock_session_grants();
-    grants.retain(|_, at| grant_is_live(*at, now));
-    match grants.get_mut(scope) {
-        Some(last_used) => {
-            *last_used = now;
-            true
-        }
-        None => false,
+fn session_allowed(connection_id: &str) -> bool {
+    match read_gui_session_allowed(connection_id) {
+        Ok(Some(allowed)) => allowed,
+        Ok(None) | Err(_) => false,
     }
 }
 
-/// Grant the session bypass for `scope` (called when the GUI reports
-/// `session_allowed`).
-fn grant_session_allowed(scope: &str) {
-    lock_session_grants().insert(scope.to_string(), std::time::Instant::now());
-    log(&format!(
-        "已授权：本轮会话内连接 [{}] 上的高危操作不再确认（用户在确认框中选择了「本轮会话均允许」）",
-        scope
-    ));
-}
-
-/// Revoke every session grant. The GUI is the authoritative party: when the
-/// user clicks the topbar chip to revoke, the next exec result carries
-/// `session_revoked: true` and we clear the grants so the following dangerous
-/// operation confirms again as usual.
-fn revoke_session_allowed() {
-    let mut grants = lock_session_grants();
-    if !grants.is_empty() {
-        grants.clear();
-        log("已撤销会话放行：后续高危操作恢复确认弹窗");
+/// Query the GUI's authoritative grant. `Ok(None)` means an older GUI does
+/// not support the probe; `Err` is an actual IPC failure and fails closed.
+fn read_gui_session_allowed(connection_id: &str) -> Result<Option<bool>, String> {
+    if connection_id.is_empty() {
+        return Ok(Some(false));
     }
+    let ep = read_gui_ipc_endpoint().ok_or_else(|| "GUI IPC 不可用".to_string())?;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", ep.port))
+        .map_err(|e| format!("连接 GUI 失败: {e}"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
+    let cmd = ipc_cmd(
+        &ep,
+        serde_json::json!({
+            "action": "check_session_allowed",
+            "connection_id": connection_id,
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
+        }),
+    );
+    {
+        use std::io::Write;
+        writeln!(stream, "{cmd}").map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+    if value["supported"].as_bool() == Some(false) {
+        return Ok(None);
+    }
+    value["allowed"]
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| "GUI 授权响应缺少 allowed".to_string())
 }
 
 /// Central confirmation gate for one connection: returns true when the
@@ -152,6 +141,8 @@ fn confirm_via_gui(scopes: &[&str], tool: &str, detail: &str) -> Option<bool> {
             "operation": tool,
             "connection_name": "MyShell",
             "detail": detail,
+            "scopes": scopes,
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
         }),
     );
     writeln!(stream, "{}", cmd).ok()?;
@@ -178,17 +169,8 @@ fn confirm_via_gui(scopes: &[&str], tool: &str, detail: &str) -> Option<bool> {
 /// A missing / unrecognized decision reads as DENY: for irreversible
 /// operations "the user did not say yes" must mean "no", and the GUI's own
 /// 180s timeout arrives here as an unrecognized value.
-fn apply_confirm_decision(scopes: &[&str], decision: Option<&str>) -> bool {
-    match decision {
-        Some("session") => {
-            for scope in scopes {
-                grant_session_allowed(scope);
-            }
-            true
-        }
-        Some("allow") => true,
-        _ => false,
-    }
+fn apply_confirm_decision(_scopes: &[&str], decision: Option<&str>) -> bool {
+    matches!(decision, Some("session") | Some("allow"))
 }
 
 /// Pop a Windows MessageBox asking the user to confirm a dangerous operation.
@@ -266,37 +248,7 @@ fn denied_result(tool: &str, detail: &str) -> Value {
 /// 这里是尽力而为的形态匹配，不是凭据检测器 —— 目的是让排障日志里不再出现
 /// 明文，而不是保证一个都漏不掉。
 fn redact_command(command: &str) -> String {
-    static RULES: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
-        std::sync::LazyLock::new(|| {
-            [
-                // 紧贴写法的 `-p<密码>`（mysql / mysqldump / sshpass）；`-p 22`、`mkdir -p x` 不受影响
-                (r#"(?i)(\s-p)(?![\s-])(?:"[^"]*"|'[^']*'|[^\s]+)"#, "${1}***"),
-                // password=… / --password … / TOKEN: … 这类键值或选项
-                (
-                    r#"(?i)((?:--?)?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\b[\s:=]+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)"#,
-                    "${1}***",
-                ),
-                // Authorization 头（含 Bearer）
-                (r#"(?i)((?:proxy-)?authorization\s*:\s*)(?:bearer\s+)?[^\s"']+)"#, "${1}***"),
-                // URL 里的 user:pass@ 与 `curl -u user:pass`
-                (r"(?i)([a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@]+(@)", "${1}***${2}"),
-                (r"(\s-u\s+)([^\s:]+):([^\s@]+)", "${1}${2}:***"),
-            ]
-            .iter()
-            .filter_map(|(p, r)| regex::Regex::new(p).ok().map(|re| (re, *r)))
-            .collect()
-        });
-    let masked = command
-        .lines()
-        .map(|line| {
-            RULES
-                .iter()
-                .fold(line.to_string(), |acc, (re, replacement)| {
-                    re.replace_all(&acc, *replacement).into_owned()
-                })
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let masked = crate::audit::redact_command(command);
     // 私钥块：从标记起整段丢弃
     let masked = match masked.find("-----BEGIN") {
         Some(at) if masked[at..].contains("PRIVATE KEY") => {
@@ -542,7 +494,7 @@ const GUIDE_EXECUTION: &str = "# MyShell MCP — execution guide\n\n\
 \n\
 ## ssh_exec channels\n\n\
 - `gui` (default): the command runs in a visible MyShell terminal tab. Output is captured with a sentinel line and line-wrap tolerance, so long commands, pipes (`|`), `;` chains, `2>&1` and heredocs work. When the remote shell has no TERM it declares `TERM=xterm-256color` (never overriding one the user set).\n\
-- `pipe`: the direct SSH exec channel (`ssh host 'cmd'`) — no PTY, no shell state, nothing shown to the user.\n\
+- `pipe`: the direct SSH exec channel (`ssh host 'cmd'`) — no PTY, no shell state, nothing shown to the user. Choose it only for credentials that `ssh_write_text` cannot carry, or after a corrupted gui result. Long, multi-line or pipe-heavy commands are NOT a reason: the gui channel handles them, and it is the channel the user can see.\n\
 \n\
 The gui channel REUSES one persistent shell per MCP client process: cwd, env vars and an unclosed quote carry over to the next call from the same client. Two clients never share a shell. Use absolute paths and chain with `&&`. If a previous call left the shell in a continuation (`>`) state, the tool reports it and sends Ctrl-C.\n\
 \n\
@@ -755,7 +707,7 @@ fn tool_definitions() -> Value {
                         "connection": { "type": "string", "description": CONNECTION_PARAM_DESC },
                         "command": { "type": "string", "description": "Shell command to run. Executed via `bash -c` semantics on the remote. Avoid commands that read from stdin or wait for input (sudo without -n will hang until the timeout; use `sudo -n` to fail fast instead)." },
                         "command_b64": { "type": "string", "description": "Base64-encoded shell command. PREFERRED when the command contains many quotes, backslashes, `$`, backticks or regex braces — base64 has no character that needs JSON escaping, so this eliminates the entire class of malformed-JSON failures. Provide EITHER `command` or `command_b64` (if both, `command_b64` wins)." },
-                        "exec_channel": { "type": "string", "enum": ["gui", "pipe"], "description": "Execution channel. `gui` (default, STRONGLY preferred) runs the command in a visible MyShell terminal tab so the user can watch; the exit code comes from the shell's `$?`. Long commands, pipes, `;`, `2>&1` and heredocs all work correctly on the gui channel. `pipe` runs it directly over the SSH exec channel (equivalent to `ssh host 'cmd'`) — nothing is shown to the user. USE `pipe` ONLY when writing credentials/tokens that `ssh_write_text` cannot handle, or when a previous `gui` result was character-corrupted. The confirmation dialog and command rules are identical on both channels." },
+                        "exec_channel": { "type": "string", "enum": ["gui", "pipe"], "description": "Execution channel. `gui` (default, STRONGLY preferred) runs the command in a visible MyShell terminal tab so the user can watch; the exit code comes from the shell's `$?`. Long commands, pipes, `;`, `2>&1`, heredocs and multi-line commands all work correctly on the gui channel. `pipe` runs it directly over the SSH exec channel (equivalent to `ssh host 'cmd'`) — nothing is shown to the user. USE `pipe` ONLY when writing credentials/tokens that `ssh_write_text` cannot handle, or when a previous `gui` result was character-corrupted. Length or complexity is NOT a reason to switch: the gui channel is the one the user can actually see. The confirmation dialog and command rules are identical on both channels." },
                         "timeout": { "type": "integer", "description": "Max seconds to wait for the command (default 60, max 3600=1h). This is a LOCAL wait: on timeout the remote process is NOT killed — the result carries `timed_out: true`, `delivered` and a `task_id` to query with `ssh_status`. For tasks longer than ~5min prefer `ssh_run`.", "default": 60, "minimum": 1, "maximum": 3600 }
                     },
                     "required": ["connection"],
@@ -1566,6 +1518,7 @@ struct McpState {
     zmodem_cancels: Arc<Mutex<HashMap<String, ExecControl>>>,
     local_wait_cancels: Mutex<std::collections::HashSet<String>>,
     local_wait_requests: Mutex<std::collections::HashMap<String, String>>,
+    audit: Option<crate::audit::AuditStore>,
 }
 
 /// Control handle for a running ssh_run task. The collect loop in
@@ -1693,12 +1646,13 @@ fn resolve_connection_id(
 /// and the vault is unlocked (fail-fast, auto-launching the GUI if needed),
 /// then ask the GUI to decrypt the connection. Each failure is reported as a
 /// task error via `fail`.
-async fn resolve_config_for_task(
-    app: &AppState,
-    conn_name: &str,
-    expected_conn_type: Option<&str>,
-    fail: &impl Fn(String),
-) -> Option<ConnectionConfig> {
+fn resolve_config_for_task<'a>(
+    app: &'a AppState,
+    conn_name: &'a str,
+    expected_conn_type: Option<&'a str>,
+    fail: &'a (impl Fn(String) + Sync),
+) -> impl std::future::Future<Output = Option<ConnectionConfig>> + Send + 'a {
+    async move {
     // This is mostly a race guard: the vault gate at the top of call_tool
     // has already run, so the common case is an instant Ok. If the vault
     // got locked in between (auto-lock timer), we fail the task fast
@@ -1739,6 +1693,7 @@ async fn resolve_config_for_task(
             fail(format!("解析连接凭证失败: {}", e));
             None
         }
+    }
     }
 }
 
@@ -2225,17 +2180,6 @@ fn mark_task_failure(payload: &mut Value) {
     payload["isError"] = json!(true);
     payload["error_kind"] = json!(kind);
     payload["hint"] = json!(hint);
-}
-
-/// GUI 通道的授权回传走任务结果：带 task_id 的请求在事件发出后就被 Rust 侧
-/// ack 并关闭了 IPC 连接，前端 `mcpExecResult` 里的 `session_allowed` /
-/// `session_revoked` 到不了这里 —— 「本轮会话均允许」因此曾只放行当次。
-fn learn_session_grant_from_result(result: &Value, scope: &str) {
-    if result["session_revoked"].as_bool() == Some(true) {
-        revoke_session_allowed();
-    } else if result["session_allowed"].as_bool() == Some(true) {
-        grant_session_allowed(scope);
-    }
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -3093,7 +3037,7 @@ async fn call_tool(
             let started = std::time::Instant::now();
             let config = state.resolve_via_gui_ssh(conn_name)?;
 
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let mut channel = handle
                 .channel_open_session()
                 .await
@@ -3717,20 +3661,18 @@ async fn call_tool(
                 let out_dir = out_root.clone();
                 let host_app = app.clone();
                 let sem = semaphore.clone();
-                set.push(tokio::spawn(async move {
-                    let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
-                    Ok::<_, String>(
-                        run_one_batch_host(
-                            &host_app, &name, cfg, &cmd, timeout, max_output, &out_dir, host_index,
-                        )
-                        .await,
-                    )
-                }));
+                set.push(tokio::spawn(Box::pin(async move {
+                    let Ok(_permit) = sem.acquire().await else {
+                        return json!({"connection": name, "ok": false, "error": "批量并发信号量已关闭", "error_kind": error_kind::INTERNAL});
+                    };
+                    Box::pin(run_one_batch_host(
+                        &host_app, &name, cfg, &cmd, timeout, max_output, &out_dir, host_index,
+                    )).await
+                })));
             }
             for handle in set {
                 match handle.await {
-                    Ok(Ok(entry)) => results.push(entry),
-                    Ok(Err(e)) => results.push(json!({"connection": null, "ok": false, "error": e, "error_kind": error_kind::INTERNAL})),
+                    Ok(entry) => results.push(entry),
                     Err(e) => {
                         results.push(json!({
                             "connection": serde_json::Value::Null,
@@ -4029,7 +3971,7 @@ async fn call_tool(
             }
 
             let started = std::time::Instant::now();
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
 
             // Preferred: SFTP. Falls back to a shell read when the subsystem
             // is unavailable (restricted shells, jump hosts, embedded devices).
@@ -4168,7 +4110,7 @@ async fn call_tool(
             // sftp-typed first, then ssh — the subsystem rides on SSH anyway
             // (same fallback the sftp_* tools use, P2-3).
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             // 已内置一次超时重试（open_sftp）。仍失败时给出指向 zmodem 的结构化
             // 错误，而不是一句「SFTP 会话失败」让调用方无从下手 —— 这正是反馈里
             // 「同一连接 ssh_exec 一秒响应、ssh_write_text 连续两次超时」的堵点。
@@ -4270,7 +4212,7 @@ async fn call_tool(
             let path = args["path"].as_str().unwrap_or("~");
 
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let entries = sftp_list_dir(&sftp, path).await?;
             let _ = handle
@@ -4313,7 +4255,7 @@ async fn call_tool(
                 }
             }
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let remote = expand_remote_home(&sftp, remote).await?;
             sftp_download_file(&sftp, &remote, local).await?;
@@ -4353,7 +4295,7 @@ async fn call_tool(
 
             // 高危操作：上传可能覆盖远程文件；冲突检测与确认均在连接关闭前完成。
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp_result = open_sftp_or_zmodem_hint(&handle).await;
             let remote_dir = match &sftp_result {
                 Ok(sftp) => expand_remote_home(sftp, remote).await?,
@@ -4394,7 +4336,7 @@ async fn call_tool(
             let remote_dir = args["remote_dir"].as_str().ok_or("缺少 remote_dir 参数")?;
             let required = args["required_bytes"].as_u64().unwrap_or(0);
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp_result = open_sftp(&handle).await;
             let (sftp_available, sftp_reason) = match &sftp_result {
                 Ok(_) => (Some(true), String::new()),
@@ -4499,7 +4441,7 @@ async fn call_tool(
             let path = args["path"].as_str().ok_or("缺少 path 参数")?;
 
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let path = expand_remote_home(&sftp, path).await?;
             sftp.create_dir(&path)
@@ -4526,7 +4468,7 @@ async fn call_tool(
             }
 
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let target = expand_remote_home(&sftp, path).await?;
             if sftp.remove_file(&target).await.is_err() {
@@ -4556,7 +4498,7 @@ async fn call_tool(
             }
 
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let old_path = expand_remote_home(&sftp, old).await?;
             let new_path = expand_remote_home(&sftp, new).await?;
@@ -4602,7 +4544,7 @@ async fn call_tool(
             //    /home/<用户名>，root、自定义家目录、非 Linux 全会失败），以及
             //    免密 sudo（解压那一步全程 sudo，没有免密就会卡在密码提示上）。
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let remote_dir = expand_remote_home(&sftp, remote_dir).await?;
             let home_dir = expand_remote_home(&sftp, "~").await?;
@@ -4736,7 +4678,7 @@ async fn call_tool(
 
             // 1. 验证远程目录存在（通过 SFTP，支持 ssh/sftp 连接）
             let config = state.resolve_via_gui_sftp(conn_name)?;
-            let handle = ssh::dial_and_authenticate(&state.app, &config, false).await?;
+            let handle = dial_and_authenticate_audited(&state, &config, false).await?;
             let sftp = open_sftp_or_zmodem_hint(&handle).await?;
             let remote_dir = expand_remote_home(&sftp, remote_dir).await?;
             let remote_path = std::path::Path::new(&remote_dir);
@@ -4806,7 +4748,7 @@ async fn call_tool(
             let local_tar_str = local_tar.to_str().ok_or("临时路径无效")?;
 
             let sftp_config = state.resolve_via_gui_sftp(conn_name)?;
-            let sftp_handle = ssh::dial_and_authenticate(&state.app, &sftp_config, false).await?;
+            let sftp_handle = dial_and_authenticate_audited(&state, &sftp_config, false).await?;
             let sftp2 = open_sftp_or_zmodem_hint(&sftp_handle).await?;
             let remote_tar_size = sftp2.metadata(&tmp_tar).await.map(|m| m.len()).unwrap_or(0);
             let local_path = std::path::Path::new(local_dir);
@@ -4839,7 +4781,7 @@ async fn call_tool(
             // 4. 清理服务器上的临时文件（dir_name 来自远端路径，需转义）
             let cleanup_config = state.resolve_via_gui_ssh(conn_name)?;
             let cleanup_handle =
-                ssh::dial_and_authenticate(&state.app, &cleanup_config, false).await?;
+                dial_and_authenticate_audited(&state, &cleanup_config, false).await?;
             {
                 let channel = cleanup_handle
                     .channel_open_session()
@@ -5047,30 +4989,28 @@ async fn call_tool(
                 )
             })?;
 
-            if result {
-                let conn_type = info.map(|c| c.conn_type.as_str()).unwrap_or("");
-                let display_name = info.map(|c| c.name.as_str()).unwrap_or(conn_name);
-                let kind = match tab_type {
-                    "sftp" => "SFTP 文件浏览标签页",
-                    "terminal" => "终端标签页",
-                    _ => {
-                        if conn_type == "sftp" {
-                            "SFTP 文件浏览标签页"
-                        } else {
-                            "终端标签页"
-                        }
+            let conn_type = info.map(|c| c.conn_type.as_str()).unwrap_or("");
+            let display_name = info.map(|c| c.name.as_str()).unwrap_or(conn_name);
+            let kind = match tab_type {
+                "sftp" => "SFTP 文件浏览标签页",
+                "terminal" => "终端标签页",
+                _ => {
+                    if conn_type == "sftp" {
+                        "SFTP 文件浏览标签页"
+                    } else {
+                        "终端标签页"
                     }
-                };
-                Ok(json!({
-                    "content": [{ "type": "text", "text": format!(
-                        "✅ 已在 MyShell GUI 中打开连接 [{}] 的{}，窗口已聚焦到前台。若该连接已有打开的标签页，则直接切换过去（不重复打开）。用户现在可以直接交互操作。",
-                        display_name, kind
-                    ) }],
-                    "connection": display_name, "tab_type": tab_type,
-                }))
-            } else {
-                Err("GUI 收到了命令但未能打开连接（可能连接配置有误）。".to_string())
-            }
+                }
+            };
+            Ok(json!({
+                "content": [{ "type": "text", "text": format!(
+                    "✅ 已在 MyShell GUI 中打开连接 [{}] 的{}，窗口已聚焦到前台。若该连接已有打开的标签页，则直接切换过去（不重复打开）。用户现在可以直接交互操作。",
+                    display_name, kind
+                ) }],
+                "connection": display_name, "connection_id": conn_id,
+                "tab_id": result["tab_id"].clone(), "status": result["status"].clone(),
+                "tab_type": tab_type,
+            }))
         }
 
         _ => {
@@ -5231,14 +5171,14 @@ fn send_gui_open_command(
     connection_id: &str,
     tab_type: &str,
     focus_existing: bool,
-) -> Result<bool, String> {
+) -> Result<Value, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
 
-    let mut stream = TcpStream::connect(("127.0.0.1", ep.port))
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", ep.port))
         .map_err(|e| gui_ipc_connect_error("打开 MyShell GUI 连接失败", &e))?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(40)))
         .map_err(|e| format!("设置超时失败: {}", e))?;
 
     // Send the command as one NDJSON line.
@@ -5264,7 +5204,11 @@ fn send_gui_open_command(
     let resp: serde_json::Value = serde_json::from_str(resp_line.trim())
         .map_err(|e| format!("响应解析失败: {} (raw: {})", e, resp_line.trim()))?;
 
-    Ok(resp["ok"].as_bool().unwrap_or(false))
+    if resp["ok"].as_bool() == Some(true) {
+        Ok(resp)
+    } else {
+        Err(resp["error"].as_str().unwrap_or("GUI 未能打开连接").to_string())
+    }
 }
 
 /// Ask the GUI to capture a PNG screenshot of a connection's terminal tab and
@@ -5356,8 +5300,17 @@ fn get_config_from_gui(conn_id: &str) -> Result<ConnectionConfig, String> {
     let resp: Value = serde_json::from_str(resp_line.trim())
         .map_err(|e| format!("响应解析失败: {e} (raw: {})", resp_line.trim()))?;
     if resp["ok"].as_bool() == Some(true) {
-        let config: ConnectionConfig = serde_json::from_value(resp["config"].clone())
+        let mut config: ConnectionConfig = serde_json::from_value(resp["config"].clone())
             .map_err(|e| format!("配置反序列化失败: {e}"))?;
+        // ProxyJump hops may need their own credentials when the MCP process
+        // has no DEK. Resolve them through the same GUI secret boundary.
+        if let Some(jump_id) = config.jump_connection_id.as_deref().filter(|id| !id.is_empty()) {
+            let jump = get_config_from_gui(jump_id)?;
+            if jump.jump_connection_id.is_some() {
+                return Err("MCP ProxyJump 仅支持单跳，跳板机不能继续配置跳板".to_string());
+            }
+            config.jump_config = Some(Box::new(jump));
+        }
         Ok(config)
     } else {
         let err = resp["error"].as_str().unwrap_or("未知错误");
@@ -5821,6 +5774,117 @@ fn send_gui_task_progress(connection_id: &str, label: Option<&str>) {
     }
 }
 
+/// Lightweight activity notice for the GUI's AI-activity panel.
+///
+/// The panel is a visibility aid, not an audit store: `detail` / `result` are
+/// truncated previews (see `activity_detail` / `activity_result_summary`) that
+/// travel only over the localhost IPC socket and live in the frontend's
+/// in-memory ring buffer — never on disk, never in a log file. That is what
+/// makes `pipe` / `ssh_run` / `headless_fallback` calls visible at all: those
+/// channels deliberately show nothing in a terminal.
+///
+/// `extra` carries the optional fields (`detail`, `result`, `error`,
+/// `exit_code`, `duration_ms`, `started_at`, `client_pid`); absent keys are
+/// dropped rather than serialized as null.
+fn send_gui_activity(
+    connection: &str,
+    tool: &str,
+    channel: &str,
+    operation_id: &str,
+    status: &str,
+    extra: serde_json::Value,
+) {
+    let Some(ep) = read_gui_ipc_endpoint() else {
+        return;
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", ep.port)) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let mut payload = serde_json::json!({
+        "action": "mcp_activity",
+        "connection": connection,
+        "tool": tool,
+        "channel": channel,
+        "operation_id": operation_id,
+        "status": status,
+        // The panel groups entries per MCP client process: two AI sessions
+        // must not look like one interleaved conversation.
+        "client_pid": std::process::id(),
+        "client_instance_id": &*CLIENT_INSTANCE_ID,
+    });
+    if let (Some(obj), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            if !v.is_null() {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let cmd = ipc_cmd(&ep, payload);
+    if writeln!(stream, "{cmd}").is_ok() {
+        let _ = stream.flush();
+        let mut buf = String::new();
+        let _ = std::io::BufReader::new(stream).read_line(&mut buf);
+    }
+}
+
+/// Characters carried to the GUI panel for one command/result preview.
+const ACTIVITY_PREVIEW_CHARS: usize = 500;
+
+/// Cut a string to `max` characters, appending an ellipsis when truncated.
+fn activity_truncate(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max.saturating_mul(4)));
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Input preview for the activity panel: commands are base64-decoded and
+/// credential-redacted by `describe_args`, which is exactly the shape the
+/// log uses. Short enough to render on one wrapped line.
+fn activity_detail(args: &serde_json::Value) -> String {
+    activity_truncate(&describe_args(args), ACTIVITY_PREVIEW_CHARS)
+}
+
+/// Result preview for the activity panel. Errors win; otherwise the beginning
+/// of stdout (ANSI stripped). Only the first 2K raw characters are copied
+/// before stripping — a 4 MiB stdout must not be cloned just to show a preview.
+fn activity_result_summary(result: &serde_json::Value) -> Option<String> {
+    if result["isError"].as_bool() == Some(true) {
+        let text = result["error"]
+            .as_str()
+            .or_else(|| {
+                result["content"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|c| c["text"].as_str())
+            })?;
+        return Some(activity_truncate(text, ACTIVITY_PREVIEW_CHARS));
+    }
+    let stdout = result["stdout"].as_str()?;
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    let head: String = stdout.chars().take(2048).collect();
+    Some(activity_truncate(
+        &strip_ansi(&head),
+        ACTIVITY_PREVIEW_CHARS,
+    ))
+}
+
 /// Ask the GUI to bring its window (and thus the master-password gate) to the
 /// front. Fire-and-forget: any failure is ignored — the error text we return
 /// to the AI already tells the user what to do, focusing is just a courtesy.
@@ -6088,9 +6152,10 @@ where
         &ep,
         json!({
             "action": "exec_in_tab", "connection_id": conn_id, "command": command,
-            "timeout": timeout, "task_id": task_id, "session_allowed": session_allowed(conn_name),
+            "timeout": timeout, "task_id": task_id, "session_allowed": false,
             "max_runtime_secs": max_runtime_secs, "idle_timeout_secs": idle_timeout_secs,
             "client_pid": std::process::id(),
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
         }),
     );
     {
@@ -6147,7 +6212,6 @@ where
         )
         .await
         .map_err(sent_error)?;
-        learn_session_grant_from_result(&record.result, conn_name);
         if cancelled {
             // 取消只结束本地等待：命令已在可见终端里跑，任务保留给 ssh_status。
             return Ok(rpc_error_result(
@@ -6430,6 +6494,42 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(strip_ansi(input), want, "input={input:?}");
         }
+    }
+
+    /// 活动面板预览：输入必须解 base64 并按既有规则脱敏，长内容截断；
+    /// 结果只取 stdout 开头并剥 ANSI。面板是可见性工具，不是审计库。
+    #[test]
+    fn activity_previews_are_redacted_truncated_and_ansi_free() {
+        use super::{activity_detail, activity_result_summary};
+        use base64::Engine as _;
+        let b64 =
+            base64::engine::general_purpose::STANDARD.encode(b"mysql -uroot -pS3cret -e 'select 1'");
+        let detail =
+            activity_detail(&serde_json::json!({"command_b64": b64, "connection": "db"}));
+        assert!(detail.contains("mysql -uroot"), "命令必须解出来: {detail}");
+        assert!(!detail.contains("S3cret"), "密码必须脱敏: {detail}");
+
+        let long = "x".repeat(900);
+        let detail = activity_detail(&serde_json::json!({"command": long, "connection": "db"}));
+        assert!(
+            detail.chars().count() <= 501,
+            "预览必须截断，实际 {} 字符",
+            detail.chars().count()
+        );
+
+        let result = serde_json::json!({"stdout": "\u{1b}[31mred\u{1b}[0m\nline2"});
+        let preview = activity_result_summary(&result).unwrap();
+        assert_eq!(preview, "red\nline2");
+        assert_eq!(
+            activity_result_summary(&serde_json::json!({"stdout": "   "})),
+            None
+        );
+        let err = activity_result_summary(&serde_json::json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "错误: permission denied"}],
+        }))
+        .unwrap();
+        assert!(err.contains("permission denied"));
     }
 
     fn tool<'a>(defs: &'a Value, name: &str) -> &'a Value {
@@ -7242,59 +7342,18 @@ mod tests {
         assert!(GuiExecError::from("whatever".to_string()).gui_reachable);
     }
 
-    /// 用户在确认框点「本轮会话均允许」后，后续高危命令不得再弹窗。
-    ///
-    /// 回归的是实测 bug：`"session"` 曾被和 `"allow"` 并进同一个 match 分支，
-    /// 于是那次点击只放行**一条**命令，下一条继续弹。原因是授权只在
-    /// `exec_in_gui_tab` 里根据 exec 结果的 `session_allowed` 字段 grant，
-    /// 而 `pipe` 通道与全部文件类工具根本不走那条路径 —— 用户看到的正是
-    /// 「明明放通了，还是每条都问」。
-    ///
-    /// 授权表是进程级静态，测试之间会串，故用唯一连接名并在进出时重置。
+    /// Confirmation decisions are fail-closed. Persistent grants are not kept
+    /// in this process: every skip asks the GUI using the client instance id.
     #[test]
     fn session_decision_grants_and_allow_does_not() {
-        use super::{
-            apply_confirm_decision, grant_is_live, revoke_session_allowed, session_allowed,
-            SESSION_GRANT_IDLE_SECS,
-        };
-        use std::time::{Duration, Instant};
+        use super::apply_confirm_decision;
 
-        let scope = format!("conn-{}", std::process::id());
-        let other = format!("other-{}", std::process::id());
-        let scopes = [scope.as_str()];
-        revoke_session_allowed();
-        assert!(!session_allowed(&scope), "前置：授权应已清空");
-
-        // 「本轮会话均允许」→ 放行本次 **且** 记住授权，且只记在这一个连接上
+        let scopes = ["connection-id"];
         assert!(apply_confirm_decision(&scopes, Some("session")));
-        assert!(
-            session_allowed(&scope),
-            "session 决策必须留下会话授权，否则后续每条高危命令都会重复弹窗"
-        );
-        assert!(!session_allowed(&other), "授权不得扩散到别的连接");
-
-        // 一次确认覆盖多个连接时，逐个授权
-        assert!(apply_confirm_decision(&[other.as_str()], Some("session")));
-        assert!(session_allowed(&other));
-
-        revoke_session_allowed();
-        assert!(!session_allowed(&scope), "撤销后应回到未授权");
-        assert!(!session_allowed(&other));
-
-        // 「允许」→ 只放行本次，不产生会话授权
         assert!(apply_confirm_decision(&scopes, Some("allow")));
-        assert!(!session_allowed(&scope), "allow 决策不得产生会话授权");
-
-        // 拒绝 / 超时（未知值）/ 字段缺失 → 一律按拒绝处理
-        for d in [Some("deny"), Some(""), Some("timeout"), None] {
-            assert!(!apply_confirm_decision(&scopes, d), "{d:?} 必须读作拒绝");
+        for decision in [Some("deny"), Some(""), Some("timeout"), None] {
+            assert!(!apply_confirm_decision(&scopes, decision), "{decision:?} 必须读作拒绝");
         }
-        assert!(!session_allowed(&scope), "拒绝不得产生会话授权");
-
-        // 空闲窗口：到点即失效
-        let now = Instant::now();
-        assert!(grant_is_live(now, now + Duration::from_secs(SESSION_GRANT_IDLE_SECS - 1)));
-        assert!(!grant_is_live(now, now + Duration::from_secs(SESSION_GRANT_IDLE_SECS)));
     }
 
     /// 「这条命令到底在哪儿跑的」必须能区分三种来源。
@@ -8362,10 +8421,9 @@ async fn zmodem_download_tool(state: &Arc<McpState>, args: &Value) -> Result<Val
     let bg_remote = remote_path.clone();
     let bg_local = local_dir.clone();
     tokio::spawn(async move {
-        run_download_task(
+        Box::pin(run_download_task(
             &state, &tid, &bg_conn, &bg_remote, &bg_local, timeout, cancel_rx,
-        )
-        .await;
+        )).await;
     });
 
     // Return immediately with the task handle so the client's 30s window is
@@ -8385,15 +8443,16 @@ async fn zmodem_download_tool(state: &Arc<McpState>, args: &Value) -> Result<Val
 }
 
 /// Background driver for a zmodem download. Updates the task table in place.
-async fn run_download_task(
-    state: &Arc<McpState>,
-    task_id: &str,
-    conn_name: &str,
-    remote_path: &str,
-    local_dir: &str,
+fn run_download_task<'a>(
+    state: &'a Arc<McpState>,
+    task_id: &'a str,
+    conn_name: &'a str,
+    remote_path: &'a str,
+    local_dir: &'a str,
     timeout: u64,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) {
+) -> impl std::future::Future<Output = ()> + Send + 'a {
+    async move {
     let app = &state.app;
     let tasks = &state.tasks;
     let mark = |phase: TaskPhase, bytes_done: u64, bytes_total: u64| {
@@ -8635,6 +8694,7 @@ async fn run_download_task(
         }
         Err(e) => fail(e),
     }
+    }
 }
 
 /// zmodem_upload: run `rz -y` on the server, then drive the native ZMODEM
@@ -8720,7 +8780,7 @@ async fn zmodem_upload_tool(state: &Arc<McpState>, args: &Value) -> Result<Value
     let bg_basename = basename.clone();
     let bg_remote_dir = remote_dir.clone();
     tokio::spawn(async move {
-        run_upload_task(
+        Box::pin(run_upload_task(
             &state,
             &tid,
             &bg_conn,
@@ -8731,8 +8791,7 @@ async fn zmodem_upload_tool(state: &Arc<McpState>, args: &Value) -> Result<Value
             &bg_remote_dir,
             timeout,
             cancel_rx,
-        )
-        .await;
+        )).await;
     });
 
     Ok(json!({
@@ -8751,18 +8810,19 @@ async fn zmodem_upload_tool(state: &Arc<McpState>, args: &Value) -> Result<Value
 
 /// Background driver for a zmodem upload. Pops the confirmation dialog, then
 /// runs the ZMODEM sender. Updates the task table in place.
-async fn run_upload_task(
-    state: &Arc<McpState>,
-    task_id: &str,
-    conn_name: &str,
-    local_path: &str,
-    basename: &str,
+fn run_upload_task<'a>(
+    state: &'a Arc<McpState>,
+    task_id: &'a str,
+    conn_name: &'a str,
+    local_path: &'a str,
+    basename: &'a str,
     size: u64,
-    _mtime: u64,
-    remote_dir: &str,
+    mtime: u64,
+    remote_dir: &'a str,
     timeout: u64,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) {
+) -> impl std::future::Future<Output = ()> + Send + 'a {
+    async move {
     let app = &state.app;
     let tasks = &state.tasks;
     let mark = |phase: TaskPhase, bytes_done: u64| {
@@ -8991,6 +9051,7 @@ async fn run_upload_task(
         }
         Err(e) => fail(e),
     }
+    }
 }
 
 /// Cheap UTC-ish timestamp string for fallback filenames (no chrono dep).
@@ -9159,7 +9220,12 @@ async fn run_ssh_exec_task(
     }
     badge(Some("连接中"));
 
-    let handle = match ssh::dial_and_authenticate(app, &config, false).await {
+    let auth_result = ssh::dial_and_authenticate(app, &config, false).await;
+    match &auth_result {
+        Ok(_) => audit_connection_event_from_app(app, &config, "connect", true),
+        Err(_) => audit_connection_event_from_app(app, &config, "connect", false),
+    }
+    let handle = match auth_result {
         Ok(h) => h,
         Err(e) => {
             fail(format!("SSH 连接失败: {}", e));
@@ -9560,16 +9626,17 @@ fn sftp_open_failure_is_retryable(msg: &str) -> bool {
 /// arrived, plus the error text) — "which hosts failed and why" is the first
 /// question asked after a sweep, and answering it from memory is how the
 /// 52-file loss happened.
-async fn run_one_batch_host(
-    app: &AppState,
-    conn_name: &str,
+fn run_one_batch_host<'a>(
+    app: &'a AppState,
+    conn_name: &'a str,
     config: ConnectionConfig,
-    command: &str,
+    command: &'a str,
     timeout: u64,
     max_output: usize,
-    out_dir: &std::path::Path,
+    out_dir: &'a std::path::Path,
     host_index: usize,
-) -> Value {
+) -> impl std::future::Future<Output = Value> + Send + 'a {
+    async move {
     let safe = format!(
         "{:03}-{}",
         host_index + 1,
@@ -9577,7 +9644,12 @@ async fn run_one_batch_host(
     );
     let log_path = out_dir.join(format!("{}.log", safe));
 
-    let handle = match ssh::dial_and_authenticate(app, &config, false).await {
+    let auth_result = ssh::dial_and_authenticate(app, &config, false).await;
+    match &auth_result {
+        Ok(_) => audit_connection_event_from_app(app, &config, "connect", true),
+        Err(_) => audit_connection_event_from_app(app, &config, "connect", false),
+    }
+    let handle = match auth_result {
         Ok(h) => h,
         Err(e) => {
             let msg = format!("SSH 连接失败: {}", e);
@@ -9749,6 +9821,7 @@ async fn run_one_batch_host(
         "stdout_log": out_dir.join(format!("{}.stdout.log", safe)).to_string_lossy(),
         "stderr_log": out_dir.join(format!("{}.stderr.log", safe)).to_string_lossy(),
     })
+    }
 }
 
 /// Write one batch host's log: a small header, then stdout, then stderr.
@@ -10404,6 +10477,11 @@ async fn main() {
         transfer_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
         port_forwards: Arc::new(forward::ForwardManager::new()),
         upload_caps: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        telnet_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        serial_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        audit: audit::AuditStore::open(&audit::db_path())
+            .map_err(|e| audit::log_write_failure(&e))
+            .ok(),
     };
 
     log("AppState initialized");
@@ -10426,6 +10504,7 @@ async fn main() {
         zmodem_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
         local_wait_cancels: Mutex::new(std::collections::HashSet::new()),
         local_wait_requests: Mutex::new(std::collections::HashMap::new()),
+        audit: crate::audit::AuditStore::open(&crate::audit::db_path()).ok(),
     });
     log("MCP server ready — waiting for first message on stdin");
 
@@ -10520,6 +10599,35 @@ async fn main() {
                 let in_flight = Arc::clone(&in_flight);
                 in_flight.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
+                    let operation_id = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+                    let started_at = now_epoch_ms();
+                    let connection = args["connection"].as_str().unwrap_or("");
+                    // 摘要计算涉及 base64 解码与正则脱敏：同一个调用只算一次
+                    // （运行中与完成事件共用）。
+                    let activity_detail_text = activity_detail(&args);
+                    // ssh_exec defaults to the visible gui channel — reporting it
+                    // as "headless" during the running phase (the old fallback
+                    // for an absent exec_channel) made the panel lie about the
+                    // one tool where channel visibility matters most.
+                    let channel = match tool_name.as_str() {
+                        "open_in_gui" => "gui",
+                        "ssh_exec" => match args["exec_channel"].as_str() {
+                            Some("pipe") => "pipe",
+                            _ => "gui",
+                        },
+                        _ => args["exec_channel"].as_str().unwrap_or("headless"),
+                    };
+                    send_gui_activity(
+                        connection,
+                        &tool_name,
+                        channel,
+                        &operation_id,
+                        "running",
+                        serde_json::json!({
+                            "detail": activity_detail_text.clone(),
+                            "started_at": started_at,
+                        }),
+                    );
                     let result = match call_tool(&state, &tool_name, &args, id.as_str()).await {
                         Ok(v) => v,
                         Err(e) => {
@@ -10529,6 +10637,38 @@ async fn main() {
                             tool_error(None, e)
                         }
                     };
+                    let activity_status = if result["isError"].as_bool() == Some(true) { "failed" } else { "succeeded" };
+                    let result_channel = if tool_name == "open_in_gui" {
+                        "gui"
+                    } else {
+                        match result["executed_in"].as_str() {
+                            Some("gui") => "gui",
+                            Some("exec_channel") => "pipe",
+                            Some("headless_fallback") => "headless_fallback",
+                            _ => channel,
+                        }
+                    };
+                    let activity_result = activity_result_summary(&result);
+                    let activity_error = if result["isError"].as_bool() == Some(true) {
+                        activity_result.clone()
+                    } else {
+                        None
+                    };
+                    send_gui_activity(
+                        connection,
+                        &tool_name,
+                        result_channel,
+                        &operation_id,
+                        activity_status,
+                        serde_json::json!({
+                            "detail": activity_detail_text,
+                            "started_at": started_at,
+                            "result": activity_result,
+                            "error": activity_error,
+                            "exit_code": result["exit_code"],
+                            "duration_ms": result["duration_ms"],
+                        }),
+                    );
                     // 协议层错误（请求被取消）回 JSON-RPC error；其余结果在这里统一成
                     // structuredContent，工具内部不必各改一遍返回体。
                     let response = match rpc_error_response(&id, &result) {
@@ -10598,4 +10738,84 @@ fn write_out(writer: &Arc<Mutex<std::io::BufWriter<std::io::Stdout>>>, msg: &Val
         Ok(mut w) => write_message_raw(&mut *w, msg),
         Err(_) => {}
     }
+}
+
+
+/// Best-effort MCP connection/auth audit. The independent audit database is
+/// used when a DEK is available; the headless process normally has none, so a
+/// sanitized operational log is the fallback and must never block a tool call.
+pub(crate) fn audit_connection_event(
+    state: &McpState,
+    config: &ConnectionConfig,
+    event: &str,
+    success: bool,
+) {
+    let detail = format!(
+        "connection_id={} auth={} agent={} proxy_jump={} event={} success={}",
+        config.id,
+        config.auth_method,
+        config.use_agent,
+        config.jump_connection_id.is_some(),
+        event,
+        success
+    );
+    let dek = state.app.dek.lock().ok().and_then(|g| g.clone());
+    if let (Some(store), Some(key)) = (state.audit.as_ref(), dek) {
+        let entry = crate::audit::NewAuditEntry {
+            created_at: crate::audit::now_ms(),
+            connection_id: config.id.clone(),
+            connection_name: config.name.clone(),
+            source: crate::audit::AuditSource::Mcp,
+            command: detail.clone(),
+            exit_code: Some(if success { 0 } else { 1 }),
+            result: if success { "ok" } else { "failed" }.to_string(),
+        };
+        if let Err(e) = store.record(&key, &entry) {
+            crate::audit::log_write_failure(&e);
+        }
+    } else {
+        log(&crate::redact::scrub_log_text(&format!("[audit] {}", detail)));
+    }
+}
+
+
+fn audit_connection_event_from_app(
+    app: &AppState,
+    config: &ConnectionConfig,
+    event: &str,
+    success: bool,
+) {
+    let detail = format!(
+        "connection_id={} auth={} agent={} proxy_jump={} event={} success={}",
+        config.id, config.auth_method, config.use_agent,
+        config.jump_connection_id.is_some(), event, success
+    );
+    let dek = app.dek.lock().ok().and_then(|g| g.clone());
+    if let (Ok(store), Some(key)) = (crate::audit::AuditStore::open(&crate::audit::db_path()), dek) {
+        let entry = crate::audit::NewAuditEntry {
+            created_at: crate::audit::now_ms(),
+            connection_id: config.id.clone(),
+            connection_name: config.name.clone(),
+            source: crate::audit::AuditSource::Mcp,
+            command: detail.clone(),
+            exit_code: Some(if success { 0 } else { 1 }),
+            result: if success { "ok" } else { "failed" }.to_string(),
+        };
+        if let Err(e) = store.record(&key, &entry) {
+            crate::audit::log_write_failure(&e);
+        }
+    } else {
+        log(&crate::redact::scrub_log_text(&format!("[audit] {}", detail)));
+    }
+}
+
+
+async fn dial_and_authenticate_audited(
+    state: &McpState,
+    config: &ConnectionConfig,
+    open_channel: bool,
+) -> Result<russh::client::Handle<ssh::SshClient>, String> {
+    let result = ssh::dial_and_authenticate(&state.app, config, open_channel).await;
+    audit_connection_event(state, config, "connect", result.is_ok());
+    result
 }

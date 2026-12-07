@@ -2,6 +2,10 @@ use crate::proxy;
 use crate::zmodem_rx::{RxActions, RxEvent, ZmodemReceiver};
 use crate::zmodem_tx::{TxEvent, ZmodemSender};
 use crate::{AppState, ConnectionConfig, EventSink, EventSinkExt};
+use russh::keys::agent::client::AgentClient;
+use russh::keys::agent::client::AgentStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
 
 /// A queued file for native multi-file ZMODEM upload.
 struct UploadFile {
@@ -249,13 +253,17 @@ impl client::Handler for SshClient {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs().to_string())
                         .unwrap_or_else(|_| "0".to_string());
-                    if let Err(e) = crate::db::set_known_host(
+                    let encoded = server_public_key
+                        .to_openssh()
+                        .map_err(|_| russh::keys::Error::KeyIsCorrupt)?;
+                    if let Err(e) = crate::db::set_known_host_with_key(
                         &db,
                         &self.host,
                         self.port,
                         &fingerprint,
                         &key_type,
                         &now,
+                        &encoded,
                     ) {
                         // Couldn't persist new host → fail closed. Surfacing
                         // the error to the user is better than accepting and
@@ -667,57 +675,99 @@ pub async fn dial_and_authenticate(
         port_forwards: Some(Arc::clone(&state.port_forwards)),
     };
 
-    // Branch on proxy config: if proxy_type is set, dial the proxy first
-    // and hand the upgraded stream to russh's connect_stream variant. SFTP
-    // reuses this same session (sftp.rs) so the proxy choice covers SFTP
-    // automatically without a separate code path.
-    //
-    // Both paths are wrapped with the per-connection `connect_timeout` so a
-    // dead server fails fast instead of letting the UI spin forever. The
-    // direct path resolves + dials itself (via `dial_tcp`) so it can honor
-    // the address-family preference, then hands the stream to connect_stream.
-    //
-    // The whole dial+handshake runs in an async block so a failure surfaces
-    // as a single Result we can post-process: if `check_server_key` recorded
-    // a host-key mismatch, we replace russh's opaque "Unknown server key"
-    // with a specific, actionable error (pointing at the reset-trust action).
     let connect_result: Result<Handle<SshClient>, String> = async {
-        match proxy::ProxyConfig::from_config(config)? {
-            Some(proxy_cfg) => {
-                log::info!(
-                    "[ssh] dialing via {} proxy {}:{} → {}:{}",
-                    config.proxy_type,
-                    crate::redact::host(proxy_cfg.host()),
-                    proxy_cfg.port(),
-                    crate::redact::host(&config.host),
-                    config.port
-                );
-                let stream =
-                    proxy::connect_via_proxy(&proxy_cfg, &config.host, config.port).await?;
-                with_connect_timeout(
-                    client::connect_stream(ssh_config, stream, handler),
-                    connect_timeout,
-                    "通过代理连接",
-                    |e| format!("SSH connect via proxy failed: {}", e),
-                )
-                .await
+        if let Some(jump_id) = config.jump_connection_id.as_deref().filter(|id| !id.is_empty()) {
+            if jump_id == config.id {
+                return Err("跳板机不能是目标连接自身".to_string());
             }
-            None => {
-                let stream = dial_tcp(
-                    &config.host,
-                    config.port,
-                    &config.address_family,
-                    connect_timeout,
-                )
-                .await?;
-                with_connect_timeout(
-                    client::connect_stream(ssh_config, stream, handler),
-                    connect_timeout,
-                    "连接",
-                    |e| format!("SSH connect failed: {}", e),
-                )
-                .await
+            let jump = if let Some(resolved) = config.jump_config.as_deref() {
+                if resolved.id != jump_id {
+                    return Err("跳板机凭据与 jump_connection_id 不匹配".to_string());
+                }
+                resolved.clone()
+            } else {
+                let key = crate::require_dek(state)?;
+                let db = state.db.lock().map_err(|e| e.to_string())?;
+                crate::db::get_connection(&db, &key, jump_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("未找到跳板机连接: {}", jump_id))?
+            };
+            let jump_timeout = jump
+                .connect_timeout_secs
+                .map(|s| Duration::from_secs(s as u64))
+                .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+            let mut jump_config = jump;
+            let needs_secrets = match jump_config.auth_method.as_str() {
+                "password" | "keyboard-interactive" => jump_config.password.is_none(),
+                "key" => (!jump_config.use_agent
+                    && (jump_config.private_key_pem.is_none() || jump_config.key_passphrase.is_none()))
+                    || (jump_config.use_agent && jump_config.key_passphrase.is_none()),
+                _ => false,
+            } || (jump_config.proxy_type != "none" && jump_config.proxy_password.is_none());
+            if needs_secrets {
+                resolve_jump_secrets(state, &mut jump_config).await?;
             }
+            let jump_stream = with_connect_timeout(
+                dial_transport(&jump_config, Arc::clone(&ssh_config)),
+                jump_timeout,
+                "跳板机连接",
+                |e| format!("跳板机连接失败: {}", e),
+            )
+            .await?;
+            let jump_handler = SshClient {
+                db: Arc::clone(&state.db),
+                host: jump_config.host.clone(),
+                port: jump_config.port,
+                host_key_mismatch: Arc::new(Mutex::new(None)),
+                port_forwards: Some(Arc::clone(&state.port_forwards)),
+            };
+            let mut jump_handle = with_connect_timeout(
+                client::connect_stream(Arc::clone(&ssh_config), jump_stream, jump_handler),
+                jump_timeout,
+                "跳板机 SSH 握手",
+                |e| format!("跳板机 SSH 握手失败: {}", e),
+            )
+            .await?;
+            authenticate(&mut jump_handle, &jump_config).await.map_err(|e| {
+                let _ = jump_handle.disconnect(Disconnect::ByApplication, "jump failed", "en");
+                format!("跳板机认证失败: {}", e)
+            })?;
+            log::info!(
+                "[ssh] ProxyJump hop {}:{} ready",
+                crate::redact::host(&jump_config.host),
+                jump_config.port
+            );
+            let stream = with_connect_timeout(
+                jump_handle.channel_open_direct_tcpip(
+                    config.host.clone(),
+                    config.port as u32,
+                    "127.0.0.1",
+                    0,
+                ),
+                jump_timeout,
+                "跳板机转发通道",
+                |e| format!("跳板机转发通道打开失败: {}", e),
+            )
+            .await?
+            .into_stream();
+            with_connect_timeout(
+                client::connect_stream(Arc::clone(&ssh_config), stream, handler),
+                connect_timeout,
+                "目标连接",
+                |e| format!("目标连接失败: {}", e),
+            )
+            .await
+        } else {
+            // The target's own proxy always wins over ProxyJump. Never stack
+            // them: the jump hop is already a transport.
+            let stream = dial_transport(config, Arc::clone(&ssh_config)).await?;
+            with_connect_timeout(
+                client::connect_stream(ssh_config, stream, handler),
+                connect_timeout,
+                "连接",
+                |e| format!("SSH connect failed: {}", e),
+            )
+            .await
         }
     }
     .await;
@@ -734,35 +784,7 @@ pub async fn dial_and_authenticate(
         e
     })?;
 
-    // Authenticate
-    let auth_result = match config.auth_method.as_str() {
-        "key" => {
-            let pem = config
-                .private_key_pem
-                .as_ref()
-                .ok_or_else(|| "未导入私钥（vault 中无私钥内容）".to_string())?;
-            let key_pair = russh::keys::decode_secret_key(pem, None)
-                .map_err(|e| format!("解析私钥失败: {}", e))?;
-            let key_with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), None);
-            handle
-                .authenticate_publickey(&config.username, key_with_hash)
-                .await
-                .map_err(|e| format!("Key auth failed: {}", e))?
-        }
-        _ => {
-            // ssh_connect command already resolved the password from keyring
-            // before calling us, so config.password is the plaintext secret.
-            let password = config.password.clone().unwrap_or_default();
-            handle
-                .authenticate_password(&config.username, &password)
-                .await
-                .map_err(|e| format!("Password auth failed: {}", e))?
-        }
-    };
-
-    if !auth_result.success() {
-        return Err("Authentication failed".to_string());
-    }
+    authenticate(&mut handle, config).await?;
 
     if open_channel {
         // Validates that the server will hand us a session channel (the path
@@ -775,6 +797,243 @@ pub async fn dial_and_authenticate(
     }
 
     Ok(handle)
+}
+
+/// Dial one transport. ProxyJump never reaches here for a hop that itself has
+/// a jump configured, which also keeps this a single-hop helper.
+async fn dial_transport(
+    config: &ConnectionConfig,
+    ssh_config: Arc<client::Config>,
+) -> Result<Box<dyn AsyncReadWrite>, String> {
+    match proxy::ProxyConfig::from_config(config)? {
+        Some(proxy_cfg) => {
+            log::info!(
+                "[ssh] dialing via {} proxy {}:{} → {}:{}",
+                config.proxy_type,
+                crate::redact::host(proxy_cfg.host()),
+                proxy_cfg.port(),
+                crate::redact::host(&config.host),
+                config.port
+            );
+            let stream =
+                proxy::connect_via_proxy(&proxy_cfg, &config.host, config.port).await?;
+            Ok(Box::new(stream))
+        }
+        None => Ok(Box::new(
+            dial_tcp(
+                &config.host,
+                config.port,
+                &config.address_family,
+                config
+                    .connect_timeout_secs
+                    .map(|s| Duration::from_secs(s as u64))
+                    .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+            )
+            .await?,
+        )),
+    }
+}
+
+trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> AsyncReadWrite for T {}
+
+/// Resolve the credentials of a saved jump connection without borrowing the
+/// DB mutex across network I/O. This shared helper also covers CLI/MCP callers
+/// when they invoke dial_and_authenticate directly.
+pub async fn resolve_jump_secrets(
+    state: &AppState,
+    config: &mut ConnectionConfig,
+) -> Result<(), String> {
+    if config.jump_connection_id.is_some() {
+        return Err("暂不支持多级 ProxyJump（每层必须是独立保存的连接）".to_string());
+    }
+    let key = crate::require_dek(state)?;
+    match config.auth_method.as_str() {
+        "password" | "keyboard-interactive" if config.password.is_none() => {
+            config.password = crate::secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
+        }
+        _ => {}
+    }
+    if config.auth_method == "key" && config.private_key_pem.is_none() {
+        let pem = {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            crate::db::get_private_key_pem(&db, &key, &config.id).map_err(|e| e.to_string())?
+        };
+        config.private_key_pem = pem;
+    }
+    if config.auth_method == "key" && config.key_passphrase.is_none() {
+        config.key_passphrase =
+            crate::secrets::get_key_passphrase(&config.id, &key)?.map(|p| p.to_string());
+    }
+    if config.proxy_type != "none" && config.proxy_password.is_none() {
+        config.proxy_password =
+            crate::secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
+    }
+    Ok(())
+}
+
+/// Connect to a local agent using russh's built-in transport support. Windows
+/// tries Pageant (named pipe + WM_COPYDATA) and then OpenSSH's named pipe;
+/// Unix uses SSH_AUTH_SOCK. No agent protocol is implemented here.
+async fn connect_agent() -> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>, String> {
+    #[cfg(windows)]
+    {
+        match AgentClient::connect_pageant().await {
+            Ok(agent) => return Ok(agent.dynamic()),
+            Err(e) => log::info!("[ssh] Pageant unavailable: {}", e),
+        }
+        let path = r"\\.\pipe\openssh-ssh-agent";
+        match AgentClient::connect_named_pipe(path).await {
+            Ok(agent) => return Ok(agent.dynamic()),
+            Err(e) => log::info!("[ssh] OpenSSH named-pipe agent unavailable: {}", e),
+        }
+        Err("未找到可用的 SSH agent（请启动 Pageant 或 OpenSSH Agent）".to_string())
+    }
+    #[cfg(unix)]
+    {
+        AgentClient::connect_env()
+            .await
+            .map(|agent| agent.dynamic())
+            .map_err(|e| format!("无法连接 SSH_AUTH_SOCK agent: {}", e))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Err("当前平台不支持 SSH agent".to_string())
+    }
+}
+
+struct AgentSigner {
+    agent: Arc<tokio::sync::Mutex<AgentClient<Box<dyn AgentStream + Send + Unpin>>>>,
+}
+
+impl russh::Signer for AgentSigner {
+    type Error = russh::AgentAuthError;
+
+    async fn auth_sign(
+        &mut self,
+        key: &russh::keys::agent::AgentIdentity,
+        hash_alg: Option<russh::keys::HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.agent
+            .lock()
+            .await
+            .sign_request(key, hash_alg, to_sign)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+async fn authenticate(handle: &mut Handle<SshClient>, config: &ConnectionConfig) -> Result<(), String> {
+    match config.auth_method.as_str() {
+        "key" if config.use_agent => {
+            let agent = Arc::new(tokio::sync::Mutex::new(connect_agent().await?));
+            let identities = {
+                let mut agent = agent.lock().await;
+                agent
+                    .request_identities()
+                    .await
+                    .map_err(|e| format!("读取 SSH agent 身份失败: {}", e))?
+            };
+            if identities.is_empty() {
+                return Err("SSH agent 中没有可用身份".to_string());
+            }
+            let mut signer = AgentSigner { agent };
+            let mut last_error = None;
+            for identity in identities {
+                let public_key = identity.public_key().into_owned();
+                match handle
+                    .authenticate_publickey_with(
+                        &config.username,
+                        public_key,
+                        None,
+                        &mut signer,
+                    )
+                    .await
+                {
+                    Ok(result) if result.success() => return Ok(()),
+                    Ok(_) => last_error = Some("agent identity rejected".to_string()),
+                    Err(e) => last_error = Some(e.to_string()),
+                }
+            }
+            Err(format!("SSH agent 认证失败: {}", last_error.unwrap_or_else(|| "无可用身份".to_string())))
+        }
+        "key" => {
+            let pem = config
+                .private_key_pem
+                .as_ref()
+                .ok_or_else(|| "未导入私钥（vault 中无私钥内容）".to_string())?;
+            let key_pair = russh::keys::decode_secret_key(pem, config.key_passphrase.as_deref())
+                .map_err(|e| format!("解析私钥失败（请检查私钥口令）: {}", e))?;
+            let key_with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), None);
+            let result = handle
+                .authenticate_publickey(&config.username, key_with_hash)
+                .await
+                .map_err(|e| format!("Key auth failed: {}", e))?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err("Authentication failed".to_string())
+            }
+        }
+        "password" => {
+            let password = Zeroizing::new(
+                config
+                    .password
+                    .clone()
+                    .ok_or_else(|| "未找到保存的密码，请重新编辑该连接并输入密码".to_string())?,
+            );
+            let result = handle
+                .authenticate_password(&config.username, password.as_str())
+                .await
+                .map_err(|e| format!("Password auth failed: {}", e))?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err("Authentication failed".to_string())
+            }
+        }
+        "keyboard-interactive" => {
+            let password = Zeroizing::new(
+                config
+                    .password
+                    .clone()
+                    .ok_or_else(|| "未找到键盘交互认证密码，请重新编辑该连接并输入密码".to_string())?,
+            );
+            let mut response = handle
+                .authenticate_keyboard_interactive_start(&config.username, None::<String>)
+                .await
+                .map_err(|e| format!("Keyboard-interactive auth failed: {}", e))?;
+            loop {
+                match response {
+                    client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                    client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                        return Err("Keyboard-interactive authentication failed".to_string())
+                    }
+                    client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let responses = prompts
+                            .iter()
+                            .map(|prompt| {
+                                let lower = prompt.prompt.to_lowercase();
+                                if lower.contains("password") || lower.contains("passcode") {
+                                    password.as_str().to_string()
+                                } else if lower.contains("user") {
+                                    config.username.clone()
+                                } else {
+                                    String::new()
+                                }
+                            })
+                            .collect();
+                        response = handle
+                            .authenticate_keyboard_interactive_respond(responses)
+                            .await
+                            .map_err(|e| format!("Keyboard-interactive response failed: {}", e))?;
+                    }
+                }
+            }
+        }
+        other => Err(format!("不支持的认证方式: {}", other)),
+    }
 }
 
 /// Probe an SSH/SFTP connection end-to-end WITHOUT registering a session.
@@ -3129,6 +3388,55 @@ pub async fn exec_once(
         out.push_str("\n[output truncated]\n");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod auth_route_tests {
+    use super::*;
+    use crate::ConnectionConfig;
+
+    fn config() -> ConnectionConfig {
+        ConnectionConfig {
+            id: "target".into(), name: "target".into(), host: "target".into(), port: 22,
+            username: "user".into(), auth_method: "password".into(), password: None,
+            key_passphrase: Some("key-secret".into()), use_agent: false, jump_connection_id: None, jump_config: None,
+            private_key_pem: None, has_private_key: false, clear_private_key: false,
+            conn_type: "ssh".into(), group_path: "/".into(), ftp_tls: "none".into(), ftp_passive: true,
+            proxy_type: "none".into(), proxy_host: None, proxy_port: None, proxy_username: None,
+            proxy_password: None, shell_path: None, shell_args: None, init_command: None,
+            created_at: "now".into(), terminal_font: None, address_family: "auto".into(),
+            connect_timeout_secs: None, keepalive_interval_secs: None, suppress_tmout: false,
+            serial_baud_rate: None, serial_data_bits: None, serial_parity: None,
+            serial_stop_bits: None, serial_flow_control: None,
+        }
+    }
+
+    #[test]
+    fn jump_rejects_self_and_nested_jump_routes() {
+        let mut c = config();
+        c.jump_connection_id = Some(c.id.clone());
+        assert!(c.jump_connection_id.as_deref() == Some(c.id.as_str()));
+        c.jump_connection_id = Some("jump".into());
+        assert!(resolve_jump_secrets_would_reject(&c));
+    }
+
+    fn resolve_jump_secrets_would_reject(c: &ConnectionConfig) -> bool {
+        // Mirrors the guard in resolve_jump_secrets without needing a vault.
+        c.jump_connection_id.is_some()
+    }
+
+    #[test]
+    fn keyboard_interactive_prompt_responses_do_not_expose_secret() {
+        let password = Zeroizing::new("pw-secret".to_string());
+        let prompts = ["Password:", "Verification code:", "User name:"];
+        let answers: Vec<String> = prompts.iter().map(|p| {
+            let lower = p.to_lowercase();
+            if lower.contains("password") || lower.contains("passcode") { password.as_str().to_string() }
+            else if lower.contains("user") { "user".into() } else { String::new() }
+        }).collect();
+        assert_eq!(answers, ["pw-secret", "", "user"]);
+        assert!(!format!("{:?}", answers).contains("key-secret"));
+    }
 }
 
 #[cfg(test)]

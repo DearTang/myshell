@@ -140,8 +140,8 @@ function onCancel(): void {
         </ul>
       </div>
       <div class="note">
-        点击「确认执行」仅允许本次，点击「本轮会话均允许」后本会话内所有高危命令
-        将不再弹窗、直接执行；点击「取消」拒绝。取消后 AI
+        点击「确认执行」仅允许本次，点击「本连接均允许」后该连接后续高危命令
+        在 30 分钟空闲期内不再弹窗、直接执行；点击「取消」拒绝。取消后 AI
         会立即停止当前任务、向你说明任务进度，并等待你的指示。
       </div>
     </div>
@@ -151,7 +151,7 @@ function onCancel(): void {
     <template #footer>
       <div class="mcp-footer">
         <MyButton variant="secondary" @click="onCancel">取消</MyButton>
-        <MyButton variant="ghost-warning" @click="onAllowSession">本轮会话均允许</MyButton>
+        <MyButton variant="ghost-warning" @click="onAllowSession">本连接均允许</MyButton>
         <MyButton variant="danger" @click="onConfirm">确认执行</MyButton>
       </div>
     </template>

@@ -8,7 +8,8 @@ import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
 import type { Terminal } from "@xterm/xterm";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { addCommandHistory, localResize, localSend, sshResize, sshSend } from "@/api";
+import { addCommandHistory, auditRecordCommand, localResize, localSend, onSshOutput, sshResize, sshSend, telnetResize, telnetSend, serialResize, serialSend } from "@/api";
+import { useTerminalMacro } from "@/composables/useTerminalMacro";
 import type { ConnType, Tab } from "@/api";
 import type { RendererBackend } from "@/composables/useRendererPref";
 import { recordKeystroke } from "@/utils/cmd-buffer";
@@ -22,6 +23,7 @@ import { useTerminalAppearance } from "@/composables/useTerminalAppearance";
 import { useTerminalActions } from "@/composables/useTerminalActions";
 import { useZmodemSession } from "@/composables/useZmodemSession";
 import CommandBar from "./CommandBar.vue";
+import MacroRecorder from "./MacroRecorder.vue";
 import TerminalDropOverlay from "./TerminalDropOverlay.vue";
 import TerminalSearchBar from "./TerminalSearchBar.vue";
 import ZmodemProgressOverlay from "./ZmodemProgressOverlay.vue";
@@ -72,16 +74,32 @@ const ansiEscRef = { current: false };
 // Route send/resize to the ssh_* or local_* backend depending on the tab's
 // connection type. Read live from props so the closures bound in setupTerminal
 // always hit the right backend (connType is fixed per tab in practice).
-const sendTo = (sid: string, data: string): Promise<void> =>
-  props.connType === "local" ? localSend(sid, data) : sshSend(sid, data);
-const resizeTo = (sid: string, cols: number, rows: number): Promise<void> =>
-  props.connType === "local" ? localResize(sid, cols, rows) : sshResize(sid, cols, rows);
+const isSsh = (): boolean => props.connType === "ssh" || props.connType === "sftp";
+const sendTo = (sid: string, data: string): Promise<void> => {
+  if (props.connType === "local") return localSend(sid, data);
+  if (props.connType === "telnet") return telnetSend(sid, data);
+  if (props.connType === "serial") return serialSend(sid, data);
+  return sshSend(sid, data);
+};
+const resizeTo = (sid: string, cols: number, rows: number): Promise<void> => {
+  if (props.connType === "local") return localResize(sid, cols, rows);
+  if (props.connType === "telnet") return telnetResize(sid, cols, rows);
+  if (props.connType === "serial") return serialResize(sid, cols, rows);
+  return sshResize(sid, cols, rows);
+};
+const macro = useTerminalMacro({
+  send: async (command) => {
+    if (props.inputEnabled === false) throw new Error("终端输入已禁用");
+    const targets = props.broadcastTargets.length > 0 ? props.broadcastTargets : [props.sessionId];
+    await Promise.allSettled(targets.map((targetSid) => sendTo(targetSid, command)));
+  },
+});
 
 // ── ZMODEM 会话（原生 Rust 通道）──
 let cwdProbeImpl: (() => Promise<string | null>) | null = null;
 const dropUpload = useDropUpload({
   getSessionId: () => props.sessionId,
-  isLocalTerminal: () => props.connType === "local",
+  isLocalTerminal: () => !isSsh(),
   isZmodemActive: () => zmodem.isActive(),
   sendTo,
   probeRemoteCwd: () => (cwdProbeImpl ? cwdProbeImpl() : Promise.resolve(null)),
@@ -140,6 +158,7 @@ function setupTerminal(): void {
   terminalClosed = false;
   let disposeZmodem: (() => void) | null = null;
   let dragEventUnlisten: UnlistenFn[] = [];
+  let outputUnlisten: UnlistenFn | null = null;
 
   // xterm 实例与输出管道（渲染器、就绪门控、OSC 52、尺寸同步、输出订阅、
   // 哨兵过滤、cwd 探针）都在 createXtermSession；这里只保留与业务耦合的
@@ -183,22 +202,38 @@ function setupTerminal(): void {
   };
   container.addEventListener("paste", onPasteCapture, true);
 
+  // 输出仅用于识别密码提示；宏本身只采集 t.onData 的用户输入。
+  void onSshOutput(sid, (data) => macro.observeOutput(data)).then((unlisten) => {
+    if (closed) unlisten();
+    else outputUnlisten = unlisten;
+  }).catch(() => {});
+
   // Handle user input. In ZMODEM mode, swallow keystrokes so the user
   // can't corrupt the protocol stream by typing into the terminal.
   t.onData((data) => {
     if (zmodem.isActive() && data !== "\x03") return;
     if (zmodem.isActive() && data === "\x03") zmodem.cancel();
-    if (props.inputEnabled === false) return;
+    if (props.inputEnabled === false || zmodem.isActive()) return;
+    macro.input(data);
     const targets = props.broadcastTargets;
     const destinations = targets.length > 0 ? targets : [props.sessionId];
     void Promise.allSettled(destinations.map((targetSid) => sendTo(targetSid, data)));
 
     if (props.connectionId) {
       recordKeystroke(data, cmdBufRef, ansiEscRef, (cmd) => {
-        zmodem.noteIntent(cmd);
+        if (isSsh()) zmodem.noteIntent(cmd);
         addCommandHistory(props.connectionId, cmd)
           .then(() => refreshCommandHistory(props.connectionId))
           .catch(() => {});
+        void auditRecordCommand({
+          createdAt: Date.now(),
+          connectionId: props.connectionId,
+          connectionName: props.connectionName || props.connectionId,
+          source: "manual",
+          command: cmd,
+          exitCode: null,
+          result: "命令已发送，退出码未知",
+        }).catch(() => {});
       });
     }
   });
@@ -218,9 +253,9 @@ function setupTerminal(): void {
 
   // SFTP 面板的「同步终端目录」与拖拽上传共用 xterm 会话里的 cwd 探针。
   term = t;
-  cwdProbeImpl = session.probeRemoteCwd;
-  registerCwdProbe(sid, session.probeRemoteCwd);
-  disposeZmodem = zmodem.setup(sid);
+  cwdProbeImpl = isSsh() ? session.probeRemoteCwd : null;
+  if (isSsh()) registerCwdProbe(sid, session.probeRemoteCwd);
+  if (isSsh()) disposeZmodem = zmodem.setup(sid);
 
   if (props.reconnectSnapshot) {
     t.write(props.reconnectSnapshot);
@@ -242,6 +277,7 @@ function setupTerminal(): void {
   // 窗口级拖放事件订阅。Tauri 的 drag-drop 载荷是物理像素，落点判定
   // （DPR 换算）在 useDropUpload 里。
   void (async () => {
+    if (!isSsh()) return;
     const { listen } = await import("@tauri-apps/api/event");
     const dragEvents: Array<[string, (e: never) => void]> = [
       ["tauri://drag-enter", dropUpload.dragHandlers.onDragEnter as (e: never) => void],
@@ -265,6 +301,8 @@ function setupTerminal(): void {
     clearTimeout(focusRetry);
     dragEventUnlisten.forEach((u) => u());
     dragEventUnlisten = [];
+    outputUnlisten?.();
+    outputUnlisten = null;
     cwdProbeImpl = null;
     dropUpload.dispose();
     window.removeEventListener("focus", onWindowFocus);
@@ -346,6 +384,8 @@ watch(
   () => props.sessionId,
   () => {
     teardownTerminal();
+    macro.cancelPlayback();
+    macro.stop();
     setupTerminal();
   },
 );
@@ -367,7 +407,12 @@ onUnmounted(() => {
         @step="searchStep($event)"
         @close="closeSearch()"
       />
-      <ZmodemProgressOverlay :status="zmodemStatus" @cancel="onZmodemCancel" />
+      <ZmodemProgressOverlay v-if="isSsh()" :status="zmodemStatus" @cancel="onZmodemCancel" />
+      <MacroRecorder
+        :macro="macro"
+        :disabled="!active || inputEnabled === false || status === 'disconnected' || status === 'error'"
+        @play="macro.play($event.id)"
+      />
     </div>
 
     <CommandBar
@@ -388,6 +433,7 @@ onUnmounted(() => {
     </div>
 
     <TerminalDropOverlay
+      v-if="isSsh()"
       :file-drop-active="fileDropActive"
       :drop-preparing="dropPreparing"
       :transfer="dropTransfer"

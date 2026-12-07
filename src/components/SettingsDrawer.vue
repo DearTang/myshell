@@ -14,6 +14,7 @@ import ForwardSection from "@/components/settings/ForwardSection.vue";
 import SecuritySection from "@/components/settings/SecuritySection.vue";
 import DataSection from "@/components/settings/DataSection.vue";
 import QuickCommandsSection from "@/components/settings/QuickCommandsSection.vue";
+import AuditSection from "@/components/settings/AuditSection.vue";
 
 defineOptions({ name: "SettingsDrawer" });
 
@@ -38,6 +39,7 @@ const categories = [
   { id: "transfer", label: "文件传输", icon: "Upload" },
   { id: "forward", label: "端口转发", icon: "Shuffle" },
   { id: "security", label: "安全", icon: "Lock" },
+  { id: "audit", label: "操作审计", icon: "FileClock" },
   { id: "data", label: "数据管理", icon: "Files" },
 ] as const;
 
@@ -47,7 +49,7 @@ type CategoryId = (typeof categories)[number]["id"];
 const categoryGroups = [
   { title: "通用", ids: ["appearance", "multiWindow", "quickCommands"] },
   { title: "集成", ids: ["ai", "mcp", "transfer", "forward"] },
-  { title: "安全与数据", ids: ["security", "data"] },
+  { title: "安全与数据", ids: ["security", "audit", "data"] },
 ] as const;
 
 const activeCategory = ref<CategoryId>("appearance");
@@ -129,6 +131,9 @@ const activeLabel = computed(
             </div>
             <div v-show="activeCategory === 'security'" class="category-pane">
               <SecuritySection v-if="visited.has('security')" />
+            </div>
+            <div v-show="activeCategory === 'audit'" class="category-pane">
+              <AuditSection v-if="visited.has('audit')" />
             </div>
             <div v-show="activeCategory === 'data'" class="category-pane">
               <DataSection

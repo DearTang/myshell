@@ -15,8 +15,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { MyButton, MyIcon, MyIconButton, MyInput, MyPopover, isImeKeyEvent } from "myui";
+import McpActivityPanel from "@/components/McpActivityPanel.vue";
 import {
   addCommandHistory,
+  auditRecordCommand,
   clearCommandHistory,
   deleteCommandHistory,
   listCommandHistory,
@@ -28,7 +30,8 @@ import {
 } from "@/api";
 import type { CommandHistoryItem, ConnType, QuickCommandExecItem, Tab } from "@/api";
 import { registerHistoryRefresher, unregisterHistoryRefresher } from "@/store/sessions";
-import { setMcpSessionAllowed, ui } from "@/store/ui";
+import { setMcpSessionAllowed, revokeMcpSessionAllowed, mcpSessionAllowed, ui } from "@/store/ui";
+import { mcpSetSessionAllowed } from "@/api";
 
 defineOptions({ name: "CommandBar" });
 
@@ -141,6 +144,12 @@ const quickPanelOpen = ref(false);
 const quickCommands = ref<QuickCommandExecItem[]>([]);
 const quickLoading = ref(false);
 
+// AI 活动浮层：MCP 全通道调用历史（含终端不可见的 pipe/ssh_run/降级）。
+const mcpPanelOpen = ref(false);
+const runningMcpCount = computed(
+  () => ui.mcpActivityLog.filter((entry) => entry.status === "running").length,
+);
+
 // 根容器 ref：把 DOM 查询（如选中历史项后聚焦输入框）限定在本 CommandBar
 // 内 —— 全局 querySelector 会命中第一个渲染的 tab 的输入栏，把焦点劫持到
 // 错误的 tab。
@@ -176,6 +185,22 @@ async function reload(): Promise<void> {
     // Silently ignore — not critical.
   } finally {
     loading.value = false;
+  }
+}
+
+const activeGrantScopes = computed(() =>
+  Object.entries(ui.mcpSessionAllowedScopes)
+    .filter(([, deadline]) => deadline > Date.now())
+    .map(([scope]) => scope),
+);
+
+function revokeActiveGrant(grantKey: string): void {
+  revokeMcpSessionAllowed(grantKey);
+  const separator = grantKey.indexOf(":");
+  const clientInstanceId = separator >= 0 ? grantKey.slice(0, separator) : "";
+  const connectionId = separator >= 0 ? grantKey.slice(separator + 1) : "";
+  if (clientInstanceId && connectionId) {
+    void mcpSetSessionAllowed(connectionId, clientInstanceId, false).catch(() => {});
   }
 }
 
@@ -227,6 +252,15 @@ async function handleExecute(cmd: string): Promise<void> {
     addCommandHistory(props.connectionId, cmd)
       .then(() => reload())
       .catch(() => {});
+    void auditRecordCommand({
+      createdAt: Date.now(),
+      connectionId: props.connectionId,
+      connectionName: props.connectionId,
+      source: "manual",
+      command: cmd,
+      exitCode: null,
+      result: "命令已发送，退出码未知",
+    }).catch(() => {});
   }
 }
 
@@ -447,17 +481,45 @@ function firstLine(cmd: string): string {
          MCP 前缀 —— 放行作用于 MCP 工具发起的命令（进程级），与终端标签
          无关，靠近终端动作区时必须自我说明，消除「属于当前标签」的歧义。 -->
     <MyButton
-      v-if="ui.mcpSessionAllowed"
+      v-for="scope in activeGrantScopes"
+      :key="scope"
       variant="ghost-success"
       size="small"
       class="session-allowed-chip"
-      title="MCP 工具发起的高危命令已放行（点击撤销，撤销后恢复逐条确认）。作用于 MCP 客户端会话，与终端标签无关。"
-      aria-label="撤销 MCP 高危命令放行"
-      @click="setMcpSessionAllowed(false)"
+      :title="`连接「${scope}」的 MCP 高危操作已放行，点击撤销（空闲 30 分钟后自动失效）`"
+      :aria-label="`撤销连接 ${scope} 的 MCP 高危命令放行`"
+      @click="revokeActiveGrant(scope)"
     >
       <MyIcon :size="13" name="Unlock" />
-      <span>MCP 高危已放行</span>
+      <span>{{ scope }}：高危已放行</span>
     </MyButton>
+
+    <!-- AI 活动：MCP 每次调用的输入与结果摘要，覆盖终端看不到的 pipe /
+         ssh_run / headless_fallback 通道。只读展示，不抢终端焦点。 -->
+    <MyPopover
+      v-model="mcpPanelOpen"
+      placement="top-end"
+      trigger="click"
+      popper-class="cb-popper cb-activity-popper"
+      :popper-style="{ width: 'min(560px, calc(100vw - 32px))' }"
+    >
+      <MyButton
+        class="bar-btn"
+        :variant="mcpPanelOpen ? 'primary' : 'secondary'"
+        size="small"
+        title="AI 活动：查看 MCP 调用记录（含后台通道）"
+        aria-label="AI 活动"
+        aria-haspopup="dialog"
+        :aria-expanded="mcpPanelOpen"
+      >
+        <MyIcon :size="14" name="Robot" />
+        <span v-if="showLabels">AI 活动</span>
+        <span v-if="runningMcpCount" class="mcp-running-badge">{{ runningMcpCount }}</span>
+      </MyButton>
+      <template #content>
+        <McpActivityPanel />
+      </template>
+    </MyPopover>
 
     <!-- Quick commands button -->
     <!-- popper-style 承担面板宽度：宽度必须给到 popper 外壳，定位与视口碰撞
@@ -747,6 +809,21 @@ function firstLine(cmd: string): string {
   flex-shrink: 0;
   white-space: nowrap;
   gap: 4px;
+}
+
+/* AI 活动计数：运行中的 MCP 调用条数，紧贴按钮文字。 */
+.mcp-running-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-full);
+  background: var(--accent-primary);
+  color: var(--text-inverse);
+  font-size: var(--fs-2xs);
+  line-height: 1;
 }
 
 /* 浮层面板（历史 / 快捷命令）

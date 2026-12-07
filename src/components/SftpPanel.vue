@@ -3,9 +3,10 @@
      source 分流：ssh 走 russh-sftp 子系统，ftp 走 suppaftp —— 两者共享同一 UI，
      让用户跨连接类型复用肌肉记忆。 -->
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from "vue";
+import { ui } from "@/store/ui";
+import { useSftpTransferQueue } from "@/composables/useSftpTransferQueue";
 import { sessions, requestTerminalCwd } from "@/store/sessions";
-import { open } from "@tauri-apps/plugin-dialog";
 import {
   ftpCancelTransfer,
   ftpDownload,
@@ -26,6 +27,8 @@ import {
   sftpUpload,
 } from "@/api";
 import type { FileEntry, SftpTransferProgressPayload, Tab } from "@/api";
+import RemoteEditorDialog from "./RemoteEditorDialog.vue";
+import { loadRemoteText, saveRemoteText } from "@/api/remoteEditor";
 import { getSftpDownloadConcurrency } from "@/utils/transfer-settings";
 import { formatBytes, formatDuration, formatPercent, formatRate } from "@/utils/format";
 import {
@@ -41,6 +44,7 @@ import {
   confirmDialog,
   toast,
 } from "myui";
+import { open } from "@tauri-apps/plugin-dialog";
 
 defineOptions({ name: "SftpPanel" });
 
@@ -95,8 +99,60 @@ const newFolderName = ref("");
 const showMkdir = ref(false);
 // Multi-select for batch download. Stores entry.path so it survives sorting.
 const selected = ref<Set<string>>(new Set());
-// Active transfer overlay state (null = no overlay).
+// Queue state is independent of the overlay so failed/paused batches remain recoverable.
+const queue = useSftpTransferQueue({
+  run: async (requestId, speedLimitKbps) => {
+    const itemId = [...itemRequests].find(([, rid]) => rid === requestId)?.[0];
+    const pending = itemId === undefined ? undefined : pendingTransfers.get(itemId);
+    if (itemId === undefined || !pending) throw new Error("传输任务不存在");
+    itemRequests.delete(itemId);
+    const t = transfer.value;
+    if (t) t.requestId = requestId;
+    await startTransfer(requestId, pending.start, speedLimitKbps);
+  },
+  cancel: cancelTransfer,
+  onProgress: (id, p) => {
+    const item = queue.items.value.find((entry) => entry.id === id);
+    if (item) transfer.value = {
+      phase: item.phase, currentFile: p.currentFile, fileIndex: p.fileIndex,
+      fileCount: p.fileCount, bytesDone: p.bytesDone, bytesTotal: p.bytesTotal,
+      errors: item.errors, done: item.status === "done" || item.status === "failed",
+      startTime: item.startedAt ?? Date.now(), requestId: item.requestId ?? "",
+    };
+  },
+  onDone: (id, errors) => {
+    const item = queue.items.value.find((entry) => entry.id === id);
+    if (!item) return;
+    const t = transfer.value;
+    if (!t) {
+      transfer.value = {
+        phase: item.phase, currentFile: item.currentFile, fileIndex: item.fileIndex,
+        fileCount: item.fileCount, bytesDone: item.bytesDone, bytesTotal: item.bytesTotal,
+        errors, done: true, startTime: item.startedAt ?? Date.now(), requestId: "",
+      };
+      return;
+    }
+    if (t.requestId && t.requestId !== item.id.toString()) return;
+    t.done = true;
+    t.errors = errors;
+    t.currentFile = item.currentFile;
+    t.fileIndex = item.fileIndex;
+    t.fileCount = item.fileCount;
+    t.bytesDone = item.bytesDone;
+    t.bytesTotal = item.bytesTotal;
+  },
+  concurrency: 1,
+  speedLimitKbps: 0,
+  refreshAfter: async () => { if (props.source === "ssh") await loadDir(currentPath.value); },
+});
+const pendingTransfers = new Map<number, {
+  itemId: number;
+  start: (requestId: string, speedLimitKbps: number) => Promise<void>;
+}>();
+const itemRequests = new Map<number, string>();
 const transfer = ref<TransferState | null>(null);
+const editorOpen = ref(false);
+const editorPath = ref("");
 // Unlisteners for the active transfer's events — cleared on overlay close.
 let transferUnlisten: Array<() => void> = [];
 
@@ -125,20 +181,25 @@ function uploadFiles(
   localPaths: string[],
   remoteDestDir: string,
   requestId: string,
+  speedLimitKbps: number,
 ): Promise<void> {
   return props.source === "ftp"
     ? ftpUpload(sessionId, localPaths, remoteDestDir, requestId)
-    : sftpUpload(sessionId, localPaths, remoteDestDir, requestId);
+    : sftpUpload(sessionId, localPaths, remoteDestDir, requestId, true, "restart", speedLimitKbps);
 }
 function downloadFiles(
   sessionId: string,
   remotePaths: string[],
   localDestDir: string,
   requestId: string,
+  speedLimitKbps: number,
 ): Promise<void> {
   return props.source === "ftp"
     ? ftpDownload(sessionId, remotePaths, localDestDir, requestId, getSftpDownloadConcurrency())
-    : sftpDownload(sessionId, remotePaths, localDestDir, requestId, getSftpDownloadConcurrency());
+    : sftpDownload(
+        sessionId, remotePaths, localDestDir, requestId, getSftpDownloadConcurrency(),
+        true, "restart", speedLimitKbps,
+      );
 }
 function cancelTransfer(requestId: string): Promise<void> {
   return props.source === "ftp" ? ftpCancelTransfer(requestId) : sftpCancelTransfer(requestId);
@@ -215,12 +276,34 @@ onUnmounted(() => {
   unlistenClosed = null;
 });
 
+watch(
+  () => [props.connectionId, ui.mcpActivity?.operationId, ui.mcpActivity?.status] as const,
+  ([connectionId, , status]) => {
+    if (connectionId && status === "succeeded" && ui.mcpActivity?.connectionId === connectionId && !transfer.value) {
+      void loadDir(currentPath.value);
+    }
+  },
+);
+
 function navigateTo(path: string): void {
   const newHistory = history.value.slice(0, historyIndex.value + 1);
   newHistory.push(path);
   history.value = newHistory;
   historyIndex.value = newHistory.length - 1;
   void loadDir(path);
+}
+
+function onEntryDoubleClick(entry: FileEntry): void {
+  if (entry.is_dir) {
+    navigateTo(entry.path);
+    return;
+  }
+  editorPath.value = entry.path;
+  editorOpen.value = true;
+}
+
+function onEditorSaved(): void {
+  void loadDir(currentPath.value);
 }
 
 function goBack(): void {
@@ -320,62 +403,66 @@ function toggleSelected(path: string): void {
 // on the Rust side (subtree mirrors under <dest>/<folder-name>/...).
 const selectedFileEntries = computed(() => entries.value.filter((e) => selected.value.has(e.path)));
 
-/** Wire up progress/done listeners, run the transfer, then refresh if asked.
- * Shared by upload + download so the overlay lifecycle lives in one place. */
-async function runTransfer(
-  phase: "upload" | "download",
-  start: (requestId: string) => Promise<void>,
-  refreshAfter: boolean,
+async function startTransfer(
+  requestId: string,
+  start: (requestId: string, speedLimitKbps: number) => Promise<void>,
+  _speedLimitKbps: number,
 ): Promise<void> {
-  const requestId = crypto.randomUUID();
-  transfer.value = {
-    phase,
-    currentFile: "",
-    fileIndex: 0,
-    fileCount: 0,
-    bytesDone: 0,
-    bytesTotal: 0,
-    errors: [],
-    done: false,
-    startTime: Date.now(),
-    requestId,
-  };
-  // Subscribe BEFORE invoking so the earliest progress events land.
   const unP = await onSftpTransferProgress(requestId, (p: SftpTransferProgressPayload) => {
-    if (!transfer.value) return;
-    transfer.value.currentFile = p.currentFile;
-    transfer.value.fileIndex = p.fileIndex;
-    transfer.value.fileCount = p.fileCount;
-    transfer.value.bytesDone = p.bytesDone;
-    transfer.value.bytesTotal = p.bytesTotal;
+    const item = queue.items.value.find((entry) => entry.requestId === requestId);
+    if (!item) return;
+    queue.progress(item.id, p, requestId);
   });
   const unD = await onSftpTransferDone(requestId, (errors) => {
-    if (!transfer.value) return;
-    transfer.value.done = true;
-    transfer.value.errors = errors;
-    tickNow.value = Date.now();
+    const item = queue.items.value.find((entry) => entry.requestId === requestId);
+    if (!item) return;
+    queue.done(item.id, errors, requestId);
   });
-  transferUnlisten = [unP, unD];
+  transferUnlisten.push(unP, unD);
   try {
-    await start(requestId);
-    // Backend emits `done` right before returning Ok; if the listener hasn't
-    // processed it yet (async), mark done here so the overlay finalizes.
-    if (transfer.value && !transfer.value.done) {
-      transfer.value.done = true;
-      tickNow.value = Date.now();
-    }
-  } catch (e) {
-    if (transfer.value) {
-      transfer.value.done = true;
-      transfer.value.errors = [...transfer.value.errors, String(e)];
-      tickNow.value = Date.now();
-    }
+    await start(requestId, _speedLimitKbps);
+    const item = queue.items.value.find((entry) => entry.requestId === requestId);
+    if (item && item.status === "running") queue.done(item.id, [], requestId);
   } finally {
-    // Reset selection after transfer completes (download selects files
-    // via checkboxes — stale checks after download are confusing).
-    selected.value = new Set();
-    if (refreshAfter) void loadDir(currentPath.value);
+    unP();
+    unD();
+    const i = transferUnlisten.indexOf(unP);
+    if (i >= 0) transferUnlisten.splice(i, 2);
   }
+}
+
+/** Enqueue a batch while keeping the existing progress overlay lifecycle. */
+async function runTransfer(
+  phase: "upload" | "download",
+  start: (requestId: string, speedLimitKbps: number) => Promise<void>,
+): Promise<void> {
+  queue.enqueue({
+    phase,
+    name: phase === "upload" ? "上传" : "下载",
+    start,
+    onStart: (itemId, registerDone) => {
+      const item = queue.items.value.find((entry) => entry.id === itemId);
+      if (!item) return;
+      registerDone((id, errors) => {
+        if (id !== itemId || transfer.value?.requestId !== item.requestId) return;
+        transfer.value = {
+          ...transfer.value, done: true, errors,
+          currentFile: item.currentFile, fileIndex: item.fileIndex, fileCount: item.fileCount,
+          bytesDone: item.bytesDone, bytesTotal: item.bytesTotal,
+        };
+      });
+      transfer.value = {
+        phase, currentFile: "准备中…", fileIndex: 0, fileCount: 0, bytesDone: 0,
+        bytesTotal: 0, errors: [], done: false, startTime: item.startedAt ?? Date.now(),
+        requestId: item.requestId ?? "",
+      };
+    },
+    onRequest: (itemId, requestId) => {
+      pendingTransfers.set(itemId, { itemId, start });
+      itemRequests.set(itemId, requestId);
+    },
+  });
+  selected.value = new Set();
 }
 
 async function handleUpload(): Promise<void> {
@@ -383,11 +470,7 @@ async function handleUpload(): Promise<void> {
   if (!picked) return;
   const paths = Array.isArray(picked) ? picked : [picked];
   if (paths.length === 0) return;
-  await runTransfer(
-    "upload",
-    (rid) => uploadFiles(props.sessionId, paths, currentPath.value, rid),
-    true,
-  );
+  await runTransfer("upload", (rid, speed) => uploadFiles(props.sessionId, paths, currentPath.value, rid, speed));
 }
 
 async function handleDownload(): Promise<void> {
@@ -400,11 +483,7 @@ async function handleDownload(): Promise<void> {
   const destDir = typeof dest === "string" ? dest : Array.isArray(dest) ? dest[0] : "";
   if (!destDir) return;
   const paths = selectedFileEntries.value.map((e) => e.path);
-  await runTransfer(
-    "download",
-    (rid) => downloadFiles(props.sessionId, paths, destDir, rid),
-    false,
-  );
+  await runTransfer("download", (rid, speed) => downloadFiles(props.sessionId, paths, destDir, rid, speed));
 }
 
 function closeTransfer(): void {
@@ -416,7 +495,8 @@ function closeTransfer(): void {
 function onCancelTransfer(): void {
   const t = transfer.value;
   if (!t) return;
-  cancelTransfer(t.requestId).catch(() => {});
+  const item = queue.items.value.find((entry) => entry.requestId === t.requestId);
+  if (item) queue.cancel(item.id);
 }
 
 // 传输进行中每秒走一次 tick；done 后停表（elapsed 冻结在完成时刻）。
@@ -490,6 +570,20 @@ function formatTime(ts: number): string {
 function truncatePerm(p: string): string {
   if (p.length <= 10) return p;
   return p.slice(0, 10);
+}
+
+const currentTransferItem = computed(() => queue.items.value.find((item) => item.requestId === transfer.value?.requestId));
+const canRetryTransfer = computed(() => {
+  const item = currentTransferItem.value;
+  return !!item && (item.status === "failed" || item.status === "cancelled");
+});
+function retryTransfer(): void {
+  const item = currentTransferItem.value;
+  if (!item) return;
+  queue.retry(item.id);
+  transfer.value = {
+    ...transfer.value!, done: false, errors: [], currentFile: "等待重试…", requestId: "",
+  };
 }
 
 const pctDone = computed(() => {
@@ -695,7 +789,7 @@ async function syncWithTerminal(): Promise<void> {
           :key="entry.path"
           class="file-row"
           :class="{ selected: selected.has(entry.path) }"
-          @dblclick="entry.is_dir && navigateTo(entry.path)"
+          @dblclick="onEntryDoubleClick(entry)"
         >
           <!-- Checkbox — files only (folders aren't transferable, files-only contract). -->
           <span v-if="source === 'ssh'" class="col-check">
@@ -746,7 +840,7 @@ async function syncWithTerminal(): Promise<void> {
         <div class="tx-left">
           <span class="tx-arrow">{{ transfer.phase === "upload" ? "↑" : "↓" }}</span>
           <span class="tx-label">
-            {{ transfer.done ? (transfer.phase === "upload" ? "上传完成" : "下载完成") : transfer.phase === "upload" ? "SFTP 上传" : "SFTP 下载" }}
+            {{ transfer.done ? (transfer.errors.length ? (transfer.phase === "upload" ? "上传结束" : "下载结束") : (transfer.phase === "upload" ? "上传完成" : "下载完成")) : (transfer.phase === "upload" ? "SFTP 上传" : "SFTP 下载") }}
           </span>
           <span v-if="transfer.fileCount > 1" class="tx-count">
             {{ Math.min(transfer.fileIndex + (transfer.done ? 0 : 1), transfer.fileCount) }}/{{ transfer.fileCount }}
@@ -755,6 +849,7 @@ async function syncWithTerminal(): Promise<void> {
         </div>
         <MyButton v-if="transfer.done" variant="primary" size="small" @click="closeTransfer">关闭</MyButton>
         <MyButton v-else variant="danger" size="small" @click="onCancelTransfer">取消</MyButton>
+        <MyButton v-if="transfer.done" size="small" :disabled="!canRetryTransfer" @click="retryTransfer">重试</MyButton>
       </div>
 
       <!-- Row 2: progress bar -->
@@ -768,7 +863,6 @@ async function syncWithTerminal(): Promise<void> {
         <span class="tx-num">{{ speed >= 1 ? formatRate(speed) : "—" }}</span>
       </div>
 
-      <!-- Row 4: timing -->
       <div class="tx-row4">
         <span>开始 {{ formatClock(transfer.startTime) }}</span>
         <span>已用 {{ formatDuration(elapsed) }}</span>
@@ -781,6 +875,17 @@ async function syncWithTerminal(): Promise<void> {
         <div v-if="transfer.errors.length > 3">…等 {{ transfer.errors.length }} 个错误</div>
       </div>
     </div>
+
+    <RemoteEditorDialog
+      v-model="editorOpen"
+      :session-id="sessionId"
+      :source="source"
+      :path="editorPath"
+      :connection-name="`${source === 'ftp' ? 'FTP' : 'SFTP'} ${sessionId}`"
+      :load-file="loadRemoteText"
+      :save-file="saveRemoteText"
+      @saved="onEditorSaved"
+    />
 
     <!-- Disconnected overlay — shown when the SSH channel dies.
         Covers the file list so the user can't interact with a dead session. -->

@@ -1,52 +1,107 @@
 use crate::{AppState, FileEntry};
 use crate::{EventSink, EventSinkExt};
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::sync::Mutex;
 
-async fn get_sftp_session(state: &AppState, session_id: &str) -> Result<SftpSession, String> {
-    // Scope the MutexGuard so it's dropped before any await — std::sync::MutexGuard
-    // is not Send, and the returned future must be Send.
+const SFTP_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+
+struct CachedSftp {
+    session: Arc<SftpSession>,
+    handle: Arc<russh::client::Handle<crate::ssh::SshClient>>,
+    idle_since: Instant,
+}
+
+// Kept in the core so CLI/MCP binaries get the same reuse as the GUI.
+static SFTP_POOL: LazyLock<Mutex<HashMap<String, CachedSftp>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn open_sftp_session(state: &AppState, session_id: &str) -> Result<SftpSession, String> {
     let handle = {
         let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
         let session = sessions
             .get(session_id)
             .ok_or_else(|| "SSH session not found".to_string())?;
+        if session.handle.is_closed() {
+            return Err("SSH session is closed".to_string());
+        }
         Arc::clone(&session.handle)
     };
-
     let channel = handle.channel_open_session().await.map_err(|e| {
         log::error!("[sftp:{}] channel open failed: {}", session_id, e);
         format!("SFTP channel open failed: {}", e)
     })?;
-
     channel.request_subsystem(true, "sftp").await.map_err(|e| {
         log::error!("[sftp:{}] subsystem request failed: {}", session_id, e);
         format!("SFTP subsystem request failed: {}", e)
     })?;
-
-    let sftp = SftpSession::new(channel.into_stream()).await.map_err(|e| {
+    SftpSession::new(channel.into_stream()).await.map_err(|e| {
         log::error!("[sftp:{}] session init failed: {}", session_id, e);
         format!("SFTP session init failed: {}", e)
-    })?;
-
-    Ok(sftp)
+    })
 }
 
-/// SFTP 子系统是否可用。真实开一次子系统并完成 INIT 握手，失败即不可用。
-///
-/// 用于拖拽上传的通道选择：SSH 连得上不等于 SFTP 用得了（restricted shell、
-/// chroot、只开 exec 的跳板机都会拒绝 `request_subsystem("sftp")`）。实测
-/// 失败信息是 `SFTP session init failed: Timeout`，没有任何下一步提示。
-/// 刻意复用 `get_sftp_session` 的同一条路径——任何间接推断都可能与服务端
-/// 的真实行为不一致。
+/// Borrow a healthy SFTP channel for a request. The pool lock is released before
+/// the caller uses it: SftpSession multiplexes requests on one channel. Opening
+/// is serialized so simultaneous small-file listings still create one channel.
+async fn get_sftp_session(state: &AppState, session_id: &str) -> Result<Arc<SftpSession>, String> {
+    let mut expired = Vec::new();
+    let (session, handle) = {
+        let mut pool = SFTP_POOL.lock().await;
+        let now = Instant::now();
+        // Eviction needs no network round-trip; a closed SSH handle invalidates
+        // every channel opened from it. Per-session operations serialize below.
+        pool.retain(|_, cached| {
+            if now.duration_since(cached.idle_since) < SFTP_IDLE_TTL && !cached.handle.is_closed() {
+                true
+            } else {
+                expired.push(cached.session.clone());
+                false
+            }
+        });
+        if let Some(cached) = pool.get_mut(session_id) {
+            cached.idle_since = Instant::now();
+            return Ok(cached.session.clone());
+        }
+        let session = Arc::new(open_sftp_session(state, session_id).await?);
+        let handle = {
+            let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
+            Arc::clone(&sessions.get(session_id).ok_or("SSH session not found")?.handle)
+        };
+        pool.insert(session_id.to_string(), CachedSftp {
+            session: session.clone(),
+            handle: handle.clone(),
+            idle_since: Instant::now(),
+        });
+        (session, handle)
+    };
+    // Close after dropping the pool lock. A reconnect during open() invalidates
+    // the handle; never cache a channel belonging to a session that has died.
+    if handle.is_closed() {
+        let _ = session.close().await;
+        SFTP_POOL.lock().await.remove(session_id);
+        return Err("SSH session closed while opening SFTP".to_string());
+    }
+    for stale in expired {
+        let _ = stale.close().await;
+    }
+    Ok(session)
+}
+
+/// SFTP 子系统是否可用。复用共享会话并只做一次无副作用的 REALPATH 健康检查；
+/// 绝不关闭或驱逐正在被其他传输使用的缓存会话。
 pub async fn probe_sftp_subsystem(state: &AppState, session_id: &str) -> Result<(), String> {
-    // 握手本身就会失败/超时；拿到 session 后立刻丢掉，不做任何真实操作。
-    let _sftp = get_sftp_session(state, session_id).await?;
-    Ok(())
+    let sftp = get_sftp_session(state, session_id).await?;
+    sftp.canonicalize(".")
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("SFTP subsystem probe failed: {}", e))
 }
 
 /// Expand a leading `~` to the user's absolute home directory.
@@ -199,6 +254,135 @@ const TRANSFER_CHUNK: usize = 32 * 1024;
 /// transfer doesn't flood the IPC bridge.
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResumeFallback {
+    #[default]
+    Restart,
+    Error,
+}
+
+impl ResumeFallback {
+    pub fn from_str(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            None | Some("restart") => Ok(Self::Restart),
+            Some("error") => Ok(Self::Error),
+            _ => Err("resume_fallback 必须是 restart 或 error".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumePlan {
+    Append,
+    Skip,
+    Restart,
+}
+
+/// SFTP stat mtime is Unix seconds (not milliseconds). Missing size/mtime or a
+/// changed file cannot authorize appending, even when the caller resumed.
+fn plan_resume(
+    local_size: u64,
+    local_mtime: Option<i64>,
+    remote_size: Option<u64>,
+    remote_mtime: Option<u32>,
+) -> ResumePlan {
+    match (remote_size, remote_mtime) {
+        (Some(remote_size), Some(remote_mtime))
+            if local_size <= remote_size
+                && local_mtime == Some(remote_mtime as i64) =>
+        {
+            if local_size == remote_size { ResumePlan::Skip } else { ResumePlan::Append }
+        }
+        // An empty remote file has no stale tail, but still needs CREATE.
+        (Some(0), _) => ResumePlan::Append,
+        _ => ResumePlan::Restart,
+    }
+}
+
+async fn open_remote_file(
+    sftp: &SftpSession,
+    path: &str,
+    append: bool,
+) -> Result<russh_sftp::client::fs::File, String> {
+    let result = if append {
+        sftp.open_with_flags_and_attributes(
+            path,
+            OpenFlags::CREATE | OpenFlags::WRITE,
+            FileAttributes::empty(),
+        )
+        .await
+    } else {
+        sftp.create(path).await
+    };
+    result.map_err(|e| format!("{}: 打开远端文件失败: {}", basename(path), e))
+}
+
+#[derive(Clone)]
+struct RateLimiter(Arc<Mutex<RateState>>);
+
+struct RateState {
+    bytes_per_second: u64,
+    next: tokio::time::Instant,
+}
+
+impl RateLimiter {
+    fn new(kbps: Option<u64>) -> Self {
+        Self(Arc::new(Mutex::new(RateState {
+            bytes_per_second: kbps.unwrap_or(0).saturating_mul(1024),
+            next: tokio::time::Instant::now(),
+        })))
+    }
+
+    async fn wait(&self, bytes: usize) {
+        let wait = {
+            let mut state = self.0.lock().await;
+            if state.bytes_per_second == 0 {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if state.next < now {
+                state.next = now;
+            }
+            let start = state.next;
+            let rate = state.bytes_per_second;
+            state.next += Duration::from_secs_f64(bytes as f64 / rate as f64);
+            start.saturating_duration_since(now)
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+async fn local_download_state(path: &Path) -> Result<Option<(u64, Option<i64>)>, String> {
+    match tokio::fs::metadata(path).await {
+        Ok(md) => {
+            let mtime = md.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            Ok(Some((md.len(), mtime)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[derive(Default)]
+struct ResumeStats {
+    files: AtomicUsize,
+    fallbacks: AtomicUsize,
+}
+
+impl ResumeStats {
+    fn resumed(&self) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+    }
+    fn fallback(&self) {
+        self.fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+    fn counts(&self) -> (usize, usize) {
+        (self.files.load(Ordering::Relaxed), self.fallbacks.load(Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransferProgressPayload {
@@ -221,6 +405,10 @@ pub(crate) struct TransferDonePayload {
     /// 下载与 FTP 传输恒为 0 —— 前端据此决定完成提示的措辞
     /// （「已创建 N 个目录」/「已上传 M 个文件」）。
     pub(crate) created_dirs: usize,
+    /// Files whose size/mtime matched and were skipped as already complete.
+    pub(crate) resumed_files: usize,
+    /// Files truncated/restarted because size/mtime could not authorize resume.
+    pub(crate) resume_fallbacks: usize,
 }
 
 /// Shared with ftp.rs — FTP transfers emit the SAME event contract so the
@@ -503,9 +691,14 @@ pub async fn upload(
     request_id: &str,
     sink: &dyn EventSink,
     cancel: Arc<AtomicBool>,
+    resume: bool,
+    resume_fallback: ResumeFallback,
+    speed_limit_kbps: Option<u64>,
 ) -> Result<(), String> {
     let sftp = get_sftp_session(state, session_id).await?;
     let dest = resolve_path(&sftp, remote_dest_dir).await?;
+    let resume_stats = ResumeStats::default();
+    let rate = RateLimiter::new(speed_limit_kbps);
 
     // 本地展开放到 blocking 线程：整棵树遍历可能很久，不能占住 tokio worker。
     let UploadPlan {
@@ -613,6 +806,10 @@ pub async fn upload(
             &mut bytes_done,
             &mut last_emit,
             &cancel,
+            resume,
+            resume_fallback,
+            &resume_stats,
+            &rate,
         )
         .await
         {
@@ -646,6 +843,8 @@ pub async fn upload(
             request_id: request_id.to_string(),
             errors,
             created_dirs,
+            resumed_files: resume_stats.files.load(Ordering::Relaxed),
+            resume_fallbacks: resume_stats.fallbacks.load(Ordering::Relaxed),
         },
     );
     Ok(())
@@ -663,34 +862,117 @@ async fn upload_one(
     bytes_done: &mut u64,
     last_emit: &mut Instant,
     cancel: &Arc<AtomicBool>,
+    resume: bool,
+    resume_fallback: ResumeFallback,
+    resume_stats: &ResumeStats,
+    rate: &RateLimiter,
 ) -> Result<(), String> {
     let name = basename(local_path);
     let mut local = tokio::fs::File::open(local_path).await.map_err(|e| {
         log::warn!("[sftp] upload {} open local failed: {}", name, e);
         format!("{}: 打开本地文件失败: {}", name, e)
     })?;
-    // create() = CREATE|TRUNCATE|WRITE → overwrite semantics.
-    let mut remote = sftp.create(remote_path).await.map_err(|e| {
-        log::warn!("[sftp] upload {} open remote failed: {}", name, e);
-        format!("{}: 打开远端文件失败: {}", name, e)
+    let local_meta = local.metadata().await.map_err(|e| {
+        format!("{}: 读取本地文件信息失败: {}", name, e)
     })?;
+    let local_mtime = local_meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
 
+    // stat follows symlinks just like the later open/write; it must describe
+    // the file whose offset we append to. No stat metadata => restart/error.
+    let remote_metadata = if resume {
+        match sftp.metadata(remote_path).await {
+            Ok(md) => Some(md),
+            Err(e) => match e {
+                russh_sftp::client::error::Error::Status(status) if status.status_code == StatusCode::NoSuchFile => None,
+                e if resume_fallback == ResumeFallback::Error => {
+                    return Err(format!("{}: 无法校验远端续传信息: {}", name, e));
+                }
+                e => {
+                    log::warn!("[sftp] upload {} stat failed, restarting: {}", name, e);
+                    resume_stats.fallback();
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let plan = match remote_metadata.as_ref() {
+        Some(md) => plan_resume(local_meta.len(), local_mtime, md.size, md.mtime),
+        None => ResumePlan::Restart,
+    };
+    if plan == ResumePlan::Restart {
+        if resume && remote_metadata.is_some() {
+            resume_stats.fallback();
+        }
+        if resume_fallback == ResumeFallback::Error && remote_metadata.is_some() {
+            return Err(format!("{}: 远端 size/mtime 与本地不一致，拒绝覆盖", name));
+        }
+    }
+    let skip = plan == ResumePlan::Skip;
+    if skip {
+        resume_stats.resumed();
+        return Ok(());
+    }
+    let (mut remote, offset, restart_temp_path) = if resume && plan == ResumePlan::Append {
+        let file = open_remote_file(sftp, remote_path, true).await?;
+        let metadata = file.metadata().await.map_err(|e| {
+            format!("{}: 无法读取远端文件信息: {}", name, e)
+        })?;
+        if metadata.size.is_none() || metadata.mtime.is_none() {
+            if resume_fallback == ResumeFallback::Error {
+                return Err(format!("{}: 服务端未提供 size/mtime，无法安全续传", name));
+            }
+            drop(file);
+            let temp_path = upload_restart_path(sftp, remote_path, local_path).await?;
+            (open_remote_file(sftp, &temp_path, false).await?, 0, Some(temp_path))
+        } else if metadata.size.unwrap_or(0) > local_meta.len() {
+            return Err(format!("{}: 远端文件比本地更新，拒绝覆盖或追加", name));
+        } else {
+            (file, metadata.size.unwrap_or(0), None)
+        }
+    } else {
+        let temp_path = upload_restart_path(sftp, remote_path, local_path).await?;
+        (open_remote_file(sftp, &temp_path, false).await?, 0, Some(temp_path))
+    };
+    local.seek(SeekFrom::Start(offset)).await.map_err(|e| format!("{}: 定位本地文件失败: {}", name, e))?;
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".to_string());
         }
-        let n = local.read(&mut buf).await.map_err(|e| {
-            log::warn!("[sftp] upload {} read failed: {}", name, e);
-            format!("{}: 读取失败: {}", name, e)
-        })?;
+        let read = local.read(&mut buf);
+        tokio::pin!(read);
+        let n = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+            result = read => result.map_err(|e| {
+                log::warn!("[sftp] upload {} read failed: {}", name, e);
+                format!("{}: 读取失败: {}", name, e)
+            })?,
+        };
         if n == 0 {
             break;
         }
-        remote.write_all(&buf[..n]).await.map_err(|e| {
-            log::warn!("[sftp] upload {} write failed: {}", name, e);
-            format!("{}: 写入失败: {}", name, e)
-        })?;
+        let rate_wait = rate.wait(n);
+        tokio::pin!(rate_wait);
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+            _ = &mut rate_wait => {}
+        }
+        let write = remote.write_all(&buf[..n]);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+            result = &mut write => result.map_err(|e| {
+                log::warn!("[sftp] upload {} write failed: {}", name, e);
+                format!("{}: 写入失败: {}", name, e)
+            })?,
+        };
         *bytes_done = bytes_done.saturating_add(n as u64);
         if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             emit_transfer_progress(
@@ -713,11 +995,65 @@ async fn upload_one(
     // A server-side flush failure means the remote never durably stored the
     // data (disk full, quota); the caller would otherwise be told the upload
     // succeeded.
-    remote
-        .flush()
-        .await
-        .map_err(|e| format!("{}: 远端落盘失败（磁盘空间或配额?）: {}", name, e))?;
+    let flush = remote.flush();
+    tokio::pin!(flush);
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+        result = &mut flush => result.map_err(|e| format!("{}: 远端落盘失败（磁盘空间或配额?）: {}", name, e))?,
+    }
+    let close = remote.close();
+    tokio::pin!(close);
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+        result = &mut close => result.map_err(|e| format!("{}: 关闭远端文件失败: {}", name, e))?,
+    }
+    if let Some(temp_path) = restart_temp_path {
+        // shortcut: SFTP v3 RENAME is atomic on the same filesystem, but
+        // cannot replace an existing file on every server. Unlink only after
+        // the complete temporary upload has been flushed successfully.
+        if let Err(rename_error) = sftp.rename(&temp_path, remote_path).await {
+            match sftp.metadata(remote_path).await {
+                Ok(_) => {
+                    if let Err(remove_error) = sftp.remove_file(remote_path).await {
+                        let _ = sftp.remove_file(&temp_path).await;
+                        return Err(format!(
+                            "{}: 临时文件已传完，但替换原文件失败（无法删除原文件: {}）: {}",
+                            name, remove_error, rename_error
+                        ));
+                    }
+                    sftp.rename(&temp_path, remote_path).await.map_err(|e| {
+                        format!("{}: 临时文件已传完，但替换原文件失败: {}", name, e)
+                    })?;
+                }
+                Err(_) => {
+                    let _ = sftp.remove_file(&temp_path).await;
+                    return Err(format!("{}: 替换原文件失败: {}", name, rename_error));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// A unique sibling name keeps the replacement on the same remote filesystem.
+/// A different prefix per local source avoids collisions between parallel batches.
+async fn upload_restart_path(
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_path: &str,
+) -> Result<String, String> {
+    let parent = remote_path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or(".");
+    let name = basename(remote_path);
+    let candidate = format!(
+        "{}/.myshell-{}-{}.tmp",
+        if parent.is_empty() { "/" } else { parent },
+        uuid::Uuid::new_v4(),
+        name
+    );
+    log::debug!("[sftp] restarting {} ({}) via {}", name, local_path, candidate);
+    Ok(candidate)
 }
 
 /// A single file to download, produced by expanding the user's selection
@@ -903,11 +1239,16 @@ pub async fn download(
     concurrency: usize,
     sink: Arc<dyn EventSink>,
     cancel: Arc<AtomicBool>,
+    resume: bool,
+    resume_fallback: ResumeFallback,
+    speed_limit_kbps: Option<u64>,
 ) -> Result<(), String> {
     // One shared session: RawSftpSession is Send+Sync (SendWrapper) and
     // matches replies by request id, so N concurrent file reads multiplex
     // over a single channel — no per-worker handshake cost.
-    let sftp = Arc::new(get_sftp_session(state, session_id).await?);
+    let sftp = get_sftp_session(state, session_id).await?;
+    let resume_stats = Arc::new(ResumeStats::default());
+    let rate = Arc::new(RateLimiter::new(speed_limit_kbps));
     // Local destination — created if missing (covers a freshly-typed path).
     tokio::fs::create_dir_all(local_dest_dir)
         .await
@@ -960,6 +1301,8 @@ pub async fn download(
         let bytes_done = Arc::clone(&bytes_done);
         let files_done = Arc::clone(&files_done);
         let worker_errors = Arc::clone(&worker_errors);
+        let resume_stats = Arc::clone(&resume_stats);
+        let rate = Arc::clone(&rate);
         let dest = local_dest_dir.to_string();
         let rid = request_id.to_string();
         handles.push(tokio::spawn(async move {
@@ -999,6 +1342,10 @@ pub async fn download(
                     &bytes_done,
                     &mut last_emit,
                     &cancel,
+                    resume,
+                    resume_fallback,
+                    &resume_stats,
+                    &rate,
                 )
                 .await
                 {
@@ -1045,9 +1392,23 @@ pub async fn download(
             errors,
             // 下载不建远端目录。
             created_dirs: 0,
+            resumed_files: resume_stats.files.load(Ordering::Relaxed),
+            resume_fallbacks: resume_stats.fallbacks.load(Ordering::Relaxed),
         },
     );
     Ok(())
+}
+
+async fn wait_cancelled(cancel: &AtomicBool) {
+    std::future::poll_fn(|cx| {
+        if cancel.load(Ordering::Relaxed) {
+            std::task::Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await
 }
 
 async fn download_one(
@@ -1062,41 +1423,142 @@ async fn download_one(
     bytes_done: &AtomicU64,
     last_emit: &mut Instant,
     cancel: &Arc<AtomicBool>,
+    resume: bool,
+    resume_fallback: ResumeFallback,
+    resume_stats: &ResumeStats,
+    rate: &RateLimiter,
 ) -> Result<(), String> {
     let name = basename(remote_path);
-    // A pre-planted local symlink (leaf or any ancestor) must not redirect
-    // the write outside the destination — check before open/create.
     if let Err(e) = crate::path_safety::ensure_no_symlink_components(Path::new(local_path)).await {
         log::warn!("[sftp] download {} blocked: {}", name, e);
         return Err(format!("{}: {}", name, e));
     }
-    // open() = READ.
+    let local_state = if resume {
+        match local_download_state(Path::new(local_path)).await {
+            Ok(state) => state,
+            Err(e) => return Err(format!("{}: 读取本地文件信息失败: {}", name, e)),
+        }
+    } else {
+        None
+    };
+    let remote_md = if resume {
+        match sftp.metadata(remote_path).await {
+            Ok(md) => Some(md),
+            Err(e) => {
+                if resume_fallback == ResumeFallback::Error {
+                    return Err(format!("{}: 无法校验远端续传信息: {}", name, e));
+                }
+                resume_stats.fallback();
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let plan = match (local_state, remote_md.as_ref()) {
+        (Some((local_size, local_mtime)), Some(remote_md)) => {
+            plan_resume(local_size, local_mtime, remote_md.size, remote_md.mtime)
+        }
+        _ => ResumePlan::Restart,
+    };
+    if resume && plan == ResumePlan::Restart {
+        if local_state.is_some() || remote_md.is_some() {
+            resume_stats.fallback();
+        }
+        if resume_fallback == ResumeFallback::Error && local_state.is_some() && remote_md.is_some() {
+            return Err(format!("{}: 本地/远端 size 或 mtime 不一致，拒绝覆盖", name));
+        }
+    }
+    if plan == ResumePlan::Skip {
+        resume_stats.resumed();
+        bytes_done.fetch_add(remote_md.as_ref().and_then(|md| md.size).unwrap_or(0), Ordering::Relaxed);
+        return Ok(());
+    }
+    let offset = if plan == ResumePlan::Append {
+        local_state.map(|(size, _)| size).unwrap_or(0)
+    } else {
+        0
+    };
     let mut remote = sftp.open(remote_path).await.map_err(|e| {
         log::warn!("[sftp] download {} open remote failed: {}", name, e);
         format!("{}: 打开远端文件失败: {}", name, e)
     })?;
-    // File::create = CREATE|TRUNCATE|WRITE → overwrite.
-    let mut local = tokio::fs::File::create(local_path).await.map_err(|e| {
-        log::warn!("[sftp] download {} create local failed: {}", name, e);
-        format!("{}: 创建本地文件失败: {}", name, e)
-    })?;
-
+    let mut offset = offset;
+    if resume && plan == ResumePlan::Append && remote_md.is_some() {
+        let expected = remote_md.as_ref().unwrap();
+        let current = match remote.metadata().await {
+            Ok(md) => md,
+            Err(e) => {
+                if resume_fallback == ResumeFallback::Error {
+                    return Err(format!("{}: 无法复核远端文件: {}", name, e));
+                }
+                resume_stats.fallback();
+                return Err(format!("{}: 无法复核远端文件，请重试: {}", name, e));
+            }
+        };
+        if current.size != expected.size || current.mtime != expected.mtime {
+            if resume_fallback == ResumeFallback::Error {
+                return Err(format!("{}: 远端文件在续传校验后发生变化", name));
+            }
+            resume_stats.fallback();
+            drop(remote);
+            remote = sftp.open(remote_path).await.map_err(|e| format!("{}: 重新打开远端文件失败: {}", name, e))?;
+            offset = 0;
+        } else {
+            if offset > 0 {
+                remote.seek(SeekFrom::Start(offset)).await.map_err(|e| {
+                    format!("{}: 远端定位失败: {}", name, e)
+                })?;
+            }
+        }
+    }
+    let mut local = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        // Append preserves a validated partial file; restart truncates stale tails.
+        .append(plan == ResumePlan::Append && offset > 0)
+        .truncate(plan != ResumePlan::Append || offset == 0)
+        .open(local_path)
+        .await
+        .map_err(|e| {
+            log::warn!("[sftp] download {} create local failed: {}", name, e);
+            format!("{}: 创建本地文件失败: {}", name, e)
+        })?;
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".to_string());
         }
-        let n = remote.read(&mut buf).await.map_err(|e| {
-            log::warn!("[sftp] download {} read failed: {}", name, e);
-            format!("{}: 读取失败: {}", name, e)
-        })?;
+        let read = remote.read(&mut buf);
+        tokio::pin!(read);
+        let n = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+            result = &mut read => result.map_err(|e| {
+                log::warn!("[sftp] download {} read failed: {}", name, e);
+                format!("{}: 读取失败: {}", name, e)
+            })?,
+        };
         if n == 0 {
             break;
         }
-        local.write_all(&buf[..n]).await.map_err(|e| {
-            log::warn!("[sftp] download {} write failed: {}", name, e);
-            format!("{}: 写入失败: {}", name, e)
-        })?;
+        let rate_wait = rate.wait(n);
+        tokio::pin!(rate_wait);
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+            _ = &mut rate_wait => {}
+        }
+        let write = local.write_all(&buf[..n]);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+            result = &mut write => result.map_err(|e| {
+                log::warn!("[sftp] download {} write failed: {}", name, e);
+                format!("{}: 写入失败: {}", name, e)
+            })?,
+        };
         let done_now = bytes_done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
         if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             emit_transfer_progress(
@@ -1115,13 +1577,51 @@ async fn download_one(
     // ENOSPC / quota failures surface HERE, at flush, not during write_all.
     // Discarding this Result ended the transfer with `errors` empty and the
     // progress bar at 100% while the file on disk was short.
-    local
-        .flush()
-        .await
-        .map_err(|e| format!("{}: 落盘失败（磁盘空间不足?）: {}", name, e))?;
+    let flush = local.flush();
+    tokio::pin!(flush);
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => return Err("已取消".to_string()),
+        result = &mut flush => result.map_err(|e| format!("{}: 落盘失败（磁盘空间不足?）: {}", name, e))?,
+    }
     // `remote` (SFTP read handle) is closed by its Drop impl on scope exit —
     // a read-only handle has no pending writes to drain.
+    if let Some(expected_mtime) = remote_md.as_ref().and_then(|md| md.mtime) {
+        // Only mark a complete file as current after a successful transfer;
+        // partial files keep their original mtime for the next resume.
+        let file = tokio::fs::OpenOptions::new().write(true).open(local_path).await;
+        if let Ok(file) = file {
+            let modified = UNIX_EPOCH + Duration::from_secs(expected_mtime as u64);
+            let _ = file.into_std().await.set_times(std::fs::FileTimes::new().set_modified(modified));
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::{plan_resume, ResumePlan};
+
+    #[test]
+    fn equal_size_and_mtime_skips_but_missing_or_changed_mtime_restarts() {
+        assert_eq!(plan_resume(100, Some(50), Some(100), Some(50)), ResumePlan::Skip);
+        assert_eq!(plan_resume(100, None, Some(100), Some(50)), ResumePlan::Restart);
+        assert_eq!(plan_resume(100, Some(50), Some(100), None), ResumePlan::Restart);
+        assert_eq!(plan_resume(100, Some(50), Some(100), Some(51)), ResumePlan::Restart);
+        assert_eq!(plan_resume(100, Some(50), Some(101), Some(50)), ResumePlan::Append);
+    }
+
+    #[test]
+    fn smaller_matching_remote_appends_but_a_longer_local_file_never_does() {
+        assert_eq!(plan_resume(40, Some(50), Some(100), Some(50)), ResumePlan::Append);
+        assert_eq!(plan_resume(100, Some(50), Some(40), Some(50)), ResumePlan::Restart);
+    }
+
+    #[test]
+    fn only_empty_remote_can_append_without_mtime() {
+        assert_eq!(plan_resume(10, Some(50), Some(0), None), ResumePlan::Append);
+        assert_eq!(plan_resume(10, Some(50), Some(5), None), ResumePlan::Restart);
+    }
 }
 
 #[cfg(test)]

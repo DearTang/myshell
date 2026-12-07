@@ -43,8 +43,105 @@ static MCP_TASKS: std::sync::LazyLock<mcp_tasks::TaskStore> =
 
 static CONNECTION_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// GUI is authoritative. Grants are bound to one MCP client instance and one
+// stable connection id, so another client or a same-named connection cannot
+// inherit a confirmation. The map is in-memory and dies with the GUI process.
+static MCP_SESSION_GRANTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn mcp_resolve_connection_id(app: &tauri::AppHandle, query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 512 {
+        return None;
+    }
+    let state = app.state::<AppState>();
+    let db = state.db.lock().ok()?;
+    let connections = db::get_all_connections_plaintext(&db).ok()?;
+    if let Some(c) = connections.iter().find(|c| c.id == query) {
+        return Some(c.id.clone());
+    }
+    let matches: Vec<_> = connections
+        .iter()
+        .filter(|c| {
+            c.name == query
+                || format!("{}/{}", c.group_path.trim_end_matches('/'), c.name) == query
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].id.clone())
+    } else {
+        None
+    }
+}
+
+fn mcp_session_grant_live(connection_id: &str, client_instance_id: &str) -> bool {
+    if connection_id.is_empty() || client_instance_id.is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let mut grants = MCP_SESSION_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (connection_id.to_string(), client_instance_id.to_string());
+    match grants.get_mut(&key) {
+        Some(last_used) => {
+            if now.saturating_duration_since(*last_used).as_secs() < 1_800 {
+                *last_used = now;
+                true
+            } else {
+                grants.remove(&key);
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+#[tauri::command]
+fn mcp_set_session_allowed(
+    app: tauri::AppHandle,
+    connection_id: String,
+    client_instance_id: String,
+    granted: bool,
+) {
+    let Some(connection_id) = mcp_resolve_connection_id(&app, &connection_id) else {
+        return;
+    };
+    if client_instance_id.is_empty() || client_instance_id.len() > 128 {
+        return;
+    }
+    let key = (connection_id, client_instance_id);
+    let mut grants = MCP_SESSION_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+    if granted {
+        grants.insert(key, std::time::Instant::now());
+    } else {
+        grants.remove(&key);
+    }
+}
+
+#[tauri::command]
+fn mcp_check_session_allowed(
+    app: tauri::AppHandle,
+    connection_id: String,
+    client_instance_id: String,
+) -> bool {
+    let Some(connection_id) = mcp_resolve_connection_id(&app, &connection_id) else {
+        return false;
+    };
+    mcp_session_grant_live(&connection_id, &client_instance_id)
+}
+
 /// Frontend → Rust task events. Output is base64 so chunk boundaries cannot
 /// corrupt UTF-8 and no remote bytes ever pass through a shell.
+#[tauri::command]
+fn audit_record_command(
+    state: State<AppState>,
+    entry: audit::NewAuditEntry,
+) -> Result<i64, String> {
+    let key = require_dek(&state)?;
+    let store = audit_store(&state)?;
+    store.record(&key, &entry).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn mcp_task_update(event: serde_json::Value) -> Result<(), String> {
     let id = event["task_id"].as_str().ok_or("missing task_id")?;
@@ -116,6 +213,103 @@ fn mcp_task_cancel(app: tauri::AppHandle, task_id: String) -> Result<bool, Strin
     Ok(true)
 }
 
+// ============ Command audit ============
+
+fn audit_record(
+    state: &AppState,
+    key: Option<&[u8; 32]>,
+    entry: audit::NewAuditEntry,
+) {
+    let (Some(key), Some(store)) = (key, state.audit.as_ref()) else { return };
+    if let Err(error) = store.record(key, &entry) {
+        audit::log_write_failure(&error);
+    }
+}
+
+fn audit_store(state: &AppState) -> Result<&audit::AuditStore, String> {
+    state.audit.as_ref().ok_or_else(|| "审计数据库不可用，请检查日志后重试".to_string())
+}
+
+#[tauri::command]
+fn audit_get_settings(state: State<AppState>) -> Result<audit::AuditSettings, String> {
+    audit_store(&state)?.get_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn audit_save_settings(state: State<AppState>, settings: audit::AuditSettings) -> Result<(), String> {
+    audit_store(&state)?.save_settings(&settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn audit_list_entries(state: State<AppState>, filter: audit::AuditFilter) -> Result<audit::AuditPage, String> {
+    let key = require_dek(&state)?;
+    audit_store(&state)?.query(&key, &filter).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn audit_get_stats(state: State<AppState>) -> Result<audit::AuditStats, String> {
+    audit_store(&state)?.stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn audit_cleanup_expired(state: State<AppState>) -> Result<u64, String> {
+    audit_store(&state)?.cleanup_expired_now().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn audit_export_entries(
+    state: State<AppState>,
+    filter: audit::AuditFilter,
+    path: String,
+    plaintext: bool,
+) -> Result<u64, String> {
+    let key = require_dek(&state)?;
+    audit::export_jsonl(audit_store(&state)?, &filter, std::path::Path::new(&path), plaintext, Some(&key))
+        .map_err(|e| e.to_string())
+}
+
+// ============ OpenSSH known_hosts ============
+
+static KNOWN_HOSTS_PREVIEW: std::sync::LazyLock<
+    std::sync::Mutex<Option<(std::path::PathBuf, known_hosts::KnownHostPreview)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+#[tauri::command]
+fn plan_known_hosts_import(state: State<AppState>, path: String) -> Result<serde_json::Value, String> {
+    let preview = known_hosts::parse_known_hosts_file(std::path::Path::new(&path))?;
+    let planned = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        known_hosts::plan_import(&db, &preview)?
+    };
+    *KNOWN_HOSTS_PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.into(), preview.clone()));
+    Ok(serde_json::json!({
+        "items": planned,
+        "errors": preview.errors,
+    }))
+}
+
+#[tauri::command]
+fn apply_known_hosts_import(state: State<AppState>, line_numbers: Vec<usize>) -> Result<known_hosts::KnownHostImportResult, String> {
+    let (_, preview) = KNOWN_HOSTS_PREVIEW.lock().unwrap_or_else(|e| e.into_inner())
+        .clone().ok_or("请先选择并预览 known_hosts 文件")?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let plan = known_hosts::plan_import(&db, &preview)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string()).unwrap_or_default();
+    known_hosts::apply_import_plan(&db, &plan, &line_numbers, &now)
+}
+
+#[tauri::command]
+fn list_known_hosts_for_export(state: State<AppState>) -> Result<Vec<known_hosts::KnownHostExportRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db::get_known_host_export(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_known_hosts(records: Vec<known_hosts::KnownHostExportRecord>, path: String) -> Result<usize, String> {
+    known_hosts::export_to_file(std::path::Path::new(&path), &records)
+}
+
 // ============ Connection Management Commands ============
 
 #[tauri::command]
@@ -131,14 +325,20 @@ fn save_connection(state: State<AppState>, mut config: ConnectionConfig) -> Resu
     // Move the password out of the in-memory config before persisting so the
     // plaintext value never lands in SQLite. The keyring is the only store.
     let pw = config.password.take();
-    if config.auth_method == "password" {
+    let key_passphrase = config.key_passphrase.take();
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive") {
         if let Some(p) = pw.as_ref() {
             secrets::set_password(&config.id, p, &key)?;
         }
     } else {
-        // Key auth path — clear any stale password in the keyring so a future
-        // flip back to password auth doesn't reuse a forgotten secret.
         secrets::delete_password(&config.id)?;
+    }
+    if config.auth_method == "key" && !config.use_agent && !config.clear_private_key {
+        if let Some(passphrase) = key_passphrase.as_ref().filter(|p| !p.is_empty()) {
+            secrets::set_key_passphrase(&config.id, passphrase, &key)?;
+        }
+    } else {
+        secrets::delete_key_passphrase(&config.id)?;
     }
 
     // Proxy password: same pattern. An empty proxy_password means "leave the
@@ -185,6 +385,7 @@ fn delete_connection(state: State<AppState>, id: String) -> Result<(), String> {
                 e
             );
         }
+        let _ = secrets::delete_key_passphrase(pid);
         if let Err(e) = secrets::delete_proxy_password(pid) {
             log::warn!(
                 "[delete_connection] keyring purge proxy password failed for {}: {}",
@@ -265,6 +466,9 @@ fn copy_connection(state: State<AppState>, src_id: String) -> Result<ConnectionC
             secrets::set_password(&new_id, &pw, &key)?;
             cfg.password = Some(pw.to_string());
         }
+    }
+    if let Some(passphrase) = secrets::get_key_passphrase(&src_id, &key).map_err(|e| e.to_string())? {
+        secrets::set_key_passphrase(&new_id, &passphrase, &key)?;
     }
     // Same treatment for the proxy password — copy it under the new id so
     // the duplicated connection can dial through the same proxy.
@@ -354,13 +558,23 @@ fn export_connections(
         // (a partial backup is better than none), but never silently.
         for c in conns.iter_mut() {
             let label = format!("{} ({})", c.name, c.host);
-            if c.auth_method == "password" {
+            if matches!(c.auth_method.as_str(), "password" | "keyboard-interactive") {
                 match secrets::get_password(&c.id, &key) {
                     Ok(Some(pw)) => c.password = Some(pw.to_string()),
                     Ok(None) => missing.push(format!("{label} — 未保存密码")),
                     Err(e) => {
                         log::warn!("[export] 读取 {} 的密码失败: {}", label, e);
                         missing.push(format!("{label} — 读取失败（{e}）"));
+                    }
+                }
+            }
+            if c.auth_method == "key" && !c.use_agent {
+                match secrets::get_key_passphrase(&c.id, &key) {
+                    Ok(Some(passphrase)) => c.key_passphrase = Some(passphrase.to_string()),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("[export] 读取 {} 的私钥口令失败: {}", label, e);
+                        missing.push(format!("{label} — 私钥口令读取失败（{e}）"));
                     }
                 }
             }
@@ -454,9 +668,14 @@ fn import_connections(
             // Stash the password (if present) into the keyring under the new
             // ID before clearing it from the in-memory config — save_connection
             // would otherwise skip the keyring write.
-            if c.auth_method == "password" {
+            if matches!(c.auth_method.as_str(), "password" | "keyboard-interactive") {
                 if let Some(pw) = c.password.as_ref() {
                     secrets::set_password(&new_id, pw, &key)?;
+                }
+            }
+            if c.auth_method == "key" && !c.use_agent {
+                if let Some(passphrase) = c.key_passphrase.as_ref() {
+                    secrets::set_key_passphrase(&new_id, passphrase, &key)?;
                 }
             }
             // Same for proxy password — write under new id, clear from config.
@@ -468,6 +687,7 @@ fn import_connections(
             c.id = new_id;
             c.created_at = now.clone();
             c.password = None;
+            c.key_passphrase = None;
             c.proxy_password = None;
             db::save_connection(&db, &key, &c).map_err(|e| e.to_string())?;
         }
@@ -1009,11 +1229,8 @@ struct UpdateInfo {
     /// Set when the check failed (network/parse/no release). Frontend treats
     /// any non-empty `error` as "no info / stay silent".
     error: Option<String>,
-    /// `"auto"` = built-in download + installer launch (Windows NSIS path).
-    /// `"browser"` = open the release page in the default browser and let the
-    /// user download/install manually (Linux/macOS — no auto-update pipeline
-    /// there; the `.exe`-only `install_update` would refuse a `.deb` anyway).
-    /// Empty string on the error path (field is meaningless when `error` is set).
+    /// `"browser"` = open the official release page and install manually.
+    /// Auto-download/elevation stays disabled until updates are signature-verified.
     update_strategy: String,
 }
 
@@ -1201,17 +1418,9 @@ async fn check_for_updates() -> UpdateInfo {
         })
         .unwrap_or_else(|| release_url.clone());
 
-    // Linux/macOS have no built-in installer-launch pipeline (install_update
-    // rejects non-.exe and would exec a wrong-arch binary). Route the UI to
-    // "open the release page in the default browser" instead — user
-    // downloads + runs the installer manually. Windows keeps the built-in
-    // download-and-launch flow.
-    let update_strategy = if cfg!(target_os = "windows") {
-        "auto"
-    } else {
-        "browser"
-    }
-    .to_string();
+    // Installers are opened only from the official release page in the user's
+    // browser. The app never downloads or elevates an executable itself.
+    let update_strategy = "browser".to_string();
 
     let published_at = latest_json
         .get("created_at")
@@ -1606,187 +1815,6 @@ fn clear_feedback_dir() -> Result<(), String> {
     Ok(())
 }
 
-/// Payload for the `update_download_progress` event, scoped to the window
-/// that initiated the download.
-#[derive(Clone, Serialize)]
-struct DownloadProgress {
-    downloaded: u64,
-    total: u64,
-}
-
-/// Download the installer `.exe` from `url` into the OS temp dir, streaming
-/// and emitting `update_download_progress` events to the originating window
-/// so the UI can render a progress bar. Returns the absolute temp path on
-/// success; the frontend then calls `install_update` with it.
-///
-/// Security: `url` must be https (the asset URL we got from Gitee's API). The
-/// file is written to the system temp dir under a fixed name, overwriting any
-/// prior partial download. No signature verification (that'd require the full
-/// tauri-plugin-updater pipeline) — trust is HTTPS + explicit user consent.
-#[tauri::command]
-async fn download_update(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    url: String,
-) -> Result<String, String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return Err("仅支持 http(s) 链接".to_string());
-    }
-
-    // A longer timeout than check_for_updates: the installer (~6 MB) over a
-    // slow link can take a while, and we want the stream to keep going.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("客户端构建失败: {e}"))?;
-
-    let resp = client
-        .get(url.trim())
-        .send()
-        .await
-        .map_err(|e| format!("下载请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载失败: HTTP {}", resp.status().as_u16()));
-    }
-    let total = resp.content_length().unwrap_or(0);
-
-    // Fixed temp filename; re-download just overwrites. Kept simple — no need
-    // to track per-version temp files. Use the app config dir instead of
-    // std::env::temp_dir() because some Windows environments return a temp
-    // path that doesn't actually exist or is on a network share.
-    let dest = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("获取应用目录失败: {e}"))?
-        .join("myshell-update-setup.exe");
-
-    use tokio::io::AsyncWriteExt;
-    // Ensure the parent dir exists (it normally does, but be defensive).
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    let mut file = tokio::fs::File::create(&dest)
-        .await
-        .map_err(|e| format!("创建临时文件失败: {e}"))?;
-
-    use futures_util::StreamExt;
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_emitted: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("读取数据失败: {e}"))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("写入文件失败: {e}"))?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        // Throttle events to ~every 32 KB so the progress bar updates
-        // smoothly (~190 events for a 6 MB installer) without flooding the
-        // webview. 256 KB caused only ~24 events which looked jerky.
-        if downloaded - last_emitted >= 32 * 1024 || total == 0 {
-            let _ = window.emit(
-                "update_download_progress",
-                DownloadProgress { downloaded, total },
-            );
-            last_emitted = downloaded;
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|e| format!("写入文件失败: {e}"))?;
-    drop(file);
-
-    // Final 100% event so the UI flips to "ready" even if the last chunk was
-    // under the 256 KB throttle threshold.
-    let _ = window.emit(
-        "update_download_progress",
-        DownloadProgress {
-            downloaded,
-            total: if total == 0 { downloaded } else { total },
-        },
-    );
-
-    dest.to_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "临时路径含非法字符".to_string())
-}
-
-/// Launch the downloaded installer and exit the app so the installer can
-/// replace the running files. The NSIS installer (perMachine mode) requires
-/// admin privileges, so we use ShellExecuteW with the "runas" verb to trigger
-/// a UAC elevation prompt — that's the standard Windows install UX.
-///
-/// `std::process::Command::spawn()` inherits the caller's token (os error 740
-/// when the App isn't elevated), while ShellExecuteW+runas asks Windows to
-/// elevate the child process even from a non-admin parent.
-///
-/// Security: the path must be a local `.exe` file — the `.exe` suffix check
-/// and file-existence check are the only gates. "runas" is Windows-only
-/// (no-op on other platforms in the broader sense, but this project only
-/// builds for Windows NSIS).
-#[tauri::command]
-fn install_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    if path.bytes().any(|b| b == 0) {
-        return Err("无效路径".to_string());
-    }
-    let meta = std::fs::metadata(&path).map_err(|_| "安装包不存在".to_string())?;
-    if !meta.is_file() {
-        return Err("安装包路径无效".to_string());
-    }
-    let lower = path.to_ascii_lowercase();
-    if !lower.ends_with(".exe") {
-        return Err("仅支持 .exe 安装包".to_string());
-    }
-
-    #[cfg(windows)]
-    {
-        use std::ptr::null_mut;
-        use winapi::um::shellapi::ShellExecuteW;
-        use winapi::um::winuser::SW_SHOWNORMAL;
-
-        // Convert path to a wide-string (NUL-terminated) for the Windows API.
-        let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        // "runas\0" — ask Windows to elevate the process.
-        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-        let empty: Vec<u16> = vec![0]; // empty NUL-terminated string
-
-        // SAFETY: ShellExecuteW is a Windows API; all pointers are to valid
-        // NUL-terminated wide strings; null_mut() for unused optional params.
-        let ret = unsafe {
-            ShellExecuteW(
-                null_mut(),         // hwnd
-                verb.as_ptr(),      // lpOperation = "runas" (elevate)
-                path_wide.as_ptr(), // lpFile = the installer exe
-                empty.as_ptr(),     // lpParameters = none
-                empty.as_ptr(),     // lpDirectory = none
-                SW_SHOWNORMAL,      // nShowCmd
-            )
-        };
-        // ShellExecuteW returns a value > 32 on success, <= 32 on failure.
-        if ret as usize <= 32 {
-            return Err(format!(
-                "启动安装器失败 (ShellExecuteW code: {})",
-                ret as usize
-            ));
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new(&path)
-            .spawn()
-            .map_err(|e| format!("启动安装器失败: {e}"))?;
-    }
-
-    // Exit so the installer can overwrite our binaries. exit(0) runs the
-    // RunEvent::Exit cleanups then terminates.
-    app.exit(0);
-    Ok(())
-}
-
-// ============ GPU acceleration toggle ============
 //
 // WebView2 (Windows) / WebKitGTK (Linux) render via the GPU. On some GPU +
 // driver combinations the WebGL/canvas compositing misbehaves — the root cause
@@ -2182,6 +2210,21 @@ fn mcp_exec_result(request_id: String, result: serde_json::Value) -> Result<(), 
         // No pending request for this ID — likely a duplicate call or the
         // request already timed out. Not an error (idempotent).
         Ok(())
+    }
+}
+
+/// Bring the main window to the foreground for a HUMAN CONFIRMATION only.
+///
+/// The MCP bridge deliberately never focuses the window for ordinary execs:
+/// an AI running commands must not yank the user away from whatever they are
+/// doing. A confirmation dialog is the one exception — a dialog nobody sees
+/// blocks the AI until its denial timeout. No tab switching happens here; the
+/// caller decides which tab needs attention.
+#[tauri::command]
+fn focus_main_window(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 
@@ -2633,6 +2676,7 @@ fn purge_connection(state: State<AppState>, id: String) -> Result<(), String> {
             e
         );
     }
+    let _ = secrets::delete_key_passphrase(&id);
     if let Err(e) = secrets::delete_proxy_password(&id) {
         log::warn!(
             "[purge_connection] keyring purge proxy password failed for {}: {}",
@@ -3009,6 +3053,99 @@ fn is_protected_write_path(path: &str) -> bool {
     false
 }
 
+// ============ Transfer temporary workspace ============
+
+fn transfer_temp_root() -> Result<std::path::PathBuf, String> {
+    std::env::temp_dir().canonicalize().map_err(|e| format!("无法解析临时目录: {e}"))
+}
+
+fn transfer_workspace(path: &str, must_exist: bool) -> Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(path);
+    if path.components().count() < 2 {
+        return Err("临时传输路径无效".to_string());
+    }
+    let root = transfer_temp_root()?;
+    let relative = path.strip_prefix(&root).map_err(|_| "仅允许系统临时目录中的传输文件".to_string())?;
+    let first = relative.components().next().and_then(|c| c.as_os_str().to_str())
+        .ok_or("临时传输路径缺少工作目录")?;
+    if !first.starts_with("transfer-myshell-") {
+        return Err("临时传输路径不在受控工作目录中".to_string());
+    }
+    let workspace = root.join(first);
+    if must_exist {
+        let meta = std::fs::symlink_metadata(&workspace).map_err(|_| "临时传输工作目录不存在".to_string())?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("临时传输工作目录无效".to_string());
+        }
+        let parent = path.parent().ok_or("临时传输路径无效")?;
+        let parent = parent.canonicalize().map_err(|e| format!("无法解析临时传输路径: {e}"))?;
+        if !parent.starts_with(&workspace) {
+            return Err("临时传输路径越出工作目录".to_string());
+        }
+    }
+    Ok(workspace)
+}
+
+#[tauri::command]
+fn create_transfer_workspace() -> Result<String, String> {
+    let root = transfer_temp_root()?;
+    for _ in 0..8 {
+        let path = root.join(format!("transfer-myshell-{}", uuid::Uuid::new_v4()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path.to_string_lossy().into_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时传输目录失败: {e}")),
+        }
+    }
+    Err("无法创建唯一临时传输目录".to_string())
+}
+
+#[tauri::command]
+fn cleanup_transfer_workspace(path: String) -> Result<(), String> {
+    let workspace = transfer_workspace(&path, true)?;
+    let meta = std::fs::symlink_metadata(&workspace).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("拒绝删除符号链接工作目录".to_string());
+    }
+    std::fs::remove_dir_all(&workspace).map_err(|e| format!("清理临时传输目录失败: {e}"))
+}
+
+#[tauri::command]
+fn read_transfer_text(path: String) -> Result<String, String> {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    transfer_workspace(&path, true)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "临时传输文件不存在".to_string())?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_BYTES {
+        return Err("临时传输文件无效或超过 2 MiB".to_string());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("读取临时传输文件失败: {e}"))
+}
+
+#[tauri::command]
+fn write_transfer_text(path: String, content: String) -> Result<(), String> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    transfer_workspace(&path, true)?;
+    if content.len() > MAX_BYTES {
+        return Err("临时传输文件超过 2 MiB".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝写入符号链接".to_string());
+        }
+    }
+    std::fs::write(&path, content).map_err(|e| format!("写入临时传输文件失败: {e}"))
+}
+
+#[tauri::command]
+fn remove_transfer_file(path: String) -> Result<(), String> {
+    transfer_workspace(&path, true)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("临时传输文件无效".to_string());
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("清理临时传输文件失败: {e}"))
+}
+
 // ============ SSH Commands ============
 
 #[tauri::command]
@@ -3027,9 +3164,13 @@ async fn ssh_connect(
     // Resolve password from keyring here, not in ssh.rs, so the SSH module
     // doesn't need to know about the vault. Key auth uses private_key_pem
     // which is already in the config (populated by get_connections).
-    if config.auth_method != "key" && config.password.is_none() {
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive") && config.password.is_none() {
         let key = require_dek(&state)?;
         config.password = secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
+    }
+    if config.auth_method == "key" && config.key_passphrase.is_none() {
+        let key = require_dek(&state)?;
+        config.key_passphrase = secrets::get_key_passphrase(&config.id, &key)?.map(|p| p.to_string());
     }
     // Key auth: resolve the private key from the vault here too, mirroring the
     // password above, so ssh.rs stays vault-agnostic. The frontend no longer
@@ -3072,6 +3213,85 @@ async fn ssh_connect(
         Err(e) => log::error!("[ssh] connect failed for {}: {}", target, e),
     }
     result
+}
+
+#[tauri::command]
+async fn telnet_connect(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    config: crate::ConnectionConfig,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    telnet::connect(
+        Arc::clone(&state.telnet_sessions),
+        Arc::new(WindowSink(window)),
+        config.host,
+        config.port,
+        config.connect_timeout_secs.unwrap_or(10) as u64,
+        cols,
+        rows,
+    ).await
+}
+
+#[tauri::command]
+async fn telnet_ready(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    telnet::frontend_ready(&state.telnet_sessions, &session_id).await
+}
+
+#[tauri::command]
+async fn telnet_send(state: State<'_, AppState>, session_id: String, data: String) -> Result<(), String> {
+    telnet::send_input(&state.telnet_sessions, &session_id, data.as_bytes()).await
+}
+
+#[tauri::command]
+async fn telnet_resize(state: State<'_, AppState>, session_id: String, cols: u16, rows: u16) -> Result<(), String> {
+    telnet::resize_terminal(&state.telnet_sessions, &session_id, cols, rows).await
+}
+
+#[tauri::command]
+async fn telnet_disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    telnet::disconnect(&state.telnet_sessions, &session_id).await
+}
+
+#[tauri::command]
+async fn serial_connect(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    config: crate::ConnectionConfig,
+) -> Result<String, String> {
+    let serial = serial::SerialOptions {
+        baud_rate: config.serial_baud_rate,
+        data_bits: config.serial_data_bits,
+        parity: config.serial_parity.clone(),
+        stop_bits: config.serial_stop_bits,
+        flow_control: config.serial_flow_control.clone(),
+    }.into_config()?;
+    serial::connect(Arc::clone(&state.serial_sessions), Arc::new(WindowSink(window)), config.host, serial).await
+}
+
+#[tauri::command]
+async fn serial_ready(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    if state.serial_sessions.lock().map_err(|e| e.to_string())?.contains_key(&session_id) {
+        Ok(())
+    } else {
+        Err("Session not found".to_string())
+    }
+}
+
+#[tauri::command]
+async fn serial_send(state: State<'_, AppState>, session_id: String, data: String) -> Result<(), String> {
+    serial::send_input(&state.serial_sessions, &session_id, data.as_bytes()).await
+}
+
+#[tauri::command]
+async fn serial_resize(state: State<'_, AppState>, session_id: String, cols: u16, rows: u16) -> Result<(), String> {
+    serial::resize_terminal(&state.serial_sessions, &session_id, cols, rows).await
+}
+
+#[tauri::command]
+async fn serial_disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    serial::disconnect(&state.serial_sessions, &session_id).await
 }
 
 #[tauri::command]
@@ -3442,6 +3662,36 @@ async fn test_connection(
             "ssh" | "sftp" => ssh::test_connection(&state, &config).await,
             "ftp" => ftp::test_connection(&config).await,
             "local" => local::test_connection(&config).await,
+            "telnet" => {
+                let host = config.host.clone();
+                let port = config.port;
+                tokio::time::timeout(std::time::Duration::from_secs(5), tokio::net::TcpStream::connect((host.as_str(), port)))
+                    .await
+                    .map_err(|_| "Telnet 连接超时".to_string())?
+                    .map_err(|e| format!("Telnet 连接失败: {}", e))?;
+                Ok(format!("Telnet {}:{} 可连接", host, port))
+            }
+            "serial" => {
+                let path = config.shell_path.clone().filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| "请填写串口设备路径".to_string())?;
+                let serial_config = crate::serial::SerialConfig {
+                    baud_rate: config.serial_baud_rate.unwrap_or(115200),
+                    data_bits: config.serial_data_bits.unwrap_or(8),
+                    parity: config.serial_parity.as_deref().map(|v| serde_json::from_value::<crate::serial::SerialParity>(serde_json::json!(v))).transpose().map_err(|e| e.to_string())?.unwrap_or_default(),
+                    stop_bits: config.serial_stop_bits.unwrap_or(1),
+                    flow_control: config.serial_flow_control.as_deref().map(|v| serde_json::from_value::<crate::serial::SerialFlowControl>(serde_json::json!(v))).transpose().map_err(|e| e.to_string())?.unwrap_or_default(),
+                };
+                serial_config.validate()?;
+                struct ProbeSink;
+                impl crate::EventSink for ProbeSink {
+                    fn emit_raw(&self, _event: &str, _payload: serde_json::Value) {}
+                }
+                let sessions = Arc::new(Mutex::new(std::collections::HashMap::new()));
+                let sink = Arc::new(ProbeSink);
+                let session_id = crate::serial::connect(sessions.clone(), sink, path, serial_config).await?;
+                let _ = crate::serial::disconnect(&sessions, &session_id).await;
+                Ok::<_, String>("串口设备可打开".to_string())
+            }
             other => Err(format!("未知连接类型: {}", other)),
         }
     };
@@ -3754,8 +4004,20 @@ async fn forward_start(state: State<'_, AppState>, id: String) -> Result<u16, St
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "该规则引用的连接已不存在".to_string())?
     };
-    if config.conn_type != "local" && config.password.is_none() {
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive") && config.password.is_none() {
         config.password = secrets::get_password(&config.id, &key)?.map(|p| p.to_string());
+    }
+    if config.auth_method == "key" {
+        if config.private_key_pem.is_none() {
+            let pem = {
+                let db = state.db.lock().map_err(|e| e.to_string())?;
+                db::get_private_key_pem(&db, &key, &config.id).map_err(|e| e.to_string())?
+            };
+            config.private_key_pem = pem;
+        }
+        if config.key_passphrase.is_none() {
+            config.key_passphrase = secrets::get_key_passphrase(&config.id, &key)?.map(|p| p.to_string());
+        }
     }
     if config.conn_type != "local" && config.proxy_password.is_none() && config.proxy_type != "none"
     {
@@ -3797,6 +4059,12 @@ async fn forward_start(state: State<'_, AppState>, id: String) -> Result<u16, St
             state
                 .port_forwards
                 .start_remote(&rule, &handle, &session_id)
+                .await?
+        }
+        "dynamic" => {
+            state
+                .port_forwards
+                .start_dynamic(&rule, &handle, &session_id)
                 .await?
         }
         _ => {
@@ -4616,6 +4884,9 @@ async fn sftp_upload(
     request_id: String,
     state: State<'_, AppState>,
     window: tauri::WebviewWindow,
+    resume: Option<bool>,
+    resume_fallback: Option<String>,
+    speed_limit_kbps: Option<u64>,
 ) -> Result<(), String> {
     let sink = WindowSink(window);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4632,6 +4903,9 @@ async fn sftp_upload(
         &request_id,
         &sink,
         cancel,
+        resume.unwrap_or(false),
+        sftp::ResumeFallback::from_str(resume_fallback.as_deref())?,
+        speed_limit_kbps,
     )
     .await;
     state
@@ -4693,6 +4967,9 @@ async fn sftp_download(
     concurrency: Option<usize>,
     state: State<'_, AppState>,
     window: tauri::WebviewWindow,
+    resume: Option<bool>,
+    resume_fallback: Option<String>,
+    speed_limit_kbps: Option<u64>,
 ) -> Result<(), String> {
     let sink = Arc::new(WindowSink(window));
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4710,6 +4987,9 @@ async fn sftp_download(
         concurrency.unwrap_or(3),
         sink,
         cancel,
+        resume.unwrap_or(false),
+        sftp::ResumeFallback::from_str(resume_fallback.as_deref())?,
+        speed_limit_kbps,
     )
     .await;
     state
@@ -5978,6 +6258,14 @@ pub fn run() {
         transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
         port_forwards: Arc::new(forward::ForwardManager::new()),
         upload_caps: Arc::new(Mutex::new(HashMap::new())),
+        telnet_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        serial_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        audit: audit::AuditStore::open(&audit::db_path())
+            .map_err(|e| {
+                audit::log_write_failure(&e);
+                e
+            })
+            .ok(),
     };
 
     let _ = MCP_TASKS.reconcile_kind("exec_gui", "GUI 已重启，无法确认此前任务是否仍在运行");
@@ -5994,6 +6282,19 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mcp_task_update,
             mcp_task_cancel,
+            mcp_set_session_allowed,
+            mcp_check_session_allowed,
+            audit_get_settings,
+            audit_save_settings,
+            audit_list_entries,
+            audit_get_stats,
+            audit_cleanup_expired,
+            audit_export_entries,
+            audit_record_command,
+            plan_known_hosts_import,
+            apply_known_hosts_import,
+            list_known_hosts_for_export,
+            export_known_hosts,
             vault_status,
             setup_vault,
             unlock_vault,
@@ -6001,6 +6302,11 @@ pub fn run() {
             verify_password,
             get_lockout_info,
             change_master_password,
+            create_transfer_workspace,
+            cleanup_transfer_workspace,
+            read_transfer_text,
+            write_transfer_text,
+            remove_transfer_file,
             read_text_file,
             read_file_base64,
             reveal_connection_password,
@@ -6013,8 +6319,6 @@ pub fn run() {
             get_previous_version,
             check_for_updates,
             open_external_url,
-            download_update,
-            install_update,
             get_gpu_acceleration_disabled,
             set_gpu_acceleration_disabled,
             get_attachment_dir,
@@ -6030,6 +6334,7 @@ pub fn run() {
             set_app_settings,
             mcp_exec_result,
             mcp_confirm_result,
+            focus_main_window,
             write_frontend_log,
             get_connections,
             save_connection,
@@ -6082,6 +6387,16 @@ pub fn run() {
             local_send,
             local_resize,
             local_disconnect,
+            telnet_connect,
+            telnet_ready,
+            telnet_send,
+            telnet_resize,
+            telnet_disconnect,
+            serial_connect,
+            serial_ready,
+            serial_send,
+            serial_resize,
+            serial_disconnect,
             list_system_fonts,
             is_elevated,
             restart_as_admin,
@@ -6505,12 +6820,18 @@ fn handle_ipc_connection(
     }
 
     match action {
+                                                "check_session_allowed" => {
+                                let connection_id = mcp_resolve_connection_id(ipc_handle, cmd["connection_id"].as_str().unwrap_or(""));
+                                let client_instance_id = cmd["client_instance_id"].as_str().unwrap_or("");
+                                let allowed = connection_id.as_deref().is_some_and(|id| mcp_session_grant_live(id, client_instance_id));
+                                let _ = writeln!(reader.get_mut(), "{{\"ok\":true,\"allowed\":{allowed}}}");
+                            }
                             "health_info" => {
                                 let response = serde_json::json!({
                                     "ok": true,
                                     "gui_version": env!("CARGO_PKG_VERSION"),
                                     "connection_revision": CONNECTION_REVISION.load(std::sync::atomic::Ordering::SeqCst),
-                                    "capabilities": ["connection_list", "resolve_connection"],
+                                    "capabilities": ["connection_list", "resolve_connection", "check_session_allowed"],
                                 });
                                 let _ = writeln!(reader.get_mut(), "{}", response);
                             }
@@ -6558,33 +6879,54 @@ fn handle_ipc_connection(
                                     let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"missing connection_id\"}}");
                                     return;
                                 }
-                                // Optional fields the frontend uses to pick tab
-                                // type and decide whether to focus an existing tab.
                                 let tab_type = cmd["tab_type"].as_str().unwrap_or("auto").to_string();
                                 let focus_existing = cmd["focus_existing"].as_bool().unwrap_or(true);
-
-                                // Bring the window to the foreground.
                                 if let Some(window) = ipc_handle.get_webview_window("main") {
                                     let _ = window.show();
                                     let _ = window.set_focus();
                                 }
-
-                                // Emit to the frontend — App.tsx listens for
-                                // "mcp-gui-command" and calls handleConnect().
+                                let request_id = uuid::Uuid::new_v4().to_string();
+                                let (tx, rx) = oneshot::channel::<serde_json::Value>();
+                                {
+                                    let mut pending = PENDING_EXEC.lock().unwrap_or_else(|e| e.into_inner());
+                                    pending.insert(request_id.clone(), tx);
+                                }
                                 let payload = serde_json::json!({
                                     "action": "open_connection",
+                                    "request_id": request_id,
                                     "connection_id": conn_id,
                                     "tab_type": tab_type,
                                     "focus_existing": focus_existing,
                                 });
-                                match ipc_handle.emit("mcp-gui-command", payload) {
-                                    Ok(_) => {
-                                        let _ = writeln!(reader.get_mut(), "{{\"ok\":true}}");
-                                    }
-                                    Err(e) => {
-                                        let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"emit failed: {}\"}}", e);
-                                    }
+                                if let Err(e) = ipc_handle.emit("mcp-gui-command", payload) {
+                                    PENDING_EXEC.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+                                    let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"emit failed: {}\"}}", e);
+                                    return;
                                 }
+                                let mut writer = match reader.get_ref().try_clone() {
+                                    Ok(w) => w,
+                                    Err(_) => {
+                                        PENDING_EXEC.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+                                        let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"cannot clone socket\"}}");
+                                        return;
+                                    }
+                                };
+                                std::thread::spawn(move || {
+                                    let result = match tokio::runtime::Runtime::new() {
+                                        Ok(rt) => rt.block_on(async move {
+                                            tokio::time::timeout(std::time::Duration::from_secs(35), rx)
+                                                .await.ok().and_then(|r| r.ok())
+                                        }),
+                                        Err(_) => None,
+                                    };
+                                    match result {
+                                        Some(result) => { let _ = writeln!(&writer, "{}", result); }
+                                        None => {
+                                            PENDING_EXEC.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+                                            let _ = writeln!(&writer, "{{\"ok\":false,\"error\":\"open connection timeout\"}}");
+                                        }
+                                    }
+                                });
                             }
                             "exec_in_tab" => {
                                 // MCP wants to run a command in a visible GUI
@@ -6613,6 +6955,7 @@ fn handle_ipc_connection(
                                         "hard_timeout_secs": cmd["timeout"].as_u64().unwrap_or(30),
                                         "session_allowed": cmd["session_allowed"].as_bool().unwrap_or(false),
                                         "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                        "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
                                     })) {
                                         let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"emit failed\"}}");
                                         return;
@@ -6655,6 +6998,7 @@ fn handle_ipc_connection(
                                     // per-process terminal tabs by this (each MCP
                                     // client process gets its own persistent shell).
                                     "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                    "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
                                 });
                                 if let Err(e) = ipc_handle.emit("mcp-gui-command", payload) {
                                     // Clean up the pending entry on emit failure.
@@ -6777,6 +7121,20 @@ fn handle_ipc_connection(
                                 // the emitted event (same path as exec_in_tab);
                                 // the reply comes back through the
                                 // mcp_confirm_result Tauri command.
+                                let client_instance_id = cmd["client_instance_id"].as_str().unwrap_or("").to_string();
+                                if client_instance_id.is_empty() || client_instance_id.len() > 128 {
+                                    let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"missing client_instance_id\"}}");
+                                    return;
+                                }
+                                let scopes = cmd["scopes"].as_array().cloned().unwrap_or_default();
+                                let mut resolved_scopes = Vec::new();
+                                for scope in &scopes {
+                                    let Some(connection_id) = mcp_resolve_connection_id(ipc_handle, scope.as_str().unwrap_or("")) else {
+                                        let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"cannot resolve confirmation scope\"}}");
+                                        return;
+                                    };
+                                    resolved_scopes.push(serde_json::Value::String(connection_id));
+                                }
                                 let request_id = uuid::Uuid::new_v4().to_string();
                                 let (tx, rx) = tokio::sync::oneshot::channel::<String>();
                                 {
@@ -6796,6 +7154,8 @@ fn handle_ipc_connection(
                                     "operation": operation,
                                     "connection_name": connection_name,
                                     "detail": detail,
+                                    "scopes": resolved_scopes,
+                                    "client_instance_id": client_instance_id,
                                 });
                                 if let Err(e) = ipc_handle.emit("mcp-gui-command", payload) {
                                     clear_pending_confirm(&ipc_handle, &request_id);
@@ -7077,6 +7437,47 @@ fn handle_ipc_connection(
                             // Fire-and-forget on the MCP side, so this just
                             // re-emits to the frontend and acks — a missing tab
                             // is not an error (the user may have closed it).
+                            "mcp_activity" => {
+                                // detail/result are truncated previews of a
+                                // command and its output for the AI-activity
+                                // panel. They are forwarded verbatim into the
+                                // frontend's in-memory ring buffer; nothing is
+                                // persisted here.
+                                let mut payload = serde_json::json!({
+                                    "action": "mcp_activity",
+                                    "connection": cmd["connection"].as_str().unwrap_or(""),
+                                    "connection_id": cmd["connection_id"].as_str().unwrap_or(""),
+                                    "tool": cmd["tool"].as_str().unwrap_or(""),
+                                    "channel": cmd["channel"].as_str().unwrap_or(""),
+                                    "operation_id": cmd["operation_id"].as_str().unwrap_or(""),
+                                    "status": cmd["status"].as_str().unwrap_or("running"),
+                                    "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                });
+                                // Absent keys stay absent: the frontend merges
+                                // the completion event onto the running one and
+                                // must not have `undefined` fields replaced by
+                                // null. `exit_code: null` is a real value
+                                // (unknown) and is forwarded.
+                                if let Some(obj) = payload.as_object_mut() {
+                                    for key in [
+                                        "detail",
+                                        "result",
+                                        "error",
+                                        "exit_code",
+                                        "duration_ms",
+                                        "started_at",
+                                    ] {
+                                        let value = &cmd[key];
+                                        if !value.is_null() {
+                                            obj.insert(key.to_string(), value.clone());
+                                        }
+                                    }
+                                }
+                                match ipc_handle.emit("mcp-gui-command", payload) {
+                                    Ok(_) => { let _ = writeln!(reader.get_mut(), "{{\"ok\":true}}"); }
+                                    Err(e) => { let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"emit failed: {}\"}}", e); }
+                                }
+                            }
                             "exec_task_progress" => {
                                 let payload = serde_json::json!({
                                     "action": "exec_task_progress",
@@ -7193,6 +7594,20 @@ fn drain_all_sessions(app_handle: &tauri::AppHandle) {
         };
         sessions.values().map(|s| s.command_tx.clone()).collect()
     };
+    let telnet_senders: Vec<_> = {
+        let Ok(sessions) = state.telnet_sessions.lock() else {
+            return;
+        };
+        sessions.values().map(|s| s.command_tx.clone()).collect()
+    };
+    let serial_senders: Vec<_> = {
+        let Ok(sessions) = state.serial_sessions.lock() else {
+            return;
+        };
+        sessions.values().map(|s| s.command_tx.clone()).collect()
+    };
+    let telnet_count = telnet_senders.len();
+    let serial_count = serial_senders.len();
     let ftp_count = {
         let Ok(mut sessions) = state.ftp_sessions.lock() else {
             return;
@@ -7204,20 +7619,29 @@ fn drain_all_sessions(app_handle: &tauri::AppHandle) {
         sessions.clear();
         count
     };
-    if ssh_senders.is_empty() && local_senders.is_empty() && ftp_count == 0 {
+    if ftp_count == 0
+        && ssh_senders.is_empty()
+        && local_senders.is_empty()
+        && telnet_count == 0
+        && serial_count == 0
+    {
         return;
     }
     eprintln!(
-        "[exit] draining {} SSH + {} local + {} FTP session(s)",
-        ssh_senders.len(),
-        local_senders.len(),
-        ftp_count
+        "[exit] draining {} SSH + {} local + {} FTP + {} Telnet + {} serial session(s)",
+        ssh_senders.len(), local_senders.len(), ftp_count, telnet_count, serial_count
     );
     for tx in &ssh_senders {
         let _ = tx.send(ssh::SessionCommand::Disconnect);
     }
     for tx in &local_senders {
         let _ = tx.send(local::LocalCommand::Disconnect);
+    }
+    for tx in &telnet_senders {
+        let _ = tx.send(crate::telnet::TelnetCommand::Disconnect);
+    }
+    for tx in &serial_senders {
+        let _ = tx.send(crate::serial::SerialCommand::Disconnect);
     }
 }
 

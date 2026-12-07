@@ -6,7 +6,7 @@
      启动隧道时后端为该规则单独拨一条 SSH 连接（不复用终端标签的会话）：
      隧道必须比配置它的那个标签活得更久，共享会话会让关掉标签静默杀死隧道。 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { MyButton, MyIcon, MyInput, MyNumberField, MySelect, confirmDialog, toast, type SelectOption } from "myui";
 import {
   forwardDeleteRule,
@@ -105,7 +105,17 @@ const CONNECTION_OPTIONS = computed<SelectOption[]>(() =>
 const DIRECTION_OPTIONS: SelectOption[] = [
   { label: "本地转发（-L）远端服务映射到本机", value: "local" },
   { label: "远程转发（-R）本机服务暴露给远端", value: "remote" },
+  { label: "动态转发（-D）仅本机 SOCKS5 代理", value: "dynamic" },
 ];
+
+const isDynamic = computed(() => form.value.direction === "dynamic");
+
+watch(
+  () => form.value.direction,
+  (direction) => {
+    if (direction === "dynamic") form.value.bindHost = "127.0.0.1";
+  },
+);
 
 function bindPortError(): string {
   const value = form.value.bindPort;
@@ -131,11 +141,15 @@ async function save(): Promise<void> {
     toast("监听端口需在 1–65535 之间", { type: "error" });
     return;
   }
+  if (f.direction === "dynamic" && !["127.0.0.1", "::1"].includes(f.bindHost.trim())) {
+    toast("动态转发仅允许监听 127.0.0.1 或 ::1", { type: "error" });
+    return;
+  }
   if (f.direction === "remote" && f.bindPort === 0) {
     toast("远程转发必须指定服务器端口", { type: "error" });
     return;
   }
-  if (f.targetPort < 1 || f.targetPort > 65535) {
+  if (f.direction !== "dynamic" && (f.targetPort < 1 || f.targetPort > 65535)) {
     toast("目标端口需在 1–65535 之间", { type: "error" });
     return;
   }
@@ -216,6 +230,10 @@ async function stop(rule: ForwardRule): Promise<void> {
 /** 运行时显示用的实际端口：规则里写的端口为 0（让系统挑）时，隧道起来后
     才知道落在哪 —— 但 TunnelStatus 只带 ruleId 不带端口，所以这里只能显示
     「随机」占位，由 start() 的 toast 告知真实端口。 */
+function directionLabel(direction: ForwardDirection): string {
+  return direction === "local" ? "本地 -L" : direction === "remote" ? "远程 -R" : "动态 -D";
+}
+
 function displayPort(rule: ForwardRule): string {
   if (rule.bindPort === 0 && rule.tunnel) return "随机";
   return String(rule.bindPort);
@@ -233,7 +251,7 @@ function displayPort(rule: ForwardRule): string {
     </div>
 
     <p class="block-hint">
-      通过 SSH 隧道把远端服务映射到本机（本地转发），或把本机服务暴露给远端（远程转发）。规则保存在本地数据库中，凭据仍由对应连接保管。
+      通过 SSH 隧道把远端服务映射到本机（本地转发），把本机服务暴露给远端（远程转发），或提供仅本机可用的 SOCKS5 代理（动态转发）。规则保存在本地数据库中，凭据仍由对应连接保管。
       隧道启动时后端会为该规则单独建立一条 SSH 连接，因此关闭配置它的终端标签不会影响隧道。应用重启后规则保持停止状态——需要时手动启动，避免每次开机都静默开放端口。
     </p>
 
@@ -260,10 +278,10 @@ function displayPort(rule: ForwardRule): string {
             </div>
           </td>
           <td>
-            <span class="dir-tag" :class="r.direction">{{ r.direction === "local" ? "本地 -L" : "远程 -R" }}</span>
+            <span class="dir-tag" :class="r.direction">{{ directionLabel(r.direction) }}</span>
           </td>
           <td class="mono">{{ r.bindHost }}:{{ displayPort(r) }}</td>
-          <td class="mono">{{ r.targetHost }}:{{ r.targetPort }}</td>
+          <td class="mono">{{ r.direction === "dynamic" ? "由 SOCKS5 客户端指定" : `${r.targetHost}:${r.targetPort}` }}</td>
           <td>
             <span v-if="r.tunnel" class="state-tag" :class="r.tunnel.state" :role="r.tunnel.state === 'error' ? 'alert' : undefined">
               {{ r.tunnel.state === "error" ? "错误" : "运行中" }}
@@ -327,7 +345,11 @@ function displayPort(rule: ForwardRule): string {
         </label>
         <label class="field">
           <span class="field-label">监听地址</span>
-          <MyInput v-model="form.bindHost" placeholder="127.0.0.1" />
+          <MyInput
+            v-model="form.bindHost"
+            :disabled="isDynamic"
+            placeholder="127.0.0.1"
+          />
         </label>
         <label class="field">
           <span class="field-label">监听端口</span>
@@ -341,11 +363,11 @@ function displayPort(rule: ForwardRule): string {
             @update:model-value="form.bindPort = $event ?? 0"
           />
         </label>
-        <label class="field">
+        <label v-if="!isDynamic" class="field">
           <span class="field-label">目标主机</span>
           <MyInput v-model="form.targetHost" placeholder="127.0.0.1" />
         </label>
-        <label class="field">
+        <label v-if="!isDynamic" class="field">
           <span class="field-label">目标端口</span>
           <MyNumberField
             :model-value="form.targetPort"
@@ -359,7 +381,8 @@ function displayPort(rule: ForwardRule): string {
         </label>
       </div>
       <div class="form-hint">
-        本地转发：连上 <b>{{ form.bindHost }}:{{ form.bindPort }}</b> 即等于访问远端的
+        动态转发：仅在 <b>{{ form.bindHost }}:{{ form.bindPort }}</b> 提供无认证 SOCKS5 代理，目标由客户端指定，仅供本机使用。
+      本地转发：连上 <b>{{ form.bindHost }}:{{ form.bindPort }}</b> 即等于访问远端的
         <b>{{ form.targetHost }}:{{ form.targetPort }}</b>（目标地址相对 SSH 服务器解析）。
         远程转发：SSH 服务器监听 <b>{{ form.bindHost }}:{{ form.bindPort }}</b>，把连接转回本机的
         <b>{{ form.targetHost }}:{{ form.targetPort }}</b>（需服务器开启 AllowTcpForwarding）。
@@ -454,6 +477,11 @@ function displayPort(rule: ForwardRule): string {
 .dir-tag.remote {
   background: var(--success-muted);
   color: var(--success);
+}
+
+.dir-tag.dynamic {
+  background: var(--warning-muted);
+  color: var(--warning);
 }
 
 .state-tag {

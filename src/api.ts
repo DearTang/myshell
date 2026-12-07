@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // ============ Types ============
 
-export type ConnType = "ssh" | "sftp" | "ftp" | "local";
+export type ConnType = "ssh" | "sftp" | "ftp" | "local" | "telnet" | "serial";
 
 export type FtpTls = "none" | "implicit" | "explicit";
 
@@ -17,6 +17,17 @@ export interface ConnectionConfig {
   username: string;
   auth_method: string;
   password?: string;
+  /** Private-key passphrase. Backend stores it encrypted in the OS keyring. */
+  key_passphrase?: string;
+  /** Authenticate with the local SSH agent instead of an imported key. */
+  use_agent?: boolean;
+  /** ProxyJump target: another saved connection's id. */
+  jump_connection_id?: string;
+  serial_baud_rate?: number;
+  serial_data_bits?: number;
+  serial_parity?: string;
+  serial_stop_bits?: number;
+  serial_flow_control?: string;
   /** Private key PEM content. **The backend never returns this** — the Rust
    * type marks it `skip_serializing`, so `getConnections` yields
    * `has_private_key` instead and the renderer never holds a key. Send one
@@ -439,7 +450,7 @@ export async function deleteQuickCommand(id: number): Promise<void> {
 // this API works with the vault still locked. Credentials never live here —
 // each rule references a connection whose password/key stay in the keyring.
 
-export type ForwardDirection = "local" | "remote";
+export type ForwardDirection = "local" | "remote" | "dynamic";
 
 /** Live tunnel snapshot; absent while the rule is stopped. */
 export interface TunnelStatus {
@@ -596,6 +607,34 @@ export async function localDisconnect(sessionId: string): Promise<void> {
   await invoke("local_disconnect", { sessionId });
 }
 
+// Telnet / serial share the SSH terminal event/ready contract, but have their
+// own transport commands. Keep them explicit so non-SSH tabs never fall back
+// to ssh_* by accident.
+export async function telnetConnect(config: ConnectionConfig, cols = 80, rows = 24): Promise<string> {
+  return await invoke("telnet_connect", { config, cols, rows });
+}
+export async function telnetSend(sessionId: string, data: string): Promise<void> {
+  await invoke("telnet_send", { sessionId, data });
+}
+export async function telnetResize(sessionId: string, cols: number, rows: number): Promise<void> {
+  await invoke("telnet_resize", { sessionId, cols, rows });
+}
+export async function telnetDisconnect(sessionId: string): Promise<void> {
+  await invoke("telnet_disconnect", { sessionId });
+}
+export async function serialConnect(config: ConnectionConfig, cols = 80, rows = 24): Promise<string> {
+  return await invoke("serial_connect", { config, cols, rows });
+}
+export async function serialSend(sessionId: string, data: string): Promise<void> {
+  await invoke("serial_send", { sessionId, data });
+}
+export async function serialResize(sessionId: string, cols: number, rows: number): Promise<void> {
+  await invoke("serial_resize", { sessionId, cols, rows });
+}
+export async function serialDisconnect(sessionId: string): Promise<void> {
+  await invoke("serial_disconnect", { sessionId });
+}
+
 // ============ Connection Test ============
 
 /**
@@ -680,15 +719,28 @@ export interface SftpTransferDonePayload {
   errors: string[];
   /** 本次上传在远端新建的目录数（文件夹拖拽上传）；其它传输恒为 0。 */
   createdDirs: number;
+  resumedFiles?: number;
+  resumeFallbacks?: number;
 }
 
 export async function sftpUpload(
   sessionId: string,
   localPaths: string[],
   remoteDestDir: string,
-  requestId: string
+  requestId: string,
+  resume?: boolean,
+  resumeFallback?: string,
+  speedLimitKbps?: number,
 ): Promise<void> {
-  await invoke("sftp_upload", { sessionId, localPaths, remoteDestDir, requestId });
+  await invoke("sftp_upload", {
+    sessionId,
+    localPaths,
+    remoteDestDir,
+    requestId,
+    resume: resume ?? false,
+    resumeFallback: resumeFallback ?? "restart",
+    speedLimitKbps: speedLimitKbps ?? 0,
+  });
 }
 
 /**
@@ -701,7 +753,10 @@ export async function sftpDownload(
   remotePaths: string[],
   localDestDir: string,
   requestId: string,
-  concurrency?: number
+  concurrency?: number,
+  resume?: boolean,
+  resumeFallback?: string,
+  speedLimitKbps?: number,
 ): Promise<void> {
   await invoke("sftp_download", {
     sessionId,
@@ -709,6 +764,9 @@ export async function sftpDownload(
     localDestDir,
     requestId,
     concurrency: concurrency ?? 3,
+    resume: resume ?? false,
+    resumeFallback: resumeFallback ?? "restart",
+    speedLimitKbps: speedLimitKbps ?? 0,
   });
 }
 
@@ -1577,42 +1635,89 @@ export async function openExternalUrl(url: string): Promise<void> {
   await invoke("open_external_url", { url });
 }
 
-/** Payload of the `update_download_progress` event from `downloadUpdate`. */
+/** Payload retained for API compatibility; the updater no longer downloads installers. */
 export interface DownloadProgress {
   downloaded: number;
   total: number;
 }
 
-/**
- * Download the installer `.exe` to the OS temp dir, streaming progress via the
- * `update_download_progress` event. Resolves with the temp file path; pass it
- * to `installUpdate`. Rejects on network/HTTP/write failure (caller falls
- * back to a browser download).
- */
-export async function downloadUpdate(url: string): Promise<string> {
-  return await invoke("download_update", { url });
-}
+// ============ Command audit ============
 
-/**
- * Subscribe to download-progress events. `total` is 0 when the server didn't
- * report Content-Length (indeterminate). Returns an unlisten fn.
- */
-export function onUpdateDownloadProgress(
-  handler: (p: DownloadProgress) => void
-): Promise<UnlistenFn> {
-  return listen<DownloadProgress>("update_download_progress", (event) => {
-    handler(event.payload);
-  });
+export type AuditSource = "manual" | "mcp" | "cli";
+export interface AuditSettings { enabled: boolean; retentionDays: number }
+export interface AuditEntry {
+  id: number;
+  createdAt: number;
+  connectionId: string;
+  connectionName: string;
+  source: AuditSource;
+  command: string;
+  exitCode: number | null;
+  result: string;
 }
+export interface AuditFilter {
+  connectionId?: string;
+  source?: string;
+  from?: number;
+  to?: number;
+  limit: number;
+  offset: number;
+}
+export interface AuditPage { items: AuditEntry[]; total: number }
+export interface AuditStats {
+  total: number;
+  successful: number;
+  failed: number;
+  unknown: number;
+  bySource: Array<{ source: AuditSource; count: number }>;
+  earliest: number | null;
+  latest: number | null;
+}
+export const getAuditSettings = () => invoke<AuditSettings>("audit_get_settings");
+export const saveAuditSettings = (settings: AuditSettings) => invoke<AuditSettings>("audit_save_settings", { settings });
+export const listAuditEntries = (filter: AuditFilter) => invoke<AuditPage>("audit_list_entries", { filter });
+export const getAuditStats = () => invoke<AuditStats>("audit_get_stats");
+export const cleanupAuditEntries = () => invoke<number>("audit_cleanup_expired");
+export const exportAuditEntries = (filter: AuditFilter, path: string, plaintext: boolean) =>
+  invoke<number>("audit_export_entries", { filter, path, plaintext });
+export const auditRecordCommand = (entry: {
+  createdAt: number;
+  connectionId: string;
+  connectionName: string;
+  source: AuditSource;
+  command: string;
+  exitCode: number | null;
+  result: string;
+}) => invoke<number>("audit_record_command", { entry });
 
-/**
- * Launch the downloaded installer (NSIS) and exit the app so it can replace
- * the binaries. The installer triggers a UAC prompt. This call does not
- * return normally — the app exits during it.
- */
-export async function installUpdate(path: string): Promise<void> {
-  await invoke("install_update", { path });
+export interface PlannedKnownHost {
+  entry: {
+    host: string;
+    port: number;
+    keyType: string;
+    publicKey: string;
+    fingerprint: string;
+    lineNumber: number;
+  };
+  status: "imported" | "duplicate" | "conflict";
 }
+export interface KnownHostsPreview {
+  items: PlannedKnownHost[];
+  errors: Array<{ lineNumber: number; reason: string }>;
+}
+export interface KnownHostImportResult { imported: number; duplicates: number; conflicts: number }
+export interface KnownHostExportRecord {
+  host: string;
+  port: number;
+  keyType: string;
+  publicKey: string;
+  fingerprint: string;
+  firstSeen: string;
+}
+export const planKnownHostsImport = (path: string) => invoke<KnownHostsPreview>("plan_known_hosts_import", { path });
+export const applyKnownHostsImport = (lineNumbers: number[]) => invoke<KnownHostImportResult>("apply_known_hosts_import", { lineNumbers });
+export const listKnownHostsForExport = () => invoke<KnownHostExportRecord[]>("list_known_hosts_for_export");
+export const exportKnownHosts = (records: KnownHostExportRecord[], path: string) => invoke<number>("export_known_hosts", { records, path });
 
 // ============ Renderer / GPU acceleration ============
 //
@@ -1770,6 +1875,15 @@ export async function mcpExecResult(requestId: string, result: Record<string, un
   await invoke("mcp_exec_result", { requestId, result });
 }
 
+/**
+ * Bring the main window to the foreground. Reserved for HUMAN CONFIRMATION
+ * dialogs: ordinary MCP execution must never steal focus, and a confirmation
+ * the user cannot see blocks the AI until its denial timeout.
+ */
+export async function focusMainWindow(): Promise<void> {
+  await invoke("focus_main_window");
+}
+
 /** Forward a GUI-owned MCP task's output/state to the Rust task store. */
 export async function mcpTaskUpdate(event: Record<string, unknown>): Promise<void> {
   await invoke("mcp_task_update", { event });
@@ -1792,6 +1906,19 @@ export async function mcpTaskCancel(taskId: string): Promise<boolean> {
  */
 export async function mcpConfirmResult(requestId: string, decision: string): Promise<void> {
   await invoke("mcp_confirm_result", { requestId, decision });
+}
+
+export async function mcpCheckSessionAllowed(connectionId: string, clientInstanceId: string): Promise<boolean> {
+  return await invoke<boolean>("mcp_check_session_allowed", { connectionId, clientInstanceId });
+}
+
+/** Mirror/revoke the authoritative GUI-side MCP grant for one connection. */
+export async function mcpSetSessionAllowed(
+  connectionId: string,
+  clientInstanceId: string,
+  granted: boolean,
+): Promise<void> {
+  await invoke("mcp_set_session_allowed", { connectionId, clientInstanceId, granted });
 }
 
 // ============ Frontend log forwarding ============

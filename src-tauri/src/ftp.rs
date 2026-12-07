@@ -489,6 +489,8 @@ async fn upload_impl(
             errors,
             // FTP 上传是 files-only（没有目录展开）。
             created_dirs: 0,
+            resumed_files: 0,
+            resume_fallbacks: 0,
         },
     );
     Ok(())
@@ -634,6 +636,8 @@ async fn download_impl(
             request_id: request_id.to_string(),
             errors,
             created_dirs: 0,
+            resumed_files: 0,
+            resume_fallbacks: 0,
         },
     );
     Ok(())

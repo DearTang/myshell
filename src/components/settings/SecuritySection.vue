@@ -1,6 +1,7 @@
 <!-- 安全 — 管理员权限 / 自动锁定 / 隐私 / 修改登录密码（旧 security 分区） -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import KnownHostsSection from "./KnownHostsSection.vue";
 import { MyButton, MyIcon, MyInput, MySelect, MyToggle, confirmDialog, type SelectOption } from "myui";
 import {
   changeMasterPassword,
@@ -173,6 +174,9 @@ async function handleChangePassword(): Promise<void> {
       重启将关闭当前所有终端会话；Windows 会弹出 UAC 确认，点击「是」后以管理员启动新实例。
     </p>
   </section>
+
+  <!-- OpenSSH 主机密钥互通 -->
+  <KnownHostsSection />
 
   <!-- 自动锁定 -->
   <section class="settings-block">

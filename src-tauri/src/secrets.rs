@@ -13,6 +13,10 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "myshell";
 
+fn passphrase_account(id: &str) -> String {
+    format!("{}.myshell.key-passphrase", id)
+}
+
 /// Persist an encrypted password for the given connection id. Overwrites
 /// any existing value. Empty passwords are treated as "delete if present".
 pub fn set_password(id: &str, password: &str, key: &[u8; 32]) -> Result<(), String> {
@@ -105,5 +109,39 @@ pub fn delete_proxy_password(id: &str) -> Result<(), String> {
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("keyring delete proxy: {}", e)),
+    }
+}
+
+// ============ Private-key passphrase ============
+
+pub fn set_key_passphrase(id: &str, passphrase: &str, key: &[u8; 32]) -> Result<(), String> {
+    if passphrase.is_empty() {
+        return delete_key_passphrase(id);
+    }
+    let blob = crypto::encrypt_with_key(key, passphrase.as_bytes())?;
+    Entry::new(SERVICE, &passphrase_account(id))
+        .map_err(|e| format!("keyring entry: {}", e))?
+        .set_password(&blob)
+        .map_err(|e| format!("keyring set key passphrase: {}", e))
+}
+
+pub fn get_key_passphrase(id: &str, key: &[u8; 32]) -> Result<Option<Zeroizing<String>>, String> {
+    let entry = Entry::new(SERVICE, &passphrase_account(id)).map_err(|e| format!("keyring entry: {}", e))?;
+    match entry.get_password() {
+        Ok(blob) => {
+            let pt = crypto::decrypt_with_key(key, &blob)?;
+            let text = std::str::from_utf8(&pt).map_err(|e| format!("key passphrase utf8: {}", e))?;
+            Ok(Some(Zeroizing::new(text.to_string())))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("keyring get key passphrase: {}", e)),
+    }
+}
+
+pub fn delete_key_passphrase(id: &str) -> Result<(), String> {
+    let entry = Entry::new(SERVICE, &passphrase_account(id)).map_err(|e| format!("keyring entry: {}", e))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("keyring delete key passphrase: {}", e)),
     }
 }

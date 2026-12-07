@@ -1,0 +1,6 @@
+[advisories]
+# RUSTSEC-2023-0071: the `rsa` crate has a timing side-channel in private-key
+# operations and no fixed release as of 2026. MyShell is a client: RSA private
+# key operations are limited to imported user keys, and server authentication
+# mostly uses public-key operations. Accepted risk, tracked in AGENTS.md.
+ignore = ["RUSTSEC-2023-0071"]

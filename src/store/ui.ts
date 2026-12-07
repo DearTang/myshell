@@ -3,6 +3,7 @@
 // 与 localStorage key（用户无感升级）。
 import { reactive } from "vue";
 import { normalizeThemeMode, resolveThemeDark, type ThemeMode } from "@/utils/theme";
+import type { McpActivityEntry } from "@/composables/mcpActivity";
 
 export type ThemeChoice = ThemeMode;
 
@@ -38,10 +39,24 @@ interface UiState {
   mcpConfirm: {
     command: string;
     connectionName: string;
+    scope: string;
+    clientInstanceId?: string;
     reasons: string[];
   } | null;
-  /** 本轮会话已授权自动放行高危命令（MCP 确认框「本轮会话均允许」的结果反馈） */
-  mcpSessionAllowed: boolean;
+  /** 会话授权按 MCP 客户端实例与连接 ID 隔离，空闲 30 分钟失效。 */
+  mcpSessionAllowedScopes: Record<string, number>;
+  /** MCP 最近一次活动，仅作状态提示（标签角标）。 */
+  mcpActivity: {
+    operationId: string;
+    connectionId: string;
+    connectionName: string;
+    tool: string;
+    channel: string;
+    status: "running" | "succeeded" | "failed";
+  } | null;
+  /** MCP 调用历史（最近 200 条，仅内存）：覆盖 gui / pipe / ssh_run 等全部
+   *  通道，面板按 MCP 服务器进程分组。不持久化、不写日志。 */
+  mcpActivityLog: McpActivityEntry[];
   /** 界面字号基准（px，12-18）。写进 html 内联样式 --fs-scale = uiFontPx / 14。
    *  之所以存 px 而非倍率：滑杆刻度是 px，存倍率每次进出要来回换算，
    *  而 px 是用户真正想控制的东西。 */
@@ -135,7 +150,9 @@ export const ui = reactive<UiState>({
   statsPrompt: null,
   mwOverflowPrompt: null,
   mcpConfirm: null,
-  mcpSessionAllowed: false,
+  mcpSessionAllowedScopes: {},
+  mcpActivity: null,
+  mcpActivityLog: [],
   uiFontPx: 14,
   motionEnabled: true,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
@@ -209,24 +226,54 @@ export function showMcpConfirm(
   command: string,
   connectionName: string,
   reasons: string[],
+  scope = connectionName,
+  clientInstanceId = "",
 ): Promise<McpConfirmDecision> {
   return new Promise((resolve) => {
     mcpConfirmResolver = resolve;
-    ui.mcpConfirm = { command, connectionName, reasons };
+    ui.mcpConfirm = { command, connectionName, reasons, scope, clientInstanceId };
   });
 }
 
 export function resolveMcpConfirm(decision: McpConfirmDecision): void {
+  const scope = ui.mcpConfirm?.scope;
   ui.mcpConfirm = null;
-  if (decision === "session") ui.mcpSessionAllowed = true;
+  if (decision === "session" && scope) setMcpSessionAllowed(scope, true);
   mcpConfirmResolver?.(decision);
   mcpConfirmResolver = null;
 }
 
-/** 会话授权在 MCP 服务器进程内生效，此标志仅用于 GUI 侧的状态展示与
- *  「本轮会话均允许」后的再次确认抑制（MCP 自己也会跳过确认请求）。 */
-export function setMcpSessionAllowed(v: boolean): void {
-  ui.mcpSessionAllowed = v;
+export const MCP_SESSION_GRANT_TTL_MS = 30 * 60 * 1000;
+
+/** 会话授权在 MCP 服务器进程内生效；GUI 保留实例与连接范围用于展示和即时撤销。 */
+export function setMcpSessionAllowed(scope: string, granted: boolean): void {
+  if (granted) {
+    ui.mcpSessionAllowedScopes[scope] = Date.now() + MCP_SESSION_GRANT_TTL_MS;
+  } else {
+    delete ui.mcpSessionAllowedScopes[scope];
+  }
+}
+
+export function mcpSessionAllowed(scope: string): boolean {
+  const deadline = ui.mcpSessionAllowedScopes[scope] ?? 0;
+  if (deadline > Date.now()) return true;
+  delete ui.mcpSessionAllowedScopes[scope];
+  return false;
+}
+
+export function revokeMcpSessionAllowed(scope?: string): void {
+  if (scope) delete ui.mcpSessionAllowedScopes[scope];
+  else ui.mcpSessionAllowedScopes = {};
+}
+
+let grantExpiryTimer: number | null = null;
+if (typeof window !== "undefined") {
+  grantExpiryTimer = window.setInterval(() => {
+    const now = Date.now();
+    for (const [scope, deadline] of Object.entries(ui.mcpSessionAllowedScopes)) {
+      if (deadline <= now) delete ui.mcpSessionAllowedScopes[scope];
+    }
+  }, 15_000);
 }
 
 export function setThemeChoice(choice: ThemeChoice): void {

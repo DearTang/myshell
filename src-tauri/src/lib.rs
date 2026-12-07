@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 // ============ Modules ============
 
 pub mod ai;
+pub mod audit;
+pub mod known_hosts;
 pub mod backup;
 pub mod command_rules;
 pub mod crypto;
@@ -32,6 +34,8 @@ pub mod redact;
 pub mod secrets;
 pub mod sftp;
 pub mod ssh;
+pub mod serial;
+pub mod telnet;
 pub mod vault;
 pub mod wallpaper;
 pub mod zmodem_rx;
@@ -71,9 +75,35 @@ pub struct ConnectionConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub auth_method: String, // "password" or "key"
+    pub auth_method: String, // "password" | "key" | "keyboard-interactive"
+    /// Private-key passphrase, stored only in the OS keyring.
+    #[serde(default, skip_serializing)]
+    pub key_passphrase: Option<String>,
+    /// Use the local SSH agent instead of an imported private key.
+    #[serde(default)]
+    pub use_agent: bool,
+    /// Existing connection id used as a ProxyJump hop.
+    #[serde(default)]
+    pub jump_connection_id: Option<String>,
+    /// Transient resolved ProxyJump hop. The MCP process has no DEK, so it
+    /// obtains this from the GUI secret boundary instead of the local DB.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub jump_config: Option<Box<ConnectionConfig>>,
+    /// Serial port baud rate (conn_type == "serial").
+    #[serde(default)]
+    pub serial_baud_rate: Option<u32>,
+    #[serde(default)]
+    pub serial_data_bits: Option<u8>,
+    #[serde(default)]
+    pub serial_parity: Option<String>,
+    #[serde(default)]
+    pub serial_stop_bits: Option<u8>,
+    #[serde(default)]
+    pub serial_flow_control: Option<String>,
     /// Transient — used to shuttle the password from frontend to keyring on
-    /// save, and from keyring to ssh connect. Never persisted to SQLite.
+    /// save, and from keyring to ssh connect. Never persisted to SQLite or
+    /// serialized back to the frontend.
+    #[serde(default, skip_serializing)]
     pub password: Option<String>,
     /// Private key PEM content. Encrypted at rest in `private_key_pem_enc` and
     /// loaded from there at connect time via `db::get_private_key_pem`.
@@ -130,7 +160,7 @@ pub struct ConnectionConfig {
     pub proxy_username: Option<String>,
     /// Proxy auth password (transient). Resolved from keyring at connect
     /// time, written to keyring at save time. Same scheme as `password`.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub proxy_password: Option<String>,
     /// Local terminal only (`conn_type == "local"`): shell executable to
     /// spawn, e.g. `pwsh.exe`, `powershell.exe`, `cmd.exe`, `wsl.exe`, or an
@@ -283,6 +313,11 @@ pub struct AppState {
     /// 按 session_id 缓存：服务端不会在会话中途装/卸软件，重连换 session
     /// 自然失效，所以不做 TTL。`None` = 尚未探测（或探测未跑完）。
     pub upload_caps: Arc<Mutex<HashMap<String, ssh::UploadCapabilities>>>,
+    pub telnet_sessions:
+        Arc<Mutex<std::collections::HashMap<String, telnet::TelnetSession>>>,
+    pub serial_sessions:
+        Arc<Mutex<std::collections::HashMap<String, serial::SerialSession>>>,
+    pub audit: Option<audit::AuditStore>,
 }
 
 /// Track open file handles for streaming ZMODEM file IO. Each transfer is
@@ -321,6 +356,47 @@ pub fn require_dek(state: &AppState) -> Result<Zeroizing<[u8; 32]>, String> {
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or_else(|| "Vault 未解锁".to_string())
+}
+
+#[cfg(test)]
+mod auth_config_tests {
+    use super::*;
+
+    #[test]
+    fn old_connection_json_gets_safe_auth_defaults() {
+        let c: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "c1", "name": "old", "host": "h", "port": 22, "username": "u",
+            "auth_method": "password", "created_at": "now"
+        })).unwrap();
+        assert_eq!(c.auth_method, "password");
+        assert!(!c.use_agent);
+        assert!(c.jump_connection_id.is_none());
+        assert!(c.key_passphrase.is_none());
+        assert!(c.serial_baud_rate.is_none());
+        assert!(c.serial_data_bits.is_none());
+        assert!(c.serial_parity.is_none());
+        assert!(c.serial_stop_bits.is_none());
+        assert!(c.serial_flow_control.is_none());
+    }
+
+    #[test]
+    fn transient_secrets_never_serialize_to_frontend() {
+        let c: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "c1", "name": "n", "host": "h", "port": 22, "username": "u",
+            "auth_method": "key", "created_at": "now",
+            "password": "pw-secret", "key_passphrase": "pass-secret",
+            "proxy_password": "proxy-secret",
+            "private_key_pem": "-----BEGIN PRIVATE KEY-----secret"
+        })).unwrap();
+        let value = serde_json::to_value(&c).unwrap();
+        let text = value.to_string();
+        assert!(!text.contains("pw-secret"));
+        assert!(!text.contains("pass-secret"));
+        assert!(!text.contains("proxy-secret"));
+        assert!(!text.contains("BEGIN PRIVATE KEY"));
+        assert_eq!(value.get("use_agent"), Some(&serde_json::Value::Bool(false)));
+        assert!(value.get("jump_connection_id").is_some());
+    }
 }
 
 #[cfg(test)]
@@ -373,6 +449,9 @@ mod tests {
             transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
             port_forwards: Arc::new(forward::ForwardManager::new()),
             upload_caps: Arc::new(Mutex::new(HashMap::new())),
+            telnet_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            serial_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            audit: Some(audit::AuditStore::open(&audit::db_path()).expect("audit db")),
         };
         let err = require_dek(&state).expect_err("locked vault must not yield a key");
         assert_eq!(err, "Vault 未解锁");

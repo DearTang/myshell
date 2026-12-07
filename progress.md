@@ -11370,3 +11370,85 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 下一步最小可验证动作？ | `ssh_exec` 一条 `sleep 90`（timeout 5）→ `delivered:true` / `timed_out:true` → 立刻再发 `ssh_exec("echo x", timeout 5)` 应得 `error_kind: busy` 并带剩余秒数 → `ssh_cancel(task_id)` 后同一条命令应成功，且 `ssh_status` 的 stdout 无 `$` 提示符。 |
 | 目标是什么？ | 调用方永远知道命令发没发、跑没跑完、该查还是该取消；危险命令不能靠拼命令名绕过确认。 |
 
+
+---
+
+## 阶段 278：MCP 调用的全通道可见性与进程隔离
+
+**需求**：真实 MCP 客户端实测中，界面终端只显示最初几条命令，后续调用完全看不到。用户进一步要求：GUI 输出按 MCP 进程区分、不得写入同一个用户会话；MCP 执行不得抢占前台，只有强制人工确认时才置前弹窗。
+
+**根因**：
+- 终端只承载 `ssh_exec` 的 `gui` 通道。日志（`mcp-20794.log`）显示模型在 11:13:50 后显式改传 `exec_channel:"pipe"`，并大量使用 `ssh_run` / `ssh_read_text`；这些按设计不写终端。11:16:35 默认 `gui` 的 `id && hostname` 正是截图中最后可见的命令。
+- GUI 侧 `ui.mcpActivity` 只保存最后一条、只在 `running` 时显示标签角标，没有历史，也不接收命令与结果；`main.rs` 转发 `mcp_activity` 时只拷贝旧字段。
+- `useMcpBridge` 在旧版 MCP 无 `client_pid` 时会回落到「任一同连接终端标签」，可能把 AI 输出写进用户手工会话；`connect()` 新建标签无条件设为活动标签。
+
+**改动**：
+- **活动记录协议**：`send_gui_activity` 增加 `client_pid`、`detail`（`describe_args` 解 base64 + `redact_command` 脱敏，截断）、`result`（stdout 前 500 字符或错误文本，剥 ANSI）、`exit_code`、`duration_ms`、`started_at`；只走本机 IPC，不落盘、不写日志，`ssh_read_text` 等文件类工具不携带文件内容。
+- **前端记录**：`ui.mcpActivityLog`（最近 200 条、仅内存）；`upsertMcpActivity` 按 `operation_id` 合并 running→完成；`main.rs` 转发全部新字段且不把缺失字段写成 null。
+- **AI 活动面板**：命令栏新增「AI 活动」按钮（运行中计数徽标）；面板按 MCP 服务器进程分组，展示时间 / 工具 / 连接 / 通道（终端可见 / 后台执行 / 降级后台）/ 输入摘要，展开看结果、错误、退出码与耗时。`headless_fallback` 完成时额外 toast「这条 MCP 命令未出现在终端」。
+- **进程隔离**：删除「无 client_pid 时复用任一同连接标签」的兼容分支；MCP 只复用自己注册的标签，否则新建，并加 ` · AI` 后缀，避免与用户手工会话混淆。
+- **不抢前台**：新建 MCP 标签后恢复用户原来的 `activeTabId`，仅当用户原本没有活动标签时才让 AI 标签占位；截图路径同样处理。`focusTabIfIdle` 仅保留该空活动态语义。
+- **确认时才置前**：新增 `focus_main_window` Tauri 命令；高危命令确认与不可逆文件确认弹出前聚焦窗口并切到对应标签（`mcp_confirm` 路径在 Rust 侧已置前，前端补齐标签切换）。其余 exec / ssh_run / 后台更新一律不聚焦。
+- **工具描述**：`ssh_exec` 的 `exec_channel` 说明与 `GUIDE_EXECUTION` 明确「命令长/复杂不是切 pipe 的理由，gui 通道支持管道、重定向、heredoc 与多行」。
+
+**验证**：`npm run test:ts` 通过；`npx vitest run src/composables/mcpActivity.test.ts src/components/McpActivityPanel.test.ts` 2 文件 7 用例通过。`cargo check --bin myshell-mcp` 仍失败于工作区既有的 4 个 `Send` 推断错误（`zmodem_*` / `ssh_exec_many` 区域，未在本阶段改动，且 diff 显示这些函数正被其他未提交工作修改）；本阶段新增的 `activity_previews_are_redacted_truncated_and_ansi_free` 因此未能执行。**未做**：装包后真实客户端端到端视觉确认。
+
+**取舍**：
+- 命令预览复用 `redact_command` 的 200 字符上限，而非另开一条 500 字符管线：安全边界只有一处，预览够判断「AI 在做什么」。
+- 面板不展示 `ssh_read_text` 的文件内容，只展示路径与参数：避免密钥文件正文铺在屏幕上。
+- 活动记录不持久化；需要事后追溯时仍用「命令审计」。
+- 旧版 MCP（无 `client_pid`）无法区分进程，统一落到 `:0` 组与首个 AI 标签；新版二进制不受影响。
+
+**五问重启检查（阶段 278）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 给 MCP 全通道调用加了 GUI 可见记录与面板；MCP 输出按进程独占标签、不抢前台；确认弹窗才置前。 |
+| 我想去哪里？ | 装包后用真实客户端跑一段混合 `gui` / `pipe` / `ssh_run` 调用，确认面板与终端标签的对应关系符合预期。 |
+| 我要去哪里？ | 若面板没有新记录，先看 `main.rs` 的 `mcp_activity` 转发是否保留了新字段；若终端仍出现用户标签被写入，检查 `mcpProcessTabs` 是否残留旧注册项。 |
+| 什么可能导致偏离？ | ① 活动记录只存在前端内存，GUI 重启即清空；② 旧版 MCP 的 `:0` 共享标签；③ 命令预览经过 200 字符截断，长命令只能看开头。 |
+| 下一步最小可验证动作？ | 在 GUI 中执行一条 `ssh_exec`（`exec_channel:"pipe"`）与一条 `ssh_exec`（默认 gui），面板应出现两条记录且通道分别标为「后台执行」「终端可见」；前者不出现在任何终端标签。 |
+| 目标是什么？ | 用户无需知道 MCP 通道的存在，也能看到 AI 每次调用了什么、结果如何；AI 的输出不污染用户的会话。 |
+
+---
+
+## 阶段 279：审计整改与连接能力补齐
+
+**需求**：按审计计划修复更新链路、MCP 授权边界与界面同步，补齐认证、跳板机、端口转发、传输、审计和体验能力，并把安全审计接入 CI。
+
+**改动**：
+- **更新链路**：自动下载/提权安装保持关闭（`update_strategy: "browser"`），只打开官方发布页；在引入 Tauri updater 签名验证前不再接受任意安装包路径。
+- **MCP 授权边界**：放行绑定「连接 ID + MCP 客户端实例」，默认 30 分钟未使用自动过期；撤销立即生效；GUI 与 MCP 使用同一授权查询，同名连接或其他客户端不能继承。
+- **认证与路由**：增加 keyboard-interactive（2FA/OTP）、SSH agent（Windows Pageant / Unix `SSH_AUTH_SOCK`）、私钥口令；`jump_connection_id` 支持 ProxyJump，拒绝自引用与嵌套跳板。
+- **新会话类型**：Telnet（IAC 协商、NAWS、逐分片状态机）与串口会话；连接对话框、标签与既有终端事件通道统一。
+- **端口转发**：新增 `dynamic` 本地 SOCKS5（无认证、仅回环），与 `-L` / `-R` 共用规则持久化、启停和字节统计。
+- **传输**：SFTP 会话按连接复用并带空闲回收/失效重建；上传下载按远端大小与 mtime 判断续传，本地更长时拒绝追加；传输队列支持暂停、恢复、重试与限速；SFTP 双击文本用内置远端编辑器打开并保存回写。
+- **审计与 known_hosts**：新增 AES-GCM 命令审计（来源、连接、命令、退出码、结果，默认保留 30 天，可关闭与导出）和 OpenSSH known_hosts 导入/导出界面；审计与日志共用一套脱敏规则。
+- **体验**：宏录制/回放、连接多选与批量操作、端口转发界面补齐动态 SOCKS5。
+- **工程**：CI 增加 `pnpm audit`、`cargo audit`（安装步骤与 `RUSTSEC-2023-0071` 明确豁免），并修复原 YAML 顶部的 XML 注释导致工作流无法解析的问题。
+
+**验证**：
+- `cargo check --all-targets` 通过。
+- `cargo test --lib` 225 通过（含 audit、known_hosts、SFTP 续传、SOCKS5、Telnet、认证路由）。
+- `cargo test --bin myshell-mcp` 60 通过。
+- `npm run test:ts` 通过；`vitest run` 20 个文件 122 个用例通过。
+- CI YAML 用 PyYAML 解析通过，前端 11 步、Rust 9 步。
+- 浏览器 + Tauri IPC 测试桩：`exec_in_tab` 的 `uname -a` 真实写入 `ssh_send`，回传 `stdout=Linux prod-web 6.8.0 x86_64 GNU/Linux`、`exit_code=0`、`command_sent=true`；命令历史收到同一条命令；MCP 标签独立创建且用户标签保持活动；xterm 缓冲区确认命令与结果行；AI 活动面板显示进程 `#4242`、`ssh_exec`、终端可见、成功和命令。
+- **未做**：未用安装包连接真实 SSH 服务端跑完整链路；无头 Chromium 的 WebGL 终端画布截图为空白，终端内容仅通过 xterm 缓冲区程序化确认。
+
+**取舍**：
+- 更新自动安装宁可暂时关闭，也不在没有签名验证时执行下载的可执行文件。
+- 授权 TTL 选 30 分钟而非“永久本会话”：足够覆盖一次操作，又限制错误的长期放行。
+- SFTP 续传在元数据不可靠或本地文件更长时一律重下，绝不截断本地文件。
+- 浏览器验收用 IPC 测试桩驱动真实 Vue 组件，不触碰真实保险库或服务器。
+
+**五问重启检查（阶段 279）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 完成审计整改：更新安装降级为浏览器下载、MCP 授权绑定客户端与连接、补齐认证/跳板机/动态 SOCKS5/审计/known_hosts/续传/宏等能力，并接入 CI 安全审计。 |
+| 我想去哪里？ | 用安装包在真实 SSH 与真实 MCP 客户端上跑一轮连接、执行、取消、传输和授权过期。 |
+| 我要去哪里？ | 若真实客户端看不到 AI 标签，先查 `client_pid` 是否由 MCP 进程传入；若终端无输出，先看 `ssh_ready` 与 xterm 注册表；若续传异常，先核对远端 size/mtime 单位。 |
+| 什么可能导致偏离？ | ① 更新签名未接入，自动安装仍禁用；② SFTP 缓存依赖通道失效检测；③ 浏览器测试桩无法覆盖 Tauri 事件时序与 WebGL 渲染。 |
+| 下一步最小可验证动作？ | 安装本版本后，用 MCP `ssh_exec` 执行 `uname -a`，确认 GUI AI 标签出现命令与结果、用户标签不被切走；再执行 `rm -rf` 拒绝确认，确认 AI 收到硬停止文案。 |
+| 目标是什么？ | 每个高风险边界都可验证，每条 MCP 命令与结果用户都看得见，且 AI 不污染用户会话。 |
