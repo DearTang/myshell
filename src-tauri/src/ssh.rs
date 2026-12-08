@@ -205,8 +205,11 @@ impl client::Handler for SshClient {
     /// overwrite each other's trust anchor.
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Trust is anchored to the key, matching the existing known_hosts
+        // schema; certificates are not persisted or treated as CAs.
+        let server_public_key = server_key.public_key();
         let fingerprint = server_public_key
             .fingerprint(Default::default())
             .to_string();
@@ -319,6 +322,7 @@ impl client::Handler for SshClient {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        _channel: russh::client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         match self.port_forwards.as_ref() {
@@ -3429,6 +3433,70 @@ mod auth_route_tests {
     fn resolve_jump_secrets_would_reject(c: &ConnectionConfig) -> bool {
         // Mirrors the guard in resolve_jump_secrets without needing a vault.
         c.jump_connection_id.is_some()
+    }
+
+    #[tokio::test]
+    async fn host_certificates_are_trusted_by_their_underlying_key() {
+        use russh::keys::PublicKeyOrCertificate;
+        use russh::keys::ssh_key::{certificate::CertType, private::Ed25519Keypair};
+
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE known_hosts (
+                host TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 22,
+                fingerprint TEXT NOT NULL, key_type TEXT NOT NULL,
+                first_seen TEXT NOT NULL, public_key TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (host, port)
+            )",
+        )
+        .unwrap();
+        let mut handler = SshClient {
+            db: Arc::new(Mutex::new(db)),
+            host: "server.example".into(),
+            port: 22,
+            host_key_mismatch: Arc::new(Mutex::new(None)),
+            port_forwards: None,
+        };
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+        let host_key: russh::keys::PrivateKey = Ed25519Keypair::from_seed(&seed).into();
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+        let ca: russh::keys::PrivateKey = Ed25519Keypair::from_seed(&seed).into();
+        let mut builder = russh::keys::ssh_key::certificate::Builder::new(
+            vec![0x42; 16],
+            host_key.public_key().key_data().clone(),
+            0,
+            u64::MAX,
+        )
+        .unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("server.example").unwrap();
+        let cert = builder.sign(&ca).unwrap();
+
+        // The existing plain-key TOFU path still accepts a first connection.
+        assert!(client::Handler::check_server_key(
+            &mut handler,
+            &PublicKeyOrCertificate::from(host_key.public_key().clone()),
+        )
+        .await
+        .unwrap());
+        // A certificate wrapping that same key keeps the trust decision stable.
+        assert!(client::Handler::check_server_key(
+            &mut handler,
+            &PublicKeyOrCertificate::Certificate(cert),
+        )
+        .await
+        .unwrap());
+
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+        let changed_key: russh::keys::PrivateKey = Ed25519Keypair::from_seed(&seed).into();
+        assert!(!client::Handler::check_server_key(
+            &mut handler,
+            &PublicKeyOrCertificate::from(changed_key.public_key().clone()),
+        )
+        .await
+        .unwrap());
+        assert!(handler.host_key_mismatch.lock().unwrap().is_some());
     }
 
     #[test]

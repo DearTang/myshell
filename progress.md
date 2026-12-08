@@ -11717,3 +11717,42 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | ① 分屏两个会话同时向同一远端建连，服务器可能限流；② 关闭标签时若 `sshDisconnect` 卡住，两个会话的清理会串行；③ MCP 仍向主 pane 发命令，用户以为在分屏里执行。 |
 | 下一步最小可验证动作？ | 连一台测试机，左右分屏后各跑 `tput cols`，拖分隔条再各跑一次，确认数字随宽度变化。 |
 | 目标是什么？ | 一个标签里同时看两个终端（同机双会话），不用为对照输出多开标签。 |
+
+---
+
+## 阶段 287：CI 依赖安全审计修复
+
+**需求**：提交 `3fbb2b7` 的前端与 Rust CI 都在依赖安全审计步骤失败，类型检查与编译已通过。修复依赖，保持功能不变，并实际验证远端 CI。
+
+**失败证据**：[Actions run 47996735028](https://github.com/DearTang/myshell/actions/runs/47996735028)。前端 `pnpm audit --audit-level=high` 报 21 项（11 high）；Rust `cargo audit --deny warnings` 报 24 项漏洞与 12 条警告。两者都导致后续测试/构建被跳过。
+
+**改动**：
+- **前端**：`markdown-it 14.3.1 → 14.3.3`、`vue-i18n 11.4.10 → 11.4.26`、`vite 6.4.3 → 6.4.6`；Sass 不升级，通过 `pnpm-workspace.yaml` 的精确 override 将 `source-map-js 1.2.1 → 1.3.0`。myui 仍为 v1.50.2，锁定 commit 不变。
+- **Rust**：`russh 0.60.3 → 0.65.4`（覆盖 RUSTSEC-2026-0492/0493/0494/0495）、`rusqlite 0.32.1 → 0.41.1`（内置 SQLite 3.54.1，覆盖 RUSTSEC-2026-0459）、`rustls 0.23.43 → 0.23.48`、`rustls-webpki → 0.103.17`、`webpki-roots → 1.0.12`、`serde_json → 1.0.157`、`url → 2.5.9`、`quinn-proto → 0.11.19`、`quinn-udp → 0.5.16`、`cookie → 0.18.3`、`curve25519-dalek → 5.1.0`、`crypto-bigint/ctutils` 修复版、`tokio → 1.54.1`、`rsa 0.10.0-rc.16 → 0.10.0`。
+- **API 兼容**：`SshClient::check_server_key` 适配 `PublicKeyOrCertificate`，继续按底层密钥与 `(host, port)` 做 TOFU，不把证书当 CA；远程转发回调适配新增的 `ChannelOpenHandle`。数据库业务代码零改动。
+- **审计例外**：删除已修复的 `RUSTSEC-2023-0071`；仅为 Tauri 2 固定 GTK/GLib 0.18 链上的 `RUSTSEC-2024-0429`（项目不调用 `VariantStrIter`）和 9 条官方无修复版本的 INFO Unmaintained 公告登记例外。命令仍是 `cargo audit --deny warnings`，真实漏洞与 yanked 继续硬失败。
+- **文档**：同步 AGENTS.md 中已过时的 RSA 风险说明。
+
+**验证**：
+- 前端：pnpm 10.33.0 与 12.26.0 的 `install --frozen-lockfile` 均通过；`pnpm audit --audit-level=high` 为 0 漏洞；`npm run test:ts` 通过；Vitest 22 文件 / 143 用例通过；myui 导入审计通过；生产构建通过；终端 10 万行基准通过。
+- Rust：`cargo check --lib --bins` 通过；`cargo test --lib` 229 通过；吞吐基准 2 通过（flush 7.6 MiB/s、legacy 1.4 MiB/s）；`cargo test --bin myshell-mcp` 61 通过；`cargo audit --deny warnings` 通过。
+- 新增主机密钥回归测试：普通密钥首次信任、同密钥的证书保持信任、密钥变更拒绝并记录 mismatch，1 用例通过。
+- `git diff --check` 通过。`rustfmt --check src/ssh.rs` 在修改前的 HEAD 版本也失败，属于既有全文件格式差异，未做全仓格式化。
+
+**取舍**：
+- 不修改 CI 的审计严格度，不用 workflow 跳过或降低门槛。
+- `vue-i18n` 固定 11.4.26 而非 11.4.27：后者在任务当天发布，被本机 pnpm 12 的最低发布时间策略拒绝；11.4.26 覆盖全部审计修复且发布时间满足策略。
+- GLib 0.20 不能单独升级：会破坏 Tauri 2 / GTK 0.18 的兼容契约；等待 Tauri 官方迁移。
+- `chrono` 仍被直接代码及 russh-sftp / suppaftp 使用；迁移到 jiff/time 属于独立依赖升级，不在 CI 修复内隐式扩大。
+- 不做真实服务器 SSH/SFTP 联调；API 兼容由编译、229 项库测试和密钥回归测试覆盖。
+
+**五问重启检查（阶段 287）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修复了前后端依赖安全审计，清理全部已知漏洞，并保留无修复版本公告的精确例外。 |
+| 我想去哪里？ | 推送提交并确认新一轮 GitHub Actions 两个任务都成功。 |
+| 我要去哪里？ | 若远端失败，按失败步骤重新读日志；不要重复猜测已通过的本地检查。 |
+| 什么可能导致偏离？ | ① 公告库持续更新会出现新公告；② Tauri 尚未迁移 GTK/GLib；③ 未做真实 SSH/SFTP 联调。 |
+| 下一步最小可验证动作？ | 查看新 Actions run 的 conclusion 和两个 job 的失败步骤（如有）。 |
+| 目标是什么？ | CI 既不放行已知漏洞，也不被无修复版本的维护状态永久阻断。 |

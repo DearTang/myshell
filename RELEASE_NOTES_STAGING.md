@@ -14,4 +14,7 @@
 
 ## 待发布条目
 
+- 🔒 安全 升级前后端依赖，修复前端 11 项 high 漏洞与 Rust 24 项漏洞，包含 russh 0.65.4、SQLite 3.54.1、rustls 与 RSA 常量时间缓解。
+- 🛠️优化 将 source-map-js 安全覆盖迁至 pnpm-workspace.yaml，兼容 pnpm 10/12；Rust 安全审计仅对无修复版本的维护状态和 Tauri 固定 GLib 传递依赖登记逐项例外。
+
 baseline: v2.26.0

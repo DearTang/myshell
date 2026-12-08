@@ -147,7 +147,8 @@
 - **确认门 fail-closed**：GUI 与 CLI 在规则加载/解析失败时一律弹窗或拒绝执行，绝不因一次 IPC/IO 错误放行；规则文件写入改为 tmp+rename 原子替换，杜绝半截 JSON 静默降级为更弱的内置默认
 - **zsh MULTIOS 写重定向**：仅 `>&<数字fd>` 视为 fd 复制；`echo x >&/etc/crontab` 此前判定为安全（zsh 把 `>&file` 解释为 `&>file`），现在会拦截
 - **敏感文件读取确认门**：读取服务器凭证文件（SSH 私钥、`.env`、`/etc/shadow`、云凭证、kubeconfig、shell 历史等）一律弹人工确认——内容会直接进入 AI 对话上下文，等同把凭证交给模型。覆盖 `ssh_exec`（cat/head/grep/base64 等读取动作）与 `ssh_read_text` 两个入口，跨段形态（`for f in .env; do cat $f; done`）也拦。该规则是**不可配置的安全底线**（与命令替换、写重定向同级），不随用户规则文件降级
-- SSH 主机键 TOFU 验证（按 `(host, port)` 隔离，指纹变更自动拒绝）
+- SSH 主机键 TOFU 验证（按 `(host, port)` 隔离，指纹变更自动拒绝；升级后仍按底层密钥校验，SSH 证书不会绕过已有信任记录）
+- **依赖安全门禁**：前端审计 high/critical 清零，Rust 审计保留漏洞与 yanked 硬失败；无修复版本的维护状态公告逐项记录例外，不关闭安全检查
 - 严格 CSP 白名单（关闭 XSS 暴露面）
 - OSC 52 剪贴板劫持防护
 - 命令历史敏感命令过滤（passwd/sudo/密钥参数等不入库）

@@ -1,6 +1,17 @@
 [advisories]
-# RUSTSEC-2023-0071: the `rsa` crate has a timing side-channel in private-key
-# operations and no fixed release as of 2026. MyShell is a client: RSA private
-# key operations are limited to imported user keys, and server authentication
-# mostly uses public-key operations. Accepted risk, tracked in AGENTS.md.
-ignore = ["RUSTSEC-2023-0071"]
+# Tauri 2 / GTK 0.18 的固定传递依赖。MyShell 不调用 VariantStrIter；
+# 单独升级 GLib 会破坏 Tauri 的 GTK 主版本契约，等待 Tauri 迁移。
+ignore = [
+  "RUSTSEC-2024-0429",
+  # 以下公告均为 INFO Unmaintained，官方明确无修复版本；仅豁免维护状态，
+  # 不豁免漏洞。依赖来源与迁移条件见 progress.md 阶段 287。
+  "RUSTSEC-2026-0543", # chrono：直接依赖及 russh-sftp / suppaftp 仍需要
+  "RUSTSEC-2026-0441", # pin-utils：portable-pty -> nix 的固定 Unix 依赖
+  "RUSTSEC-2024-0370", # proc-macro-error：GTK 0.18 编译期宏依赖
+  "RUSTSEC-2017-0008", # serial：portable-pty 内部使用，串口功能用 tokio-serial
+  "RUSTSEC-2025-0081", # unic-char-property：GTK 0.18 -> pango 的固定依赖
+  "RUSTSEC-2025-0075", # unic-char-range：同上
+  "RUSTSEC-2025-0080", # unic-common：同上
+  "RUSTSEC-2025-0100", # unic-ucd-ident：同上
+  "RUSTSEC-2025-0098", # unic-ucd-version：同上
+]
