@@ -12021,3 +12021,13 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | myui 的 dist 由上游仓库直接携带，tag 产物若未重建会拿到旧代码（本次已核对 tag commit 的 dist 与源码同批提交、新鲜度检查通过）。 |
 | 下一步最小可验证动作？ | 打开设置 → MCP 支持（含 MyCheckbox 开关）确认标签只显示一份；键盘 Tab 到按钮确认焦点环仍为 2px accent。 |
 | 目标是什么？ | 消费的框架版本可控、可复现，升级不引入 myshell 侧改动。 |
+
+---
+
+## 阶段 297：发布 v2.26.1
+
+- 流水线全绿：2.26.1（patch，5 条：3 优化 + 1 修复 + 1 安全）→ 构建 NSIS 安装包（422s）→ release 提交 → 推送 origin → Gitee Release → 暂存区清空并把 baseline 更新为 v2.26.1。补推 GitHub（main + tag）并发布 GitHub Release（含安装包资产）。
+- 发布前先把阶段 271-296 的在途改动单独提交（`7082446`，18 个文件），否则 release 提交会因「工作区还有未提交改动」被拦，且安装包会带新代码而 tag 没有。清理了一个误创建的垃圾文件 `document.querySelector(s)`。
+- 三处 SHA 一致：本地 / origin/main / github/main 均为 `03bcaf0`；tag v2.26.1 指向 `d214596`，两平台 Release 均带 `MyShell_2.26.1_x64-setup.exe`。
+- 过程记录：skill 的 `build` 首次以后台任务运行时结果丢失且无产物，前台重跑一次成功（增量编译，422s）；没有代码或配置层面的失败原因需要处理。
+- 发布地址：https://gitee.com/argustang/myshell/releases/tag/v2.26.1 · https://github.com/DearTang/myshell/releases/tag/v2.26.1
