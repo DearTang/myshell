@@ -11452,3 +11452,268 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | ① 更新签名未接入，自动安装仍禁用；② SFTP 缓存依赖通道失效检测；③ 浏览器测试桩无法覆盖 Tauri 事件时序与 WebGL 渲染。 |
 | 下一步最小可验证动作？ | 安装本版本后，用 MCP `ssh_exec` 执行 `uname -a`，确认 GUI AI 标签出现命令与结果、用户标签不被切走；再执行 `rm -rf` 拒绝确认，确认 AI 收到硬停止文案。 |
 | 目标是什么？ | 每个高风险边界都可验证，每条 MCP 命令与结果用户都看得见，且 AI 不污染用户会话。 |
+
+---
+
+## 阶段 280：底栏主机标识与悬停详情浮窗
+
+**需求**：底栏要能一眼看出「当前是哪台服务器」，并且现有速览（系统/CPU/内存/磁盘）信息不完善；参考 FinalShell 一类工具，悬停底栏查看更完整的资源详情。
+
+**改动**：
+- **后端采集**：`SERVER_INFO_SCRIPT` 新增 hostname、CPU 型号（x86 `model name` / ARM `Hardware`）、`/proc/loadavg`、`/proc/uptime`、进程数（`/proc/<pid>` 目录计数），内存段补 `SwapTotal`/`SwapFree`；`ServerInfo` 与超时兜底同步新增字段，`parse_server_info` 兼容 meminfo 与 `free -b` 两条 Swap 路径。
+- **底栏**：最左新增「主机」段（IP，非 22 端口附端口号），原有系统/CPU/内存/磁盘整体右移；仍只跟当前活动 SSH 会话、5s 轮询一台，不新增多主机轮询。
+- **悬停详情**：整条底栏由 `MyPopover`（top-start）承载详情卡片。MyPopover 的 hover trigger 没有 showDelay，改用受控 `modelValue` + 外层 mouseenter/mouseleave 计时（400ms 打开、120ms 关闭宽限），避免扫过底栏就弹窗；卡片两列展示系统（发行版/内核/运行时长/进程数）、CPU（型号/核心数/使用率/负载 1·5·15）、内存（已用/总量/可用/使用率/Swap）、磁盘（总占用/最高分区/读写速率）、网络（下行/上行/延迟）。
+- **取值来源**：`App.vue` 的底栏目标从连接列表取 host/port/username（`tab.config` 仅作兜底），连接配置改 IP 后 IP 段立即跟随。
+- **原生 title 移除**：各 chip 的 title 与悬停浮窗会叠两个气泡，信息统一收进浮窗。
+
+**验证**：
+- `npm run test:ts` 通过。
+- `cargo test --bin myshell server_info_tests` 通过（新增 4 个用例：身份/健康段、Swap 两条路径、缺段归零）。
+- 临时静态探针（`probe/` + `vite.probe.config.ts`，验证后删除）：托管 Chromium 渲染 1400px 宽底栏，确认 IP 段在最左、四组指标右移不溢出；悬停 800ms 后浮窗可见（534×353），两列内容完整、无 console 错误。
+- **未做**：未连接真实 SSH 服务器做端到端确认（本机无可用凭据/会话），真实观感待用户下次连接时复核。
+
+**取舍**：
+- 负载/uptime/进程数直接读 `/proc`，不依赖 `ps`/`uptime` 命令：受限容器里也能取到，取不到归零而不是报错。
+- CPU 型号只匹配 `model name` / `Hardware`，不匹配 ARM 的 `Processor: 0`，避免把核编号当型号。
+- 运行时长在组件内换算「天/小时/分」，不扩展 `formatDuration`（后者面向传输剩余时间，语义不同）。
+- 底栏不 sticky 固定 IP 段：当前内容总宽约 960px，横向滚动只在极窄窗口出现。
+
+**五问重启检查（阶段 280）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 底栏最左加了主机 IP 段，并把负载、Swap、运行时长、进程数、CPU 型号、磁盘 I/O、网络、延迟收进悬停详情浮窗。 |
+| 我想去哪里？ | 连一台真实服务器，确认 IP 段随标签切换、浮窗数据与 `top`/`free`/`df` 对得上。 |
+| 我要去哪里？ | 若浮窗不出现，先看 `.server-info` 的 mouseenter 是否被 `.shell-bottom` 覆盖或 `detailOpen` 被 watch 重置；若新字段全为 0，先查远端 `/proc/loadavg`、`/proc/uptime` 是否可读。 |
+| 什么可能导致偏离？ | ① 受限容器无 `/proc`，负载/进程数/uptime 显示 0；② 极窄窗口下底栏横向滚动，IP 段可能滚出视野；③ 浮窗是纯展示，不能点击复制。 |
+| 下一步最小可验证动作？ | 连接任意 Linux 服务器，底栏应显示 IP；悬停 0.4s 后浮窗出现，负载与 `cat /proc/loadavg` 一致。 |
+| 目标是什么？ | 底栏一眼区分是哪台服务器，悬停即可看全该机的资源全貌，不必再敲 `top`。 |
+
+---
+
+## 阶段 281：审计整改（P0 安全与 P1 可靠性）
+
+**需求**：按阶段 280 之后的全量评估修复已确认缺陷：自动锁定失效、导出备份丢凭据、MCP ZMODEM 路径注入、文件读取门禁缺失，以及一批可靠性问题。
+
+**改动**：
+- **自动锁定恢复**：`App.vue` setup 调用 `useVault()`，让 `watch(vault)` 真正挂载；`useVault` 的定时器从函数内局部提升为模块级 `autoLockTimer`（`stop` 能清掉），`myshell-auto-lock-changed` 监听进入 `autoLockListeners`，改设置不再叠加 watcher。
+- **导出备份**：新增 `export_connection_json`，把 `ConnectionConfig` 刻意 `skip_serializing` 的 `password`/`key_passphrase`/`proxy_password`/`private_key_pem` 注入导出 JSON；私钥单独从加密列读取；`ConnectionDump` 改为仅 `Deserialize`，防止再被导出复用。旧备份仍可导入，新导出仍能被旧版本反序列化。
+- **MCP `zmodem_upload`**：`remote_dir` 统一走 `shell_quote_remote_path`（`~` → `"$HOME"`，其余单引号转义），`~/x; id` 不再以 SSH 用户身份执行任意命令。
+- **`read_text_file`** 加 `require_dek` 门禁，与 `read_file_base64` 对齐。
+- **`init_db` 失败**不再 `expect` panic：Windows 原生 MessageBox + 日志，其它平台 stderr + 退出码，并提示备份目录。
+- **ZMODEM**：ZEOF 校验 `bytes_written == file_size`，不完整发 `Error` 不发 `FileComplete`；payload 超过声明大小立即截断中止（并推进扫描位置，避免同一 subpacket 被二次解码）；写盘前对完整目标路径（含叶子）做符号链接检查。
+- **SFTP 会话池**：打开移出 `SFTP_POOL` 锁并加 10s 超时；并发 double-check 复用；命中既有会话时关闭自己多开的通道。
+- **MCP 连接缓存**：有效性判断与取值在同一次加锁内完成，消除 `as_ref().unwrap()` 竞态 panic。
+- **复制连接**：读取源私钥写入新配置，密钥连接复制后可用。
+- **SFTP 面板**：取消后浮层自己置 `done`（队列的取消不触发 `onDone`，保持「过期完成不覆盖」契约）；修正错误的 requestId 比较；显示排队数并提供取消排队；目录切换加请求序号；FTP 操作后也刷新；文件列表改固定行高虚拟滚动（28px，可视区 ±8 行）。
+- **多窗口切换**：`watch(ui.multiWindowMode)` 前把每个终端的最近 5000 行写入 `reconnectSnapshot`，切换不再丢缓冲。
+- **AI 面板**：markdown 实例提到 `utils/markdown` 单例，消息改由 `AiMarkdown` 子组件渲染（computed 按条缓存）；token 就地追加，不再每个 token 重建整个数组。
+- **监控面板**：`probe` 加 loading 守卫，整轮探测并发上限 4。
+
+**验证**：
+- `npm run test:ts` 通过。
+- `cargo check --lib --bins` 通过（仅既有 warning）。
+- `cargo test --lib` 227 通过（含新增 ZMODEM 短读/超发 2 例）。
+- `cargo test --bin myshell export_dump_tests` 2 通过（凭据字段注入 + 旧格式导入兼容）。
+- `cargo test --bin myshell-mcp remote_path_quoting` 1 通过（`~/x; id` 转义）。
+- `npx vitest run` 20 个文件 122 用例通过。
+- 浏览器探针（临时文件，已删除）：Tauri IPC 桩喂 5000 条目录项，SFTP 面板只渲染 28 行 DOM，`file-virtual` 高度 140000px，滚到底部显示 file-04972…04999，无 console 错误。
+- **未做**：未连接真实 SSH/SFTP/ZMODEM 服务器做端到端联调；自动锁定与导出恢复的运行时行为需装包后复核。
+
+**取舍**：
+- 自动锁定没有新增「立即锁定」按钮：只恢复设置项本来的承诺，避免新增用户可见 UI。
+- 导出保持旧字段名（snake_case）而不是借机升 v2 格式：旧版本仍能导入新备份。
+- 取消传输不通过队列 `onDone` 收尾：队列契约是「完成回调只代表自然结束」，浮层自己负责 UI 收尾，既有测试语义不变。
+- 虚拟滚动固定行高 28px：行内容本身就是单行省略号，固定高度安全。
+- 未升级 `fs2`/`rpassword`：`fs4` 的 API 版本差异与 `rpassword 7` 的交互改动需要独立验证，不在本批修复范围。
+
+**五问重启检查（阶段 281）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修复了自动锁定、导出凭据、MCP 路径注入、文件读取门禁，以及 ZMODEM/SFTP/MCP 缓存/复制连接/多窗口/AI 渲染/监控探测等可靠性问题。 |
+| 我想去哪里？ | 装包后连真实服务器验证：锁屏等待自动锁定、导出后在另一台机器导入、SFTP 取消与万级目录滚动、ZMODEM 传输中断报错。 |
+| 我要去哪里？ | 若自动锁定仍不生效，先确认 `App.vue` 的 `useVault()` 是否在 setup 顶层执行；若导出仍缺凭据，检查 `export_connection_json` 是否被 `serde_json::to_vec(&ConnectionConfig)` 路径绕过。 |
+| 什么可能导致偏离？ | ① 自动锁定依赖 webview 的 `visibilitychange` 与墙钟补查，最小化节流场景需人工确认；② 虚拟滚动固定行高在字体/缩放下可能偏移；③ 未做真实 ZMODEM 链路验证。 |
+| 下一步最小可验证动作？ | 连接服务器后把「自动锁定」设为 1 分钟并静置，应回到解锁页；导出备份后解密检查 JSON 里存在 `password`/`private_key_pem` 字段。 |
+| 目标是什么？ | 用户可见的安全承诺全部真实生效，导出备份可用，SFTP/MCP 的可靠性缺陷不再以静默失败呈现。 |
+
+---
+
+## 阶段 282：标签拖拽排序与 SFTP 拖拽上传
+
+**需求**：继续处理评估报告的 P2 可落地项：标签可拖拽排序、SFTP 面板接受 OS 拖拽上传；顺带清理无消费方的 i18n `locale` 假接口并替换过时的 `fs2`。
+
+**改动**：
+- **标签拖拽排序**：`sessions` 新增 `moveTab`（越界夹取、原地不动直接返回）；`AppTopBar` 用 pointer 事件实现（不走 HTML5 `draggable`，WebView2 的 OLE `IDropTarget` 会接管拖放），拖动中只更新目标下标做插入指示，松手才重排；拖动后的补发 click 用 250ms 时间窗吞掉——布尔标志在 click 未派发时会永久吞掉下一次真实点击。
+- **SFTP 拖拽上传**：SftpPanel 订阅窗口级 `tauri://drag-*`，按 `devicePixelRatio` 把物理坐标换算成 CSS 坐标后做落点判定；用 `.tab-stack.is-hidden` 排除隐藏标签，避免与终端面板同时命中。拖入时虚线高亮，drop 后复用 `uploadFiles`（按 `source` 分流 SFTP/FTP）进入现有传输队列。
+- **同时修复**：`useDropUpload` 的 `hitSelf` 也加隐藏面板判定——所有标签面板保持挂载，隐藏终端的 rect 与活动面板重叠，此前一次拖入可能触发两个面板上传。
+- **i18n 假接口**：删除 `ui.locale`（持久化字段与 `html.lang` 消费点），`html lang` 固定 `zh-CN`；vue-i18n 实例保留（myui 组件词条需要）。
+- **依赖**：`fs2` → `fs4` 0.13；`FileExt` 在 0.13 移到 `fs_std` 模块，`available_space` 仍在根。
+
+**验证**：
+- `npm run test:ts` 通过；`npx vitest run` 20 个文件 123 用例通过（新增 `moveTab` 边界用例）。
+- `cargo check --lib --bins` 通过（fs4 替换后仅既有 warning）。
+- `cargo test --lib` 227 通过。
+- `cargo test --bin myshell-mcp` 61 通过。
+- 浏览器探针（临时文件，已删除）：三标签 pointer 拖拽后 DOM 与 store 顺序同为 `[beta, alpha, gamma]`，拖动中 `is-dragging` / `is-drop-target` 各 1，活动标签不因拖动切换；随后点击 gamma 正常切换，无 console 错误。
+- **未做**：SFTP 拖拽的真实桌面拖放未验证（浏览器无法产生 `tauri://drag-*`）；需真实拖一次文件确认落点与「不与终端双响应」。
+
+**取舍**：
+- 拖拽松手才重排（非实时交换）：实时交换会在相邻标签中线附近来回抖动。
+- 点击抑制用时间窗：click 未必派发，布尔标志会永久吞点击。
+- SFTP 拖入不弹同名目录确认（终端拖拽才有）：面板当前目录已知，直接交给传输队列；同名文件覆盖沿用 `sftpUpload` 的 restart 语义。
+- `fs4` 只替换 `fs2`；`rpassword 0.1` 仍留待单独验证 CLI 交互。
+
+**五问重启检查（阶段 282）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 加了标签拖拽排序与 SFTP/FTP 面板拖拽上传，并修复隐藏面板双响应；清理 i18n 假字段、替换 fs2。 |
+| 我想去哪里？ | 在真实桌面里拖一次文件到 SFTP 面板，确认落点高亮、上传目录正确、终端面板不重复响应。 |
+| 我要去哪里？ | 若拖入无反应，先查 `isTauri()` 与事件订阅是否完成；若顺序不持久化，确认 `installSessionPersistence` 的 deep watch 是否覆盖了数组重排。 |
+| 什么可能导致偏离？ | ① 多屏/高 DPI 下物理坐标换算依赖 `devicePixelRatio`；② 标签拖动与窗口拖动（`data-tauri-drag-region`）在边缘区域可能竞争；③ SFTP 拖拽仅通过代码审查与逻辑探针，未跑真实桌面事件。 |
+| 下一步最小可验证动作？ | 打开两个标签并互相拖动，重启应用确认顺序保留；把本地文件拖到 SFTP 面板，确认只上传一次且落在当前离线目录。 |
+| 目标是什么？ | 标签顺序可按用户习惯整理并持久化；文件可以直接拖进 SFTP 面板上传，行为与终端拖拽一致且不重复触发。 |
+
+---
+
+## 阶段 283：低危收尾（日志脱敏 / IPC / 重连锁 / rpassword）
+
+**需求**：处理评估报告里剩余的低危项，不引入行为变更。
+
+**改动**：
+- **连接日志脱敏**：`ssh_connect` / `ftp_connect` 的 target 改为 `redact::user` + `redact::host` 掩码，不再把完整 `user@host:port` 落盘；与 `ftp.rs`、`reset_known_host` 的既有口径一致。
+- **IPC 无效 JSON 响应**：`invalid JSON: {serde_error}` 改为 `serde_json::json!` 构造后序列化输出，错误文本里的引号/换行不会再生成畸形响应。
+- **重连锁泄漏**：`ssh::disconnect` 移除会话后同步删除 `RECONNECT_LOCKS` 条目，表不再随每次连接永久增长。
+- **MCP ZMODEM 日志注入面**：payload 预览先转义 `\n`/`\r` 再截断 500 字符，远端文件名无法伪造日志行或刷爆日志。
+- **rpassword 升级**：0.1.3 → 7.5（`read_password()` 签名不变，调用代码零改动）。
+
+**验证**：
+- `cargo check --lib --bins` 通过。
+- `cargo test --lib` 227 通过。
+- `cargo test --bin myshell-mcp` 61 通过。
+- `cargo run --bin myshell-cli -- --help` 正常输出（rpassword 7 编译/链接成功）。
+- **未做**：rpassword 的交互式解锁提示需真实终端跑一次；`cargo fmt --check` 仍有约 4115 行既有差异，未做全仓格式化；ESLint/E2E 未引入。
+
+**取舍**：
+- 日志沿用现有 `redact` 规则（IPv4 保留首末 octet、主机名保留首末字符），不新增掩码策略。
+- 重连锁在 `disconnect` 时删除：若重连任务仍持有旧锁，新重连会拿新锁；但会话已移除，重连会在取配置时失败，影响可忽略。
+- MCP 日志截断 500 字符：够 post-mortem；完整 payload 仍可通过任务状态接口读取。
+
+**五问重启检查（阶段 283）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 收尾了日志脱敏、IPC 错误响应、重连锁泄漏、MCP 日志注入与 rpassword 升级。 |
+| 我想去哪里？ | 在真实终端跑一次 `myshell-cli vault status`，确认 rpassword 7 的不回显提示与解锁流程正常。 |
+| 我要去哪里？ | 若 CLI 提示异常，先看 rpassword 7 是否在 Windows 控制台正确读取；若日志仍出现完整地址，检查是否还有其他绕过 `redact` 的日志点。 |
+| 什么可能导致偏离？ | ① rpassword 7 的控制台行为在不同终端（Windows Terminal / ConPTY）可能不同；② 重连锁删除与并发重连理论上存在窗口。 |
+| 下一步最小可验证动作？ | 运行 `myshell-cli vault status`，输入主密码（应不回显），输出正常即闭合。 |
+| 目标是什么？ | 日志不再持久化完整连接目标，IPC 错误响应始终可解析，进程内锁表不随连接次数增长。 |
+
+---
+
+## 阶段 284：MCP 在线时豁免空闲自动锁
+
+**需求**：自动锁定在 MCP 客户端连接时会误伤——MCP 走 localhost IPC，不产生鼠标/键盘事件，用户静置达到阈值就会锁库，下一次工具调用撞上 `vault_locked`（20s 等待 + 置前解锁窗，长任务已被打断）。要求 MCP 在线时不锁定。
+
+**改动**：
+- **GUI**：新增 `MCP_PRESENCE_MS` 原子时间戳；IPC action `mcp_presence` 更新它（沿用 token 鉴权），Tauri 命令 `mcp_presence_state` 供前端读取。
+- **MCP server**：启动后起独立线程，每 30 秒发一次 `mcp_presence`；GUI 未运行或连接失败时静默跳过，心跳不带连接名、凭据或任何用户数据。
+- **前端**：新增 `shouldDeferAutoLock` 纯函数——用户活动未超时或最近 90 秒内收到心跳时推迟锁定；心跳查询失败按「未在线」处理（安全优先）。`useVault` 的 `doLock` 改为异步：查心跳后用最新墙钟再判一次，推迟时重新挂定时器。
+
+**验证**：
+- `npm run test:ts` 通过。
+- `npx vitest run src/utils/autoLock.test.ts` 4 用例通过（活动未超时 / 心跳在线 / 两者都过期 / presence=0）。
+- `cargo check --lib --bins` 通过。
+- `cargo test --lib` 227 通过；`cargo test --bin myshell-mcp` 61 通过。
+- **未做**：真实 MCP 客户端联调——需装包后开着客户端静置超过阈值确认不锁，再关闭客户端确认恢复锁定。
+
+**取舍**：
+- MCP 客户端在线期间不自动锁库（用户明确要求），这段窗口内保险库保持解锁；客户端退出后 90 秒恢复计时。
+- 心跳 30 秒、豁免窗口 90 秒（容忍两次丢心跳）；不在本轮加「关闭豁免」的设置开关。
+- 心跳复用现有 IPC 鉴权，不新增端口或协议版本号。
+
+**五问重启检查（阶段 284）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 给 MCP server 加了在线心跳，前端自动锁在有心跳时跳过锁定。 |
+| 我想去哪里？ | 装包后开着 MCP 客户端静置 2 分钟（自动锁设 1 分钟），确认不锁且工具可继续调用。 |
+| 我要去哪里？ | 若仍被锁，先查 `mcp_presence_state` 是否返回非 0；若心跳未发出，检查 MCP 日志里 `ipc_request` 是否连上了 GUI 端口。 |
+| 什么可能导致偏离？ | ① GUI 重启后端口文件变化，心跳线程每次重读 endpoint，能自愈；② 客户端退出后最长 90 秒才恢复锁定；③ 心跳失败时按未在线处理，可能误锁。 |
+| 下一步最小可验证动作？ | `myshell-cli` 或 MCP 客户端保持运行，静置超过自动锁阈值，GUI 应仍处于解锁状态。 |
+| 目标是什么？ | 用户在 GUI 上不操作时，正在使用 MCP 的 AI 客户端不会被锁库打断。 |
+
+---
+
+## 阶段 285：SFTP 列排序与标签重命名
+
+**需求**：补齐两个同类工具常见的功能缺口：SFTP 列排序、标签重命名；顺带修复 FTP 修改时间列显示为空（后端返回格式化字符串，前端按 epoch 秒解析）。
+
+**改动**：
+- **SFTP 排序**：新增 `sortEntries` 纯函数（目录优先；名称用 `zh-CN` collator；大小/时间按数值；类型按扩展名并回退名称）；列头改为按钮，点击切换升降序并显示箭头；排序变化后列表回滚到顶部；虚拟滚动改为基于排序后的数组。
+- **FTP 修改时间**：后端改为返回 epoch 秒（与 SFTP 一致），前端 `Number()` 解析恢复正常；删除不再使用的 `format_time`。
+- **标签重命名**：`sessions.renameTab`（会话级覆盖，空白名回退连接名）；`PersistedTab` 增加可选 `name`，恢复标签壳时优先使用；`AppTopBar` 双击标签进入内联输入（Enter 保存 / Esc 取消 / 失焦保存），输入框阻止 pointerdown 冒泡以免触发标签拖拽。
+- **测试**：`sftpSort` 5 用例；`renameTab` 用例；会话恢复保留自定义名用例。
+
+**验证**：
+- `npm run test:ts` 通过。
+- `npx vitest run` 22 文件 134 用例通过。
+- `cargo check --lib --bins` 通过；`cargo test --lib` 227 通过。
+- 浏览器探针（临时文件，已删除）：初始 `[dir, a.log, b.txt]`；点「大小」升序 → `[dir, b.txt, a.log]`、箭头 ↑；再点降序 → `[dir, a.log, b.txt]`、箭头 ↓；双击标签改名为「生产机」后 store 与 DOM 同步、输入框消失；无 console 错误。
+
+**取舍**：
+- 排序状态不持久化，每次打开面板默认名称升序、目录优先。
+- 双击的第一次 click 仍会切换活动标签（浏览器语义），未拦截。
+- 重命名是会话级覆盖，不改连接配置里的名称。
+- 分屏 / SFTP 双栏 / Sixel / 连接树虚拟化仍未做，属于布局或协议层面的独立项目。
+
+**五问重启检查（阶段 285）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 加了 SFTP 列排序与标签双击重命名，并修复 FTP 修改时间列。 |
+| 我想去哪里？ | 在真实 SFTP/FTP 会话里点一遍四个列头，确认排序与目录优先一致；重启后确认自定义标签名恢复。 |
+| 我要去哪里？ | 若排序错乱，先看 `sortEntries` 的目录优先分支；若 FTP 时间仍为空，检查后端 `modified` 是否已返回数字。 |
+| 什么可能导致偏离？ | ① 目录名排序依赖 zh-CN collator，与系统资源管理器可能略有差异；② 双击重命名与拖拽手势在极端慢速双击下可能竞争。 |
+| 下一步最小可验证动作？ | 打开 SFTP 标签，点「修改时间」列头两次，确认箭头与顺序变化；双击标签改名并重启确认保留。 |
+| 目标是什么？ | 文件列表可按用户习惯排序，标签名可按任务命名并随会话恢复。 |
+
+---
+
+## 阶段 286：同一标签内终端分屏
+
+**需求**：补齐同类终端工具常见的最后一块布局缺口——在同一个标签内拆出第二个终端 pane（左右或上下），两个 pane 各自独立会话。
+
+**改动**：
+- **数据模型**：`Tab` 增加可选 `split`（`SplitPane`：sessionId / connectionId / connType / status / config / errorMessage）、`splitLayout`（row / column）、`splitRatio`、`activePane`。主 pane 继续使用 Tab 自身的 session 字段，分屏只占一个可选字段，不改既有单 pane 路径。
+- **会话**（`src/store/sessions.ts`）：`splitTab` 复用当前标签的连接配置新建独立 SSH 会话（连接列表里的最新配置优先）；`closePane` 断开分屏并回落主 pane；`setActivePane` / `setSplitRatio`（0.2–0.8 夹取）；`markSplitDisconnected` 只标记分屏、不影响主 pane 自动重连；`reconnectSplit` 换新 sessionId；`closeTab` 同时断开两个会话。分屏只对 `type=terminal && connType=ssh` 生效，失败只把 split 标成 error，主 pane 保持 connected。
+- **布局**（`App.vue`）：`.split-shell` 用 flex 排两个 pane（row/column），中间 4px 分隔条（伪元素扩到 10px 抓取区），拖拽只改 flex 占比、不改结构，两个 xterm 由各自的 ResizeObserver 在尺寸变化后自行 fit。分屏 pane 自带连接中 / 失败态（失败态提供重连与收起）。
+- **入口**：命令栏新增「分屏」下拉（左右 / 上下 / 收起，非 SSH 或已分屏时禁用）；命令面板新增三个动作；快捷键默认 `Ctrl+Shift+D` / `Ctrl+Shift+E` / `Ctrl+Shift+X`，可在设置里改。
+- **底栏跟随活动 pane**：命令栏、服务器信息条、截图与修复动作都改为读活动 pane 的 sessionId / connectionId / connType / status；分屏掉线时底栏「重连」只重连该 pane。
+- **测试**：`sessions.test.ts` 新增 7 个用例（分屏成功 / 失败隔离 / 非 SSH 与重复分屏忽略 / 收起与双断连 / 切 pane 与比例夹取 / 分屏重连）。
+
+**验证**：
+- `npm run test:ts` 通过。
+- `npx vitest run` 22 文件 141 用例通过。
+- `cargo check` 通过（无 Rust 改动，仅既有 warning）。
+- 布局探针（临时 HTML，已删除）：800px 宽容器初始 50/50（398 / 398 + 4px 分隔条）；拖到 30% 后 238.8 / 557.2；拖到 5% 夹到 20/80，拖到 95% 夹到 80/20；column 方向高度比例同样生效；截图确认分隔条可见。
+
+**取舍**：
+- 分屏上限 2 个 pane；第二个 pane 复用当前标签的连接配置，不支持在第二 pane 里连另一台机器。
+- 分屏状态不持久化（重启恢复为单 pane），因为会话本身不会自动重建。
+- 广播组、MCP 标签复用、命令历史只认主 pane；分屏会话不参与广播，MCP 仍向主 pane 发送命令。
+- 未做真实 GUI 视觉验证：需要解锁保险库并连接真实服务器，本轮没有擅自连接；布局几何用复刻探针 + store 单测覆盖。
+
+**五问重启检查（阶段 286）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 加了同一标签内的双 pane 终端分屏：模型、会话生命周期、布局与拖拽、命令栏/快捷键入口、底栏跟随活动 pane。 |
+| 我想去哪里？ | 在真实 SSH 会话上按 `Ctrl+Shift+D`，确认第二 pane 连上、输入互不串台、拖分隔条后两边行列数正确；按 `Ctrl+Shift+X` 收起后底栏回到主 pane。 |
+| 我要去哪里？ | 若第二 pane 白屏，先看 `tab.split.sessionId` 是否已写入与 TerminalPanel 的 `active` 是否为 true；若拖拽后终端行列错位，检查 ResizeObserver 是否在 drag 结束后触发（拖拽只改 flex，不改结构）。 |
+| 什么可能导致偏离？ | ① 分屏两个会话同时向同一远端建连，服务器可能限流；② 关闭标签时若 `sshDisconnect` 卡住，两个会话的清理会串行；③ MCP 仍向主 pane 发命令，用户以为在分屏里执行。 |
+| 下一步最小可验证动作？ | 连一台测试机，左右分屏后各跑 `tput cols`，拖分隔条再各跑一次，确认数字随宽度变化。 |
+| 目标是什么？ | 一个标签里同时看两个终端（同机双会话），不用为对照输出多开标签。 |

@@ -96,6 +96,19 @@ describe("restoreSessionTabs", () => {
     expect(sessions.tabs[0].sessionId).toBeUndefined();
   });
 
+  it("恢复时保留双击重命名的会话级标签名", () => {
+    connectionsStore.connections = [cfg({ id: "c1" })];
+    sessions.tabs = [
+      { id: "t1", name: "我的生产机", type: "terminal", connType: "ssh", connectionId: "c1" },
+    ];
+    persistSessionTabs();
+    sessions.tabs = [];
+
+    restoreSessionTabs();
+
+    expect(sessions.tabs[0].name).toBe("我的生产机");
+  });
+
   it("连接已被删除时跳过该标签", () => {
     connectionsStore.connections = [];
     sessions.tabs = [

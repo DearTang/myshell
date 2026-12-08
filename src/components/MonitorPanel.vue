@@ -127,7 +127,9 @@ function activeSessionId(connectionId: string): string | null {
  *  死会话一天被重试 7104 次）；面板重开/搜索/刷新率变化由 startPolling 重置。 */
 async function probe(conn: ConnectionConfig): Promise<void> {
   const row = rowOf(conn.id);
-  if (row.fails >= 2) return;
+  // loading 守卫：上一次探测还没回来时不再叠一条（1s 刷新 + 探针自带
+  // sleep 1 会重叠，N 台机器就是 N 条并发 exec 打同一个 sshd）。
+  if (row.fails >= 2 || row.loading) return;
   const sid = activeSessionId(conn.id);
   if (!sid) {
     // 没有打开的终端就没有可复用的会话。这不是错误，是面板的既定范围，
@@ -151,16 +153,35 @@ async function probe(conn: ConnectionConfig): Promise<void> {
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;
+/** 上一轮探测未跑完时跳过本轮：否则 1s 的 tick 会在慢探针上再起一组
+ *  车道，在途 exec 超过下面注释承诺的 4 条。 */
+let tickRunning = false;
 
 function startPolling(): void {
   stopPolling();
   // 轮询重启 = 一次显式的「再试一轮」：清掉各行的熔断计数。
   for (const r of rows.values()) r.fails = 0;
-  const tick = () => {
-    for (const c of shown.value) void probe(c);
-  };
-  tick();
-  timer = setInterval(tick, refreshSecs.value * 1000);
+  async function tick(): Promise<void> {
+    if (tickRunning) return;
+    tickRunning = true;
+    try {
+      // 并发上限 4：1s 刷新间隔下，探针本身要 sleep 1s，全量并发会让 N 台
+      // 机器每秒叠 N 条在途 exec。probe 内部还有 loading 守卫，这里再限车道。
+      const list = [...shown.value];
+      let cursor = 0;
+      const lane = async (): Promise<void> => {
+        while (cursor < list.length) {
+          await probe(list[cursor++]);
+        }
+      };
+      const lanes = Math.min(4, list.length);
+      await Promise.all(Array.from({ length: lanes }, () => lane()));
+    } finally {
+      tickRunning = false;
+    }
+  }
+  void tick();
+  timer = setInterval(() => void tick(), refreshSecs.value * 1000);
 }
 
 function stopPolling(): void {

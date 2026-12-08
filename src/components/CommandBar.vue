@@ -29,7 +29,7 @@ import {
   sshSend,
 } from "@/api";
 import type { CommandHistoryItem, ConnType, QuickCommandExecItem, Tab } from "@/api";
-import { registerHistoryRefresher, unregisterHistoryRefresher } from "@/store/sessions";
+import { registerHistoryRefresher, unregisterHistoryRefresher, sessions, splitTab, closePane } from "@/store/sessions";
 import { setMcpSessionAllowed, revokeMcpSessionAllowed, mcpSessionAllowed, ui } from "@/store/ui";
 import { mcpSetSessionAllowed } from "@/api";
 
@@ -46,6 +46,8 @@ const props = withDefaults(
     broadcastTargets?: string[];
     /** 连接状态："connecting" | "connected" | "disconnected" | "error" */
     status?: Tab["status"];
+    /** 所属标签 id。分屏菜单据此找 tab；缺省时菜单只读禁用。 */
+    tabId?: string;
   }>(),
   { broadcastTargets: () => [] },
 );
@@ -149,6 +151,30 @@ const mcpPanelOpen = ref(false);
 const runningMcpCount = computed(
   () => ui.mcpActivityLog.filter((entry) => entry.status === "running").length,
 );
+
+// 终端分屏菜单：同一标签内再拆一个 pane，或收起分屏。
+const splitMenuOpen = ref(false);
+const currentTab = computed(() =>
+  props.tabId ? sessions.tabs.find((t) => t.id === props.tabId) : undefined,
+);
+const hasSplit = computed(() => !!currentTab.value?.split);
+const canSplit = computed(
+  () =>
+    !!currentTab.value &&
+    currentTab.value.type === "terminal" &&
+    currentTab.value.connType === "ssh" &&
+    !currentTab.value.split,
+);
+function doSplit(layout: "row" | "column"): void {
+  const tab = currentTab.value;
+  splitMenuOpen.value = false;
+  if (tab) void splitTab(tab.id, layout);
+}
+function doClosePane(): void {
+  const tab = currentTab.value;
+  splitMenuOpen.value = false;
+  if (tab) void closePane(tab.id);
+}
 
 // 根容器 ref：把 DOM 查询（如选中历史项后聚焦输入框）限定在本 CommandBar
 // 内 —— 全局 querySelector 会命中第一个渲染的 tab 的输入栏，把焦点劫持到
@@ -714,6 +740,45 @@ function firstLine(cmd: string): string {
       </template>
     </MyPopover>
 
+    <!-- Split menu: second terminal pane inside this tab. The trigger stays
+         disabled on non-SSH / already-split tabs, so the menu never offers an
+         action the tab cannot carry out. -->
+    <MyPopover
+      v-if="currentTab"
+      v-model="splitMenuOpen"
+      placement="top-end"
+      trigger="click"
+      popper-class="cb-popper cb-split-popper"
+      :disabled="!canSplit && !hasSplit"
+    >
+      <MyButton
+        class="bar-btn"
+        :variant="splitMenuOpen ? 'primary' : 'secondary'"
+        size="small"
+        title="分屏：在同一标签内再开一个终端"
+        aria-label="分屏"
+        aria-haspopup="menu"
+        :aria-expanded="splitMenuOpen"
+        :disabled="!canSplit && !hasSplit"
+      >
+        <MyIcon :size="14" name="Grid" />
+        <span v-if="showLabels">分屏</span>
+      </MyButton>
+      <template #content>
+        <div class="split-menu" role="menu" aria-label="分屏">
+          <MyButton variant="ghost" size="small" role="menuitem" :disabled="!canSplit" @click="doSplit('row')">
+            左右分屏
+          </MyButton>
+          <MyButton variant="ghost" size="small" role="menuitem" :disabled="!canSplit" @click="doSplit('column')">
+            上下分屏
+          </MyButton>
+          <MyButton v-if="hasSplit" variant="ghost" size="small" role="menuitem" @click="doClosePane">
+            收起分屏
+          </MyButton>
+        </div>
+      </template>
+    </MyPopover>
+
     <!-- Reconnect button (only when disconnected/error) -->
     <MyButton
       v-if="showReconnect"
@@ -824,6 +889,20 @@ function firstLine(cmd: string): string {
   color: var(--text-inverse);
   font-size: var(--fs-2xs);
   line-height: 1;
+}
+
+/* 分屏菜单：虽然弹层 teleport 到 body，内容元素仍带本组件的 scope id，
+   scoped 规则照常生效（需要穿透子组件的内部结构时才要 :deep）。 */
+.split-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  min-width: 132px;
+  background: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
 }
 
 /* 浮层面板（历史 / 快捷命令）

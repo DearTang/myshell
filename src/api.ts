@@ -94,6 +94,17 @@ export interface FileEntry {
   modified: string;
 }
 
+export interface SplitPane {
+  sessionId?: string;
+  connectionId?: string;
+  connType?: ConnType;
+  status?: Tab["status"];
+  config?: ConnectionConfig;
+  errorMessage?: string;
+  /** 布局切换/重连前抓取的 scrollback，新 xterm 挂载时消费。 */
+  reconnectSnapshot?: string;
+}
+
 export interface Tab {
   id: string;
   name: string;
@@ -101,6 +112,15 @@ export interface Tab {
   type: "terminal" | "sftp" | "ftp";
   connType?: ConnType;
   ftpSessionId?: string;
+  /** 分屏的第二个终端 pane。主 pane 继续用 Tab 自身的 session 字段；
+   *  undefined = 单 pane。只对 SSH 终端生效，不随会话持久化。 */
+  split?: SplitPane;
+  /** 分屏方向：row = 左右，column = 上下。 */
+  splitLayout?: "row" | "column";
+  /** 主 pane 在分割轴上的占比（0.2–0.8），默认 0.5。 */
+  splitRatio?: number;
+  /** 当前活动 pane；主线程与底栏都跟随它。 */
+  activePane?: "main" | "split";
   /** ConnectionConfig.id this tab was opened from. Stable across reconnects
    * (unlike sessionId which is a fresh UUID each connect). Used as the key
    * for command_history persistence so history survives tab close/reopen. */
@@ -512,6 +532,10 @@ export async function forwardStop(id: string): Promise<void> {
 export interface ServerInfo {
   osPretty: string;
   kernel: string;
+  /** 远端主机名（hostname，回退 /proc/sys/kernel/hostname）。取不到时为空串。 */
+  hostname: string;
+  /** CPU 型号（x86 的 model name / ARM 的 Hardware）。容器里可能为空。 */
+  cpuModel: string;
   cpuCores: number;
   memTotalBytes: number;
   memUsedBytes: number;
@@ -535,6 +559,17 @@ export interface ServerInfo {
   netTxBps: number;
   /** 到本机 loopback 的 TCP 连接耗时（毫秒）。0 = 测量失败（如无 /dev/tcp）。 */
   latencyMs: number;
+  /** /proc/loadavg 的 1/5/15 分钟负载平均值。 */
+  loadavg1: number;
+  loadavg5: number;
+  loadavg15: number;
+  /** Swap 总量/已用（字节）。未启用 swap 时两者均为 0。 */
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+  /** 开机时长（秒，/proc/uptime 整秒）。 */
+  uptimeSecs: number;
+  /** 探测时的进程数（/proc 下的 pid 目录数）。 */
+  processes: number;
   stale: boolean;
 }
 
@@ -1919,6 +1954,12 @@ export async function mcpSetSessionAllowed(
   granted: boolean,
 ): Promise<void> {
   await invoke("mcp_set_session_allowed", { connectionId, clientInstanceId, granted });
+}
+
+/** 最近一次 MCP 心跳的 epoch 毫秒；0 = 从未（MCP 客户端未运行或 GUI 未收到）。
+ *  空闲自动锁在触发前查询：MCP 在线时跳过锁定，避免打断正在工作的工具。 */
+export async function mcpPresenceLastSeen(): Promise<number> {
+  return await invoke<number>("mcp_presence_state");
 }
 
 // ============ Frontend log forwarding ============

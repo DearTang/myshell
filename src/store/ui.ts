@@ -10,7 +10,6 @@ export type ThemeChoice = ThemeMode;
 interface UiState {
   themeChoice: ThemeChoice;
   isDark: boolean;
-  locale: "zh-CN" | "en";
   /** 侧栏是否隐藏 + 宽度（宽度持久化 key 沿用旧版）。
    *  注意语义：早期版本是「折叠成 44px 窄条」，现改为**完全隐藏**
    *  （壳层第一列归零 + display:none），入口只有顶栏最左一枚 ☰。 */
@@ -107,7 +106,6 @@ const PERSISTED_KEYS = [
   "themeChoice",
   "sidebarCollapsed",
   "showAiPanel",
-  "locale",
 ] as const;
 
 /** 系统主题变化只在跟随模式下生效；手动选择不会被系统偏好盖回去。 */
@@ -131,7 +129,6 @@ function pickPersisted(): Partial<UiState> {
 export const ui = reactive<UiState>({
   themeChoice: "dark",
   isDark: true,
-  locale: "zh-CN",
   sidebarCollapsed: false,
   sidebarWidth: 240,
   showAiPanel: false,
@@ -197,7 +194,6 @@ export function persistUi(): void {
     themeChoice: ui.themeChoice,
     sidebarCollapsed: ui.sidebarCollapsed,
     showAiPanel: ui.showAiPanel,
-    locale: ui.locale,
   };
   localStorage.setItem(PERSIST_KEY, JSON.stringify(snapshot));
 }
@@ -213,7 +209,9 @@ export function applyTheme(): void {
   root.classList.toggle("light", !ui.isDark);
   // DOM 与主题预设只消费实际明暗；system 仅作为用户偏好保存在 store。
   root.setAttribute("data-theme", ui.isDark ? "dark" : "light");
-  root.lang = ui.locale;
+  // 界面文案只有中文，没有语言切换入口：lang 固定，不再保留一个没有消费方
+  // 的 locale 字段（此前它会被持久化却没有任何 UI 能改）。
+  root.lang = "zh-CN";
 }
 
 /** MCP 确认框的 Promise resolver（非响应式，模块内持有）。

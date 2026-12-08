@@ -1,7 +1,8 @@
 // 保险库门禁状态机 + 空闲自动锁。逻辑从旧 App.tsx 的 vault useEffect 群原样移植。
 // 状态：checking（查询中/已上锁回到这里）→ setup（未初始化）/ unlock（已锁）/ ready（已解锁）。
 import { ref, watch, onScopeDispose } from "vue";
-import { vaultStatus, lockVault } from "../api";
+import { mcpPresenceLastSeen, vaultStatus, lockVault } from "../api";
+import { shouldDeferAutoLock } from "../utils/autoLock";
 import { isTauri } from "../utils/environment";
 
 export type VaultState = "checking" | "setup" | "unlock" | "ready";
@@ -38,7 +39,7 @@ export async function refreshVaultStatus(): Promise<void> {
 // ── 空闲自动锁 ──────────────────────────────────────────────────────────
 // 背景：窗口最小化时 webview 会节流 setTimeout，纯定时器不可靠。
 // 因此同时记录 lastActivityAt（墙钟），窗口重新可见/聚焦时补查。
-let autoLockTimer: ReturnType<typeof setTimeout> | null = null;
+let autoLockTimer: ReturnType<typeof setTimeout> | undefined;
 let autoLockListeners: Array<() => void> = [];
 
 function getAutoLockMinutes(): number {
@@ -56,23 +57,50 @@ export function startAutoLockWatcher(onLock: () => void): void {
   const timeoutMs = () => minutes * 60 * 1000;
   let lastActivityAt = Date.now();
   let lastReset = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let checkingLock = false;
 
-  const doLock = () => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    lockVault().catch(() => {
-      /* 尽力而为 */
-    });
-    stopAutoLockWatcher();
-    onLock();
+  const doLock = (): void => {
+    // 定时器已触发：先清掉句柄，推迟时由 armTimer 重新挂。
+    clearTimeout(autoLockTimer);
+    autoLockTimer = undefined;
+    if (checkingLock) return;
+    checkingLock = true;
+    void (async () => {
+      try {
+        // MCP 心跳查询失败按「未在线」处理：安全优先，宁可锁也不留一个
+        // 可能失效的豁免。
+        let presenceMs = 0;
+        try {
+          presenceMs = await mcpPresenceLastSeen();
+        } catch {
+          presenceMs = 0;
+        }
+        // 查询期间用户可能又动了鼠标：用最新墙钟再判一次。
+        if (
+          shouldDeferAutoLock({
+            lastActivityAt,
+            presenceMs,
+            now: Date.now(),
+            timeoutMs: timeoutMs(),
+          })
+        ) {
+          armTimer();
+          return;
+        }
+        lockVault().catch(() => {
+          /* 尽力而为 */
+        });
+        stopAutoLockWatcher();
+        onLock();
+      } finally {
+        checkingLock = false;
+      }
+    })();
   };
 
   const armTimer = () => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(doLock, timeoutMs());
+    clearTimeout(autoLockTimer);
+    autoLockTimer = setTimeout(doLock, timeoutMs());
   };
 
   const checkElapsed = () => {
@@ -86,7 +114,7 @@ export function startAutoLockWatcher(onLock: () => void): void {
     const now = Date.now();
     if (now - lastReset < 5000) return;
     lastReset = now;
-    if (timer) armTimer();
+    if (autoLockTimer) armTimer();
   };
 
   const onVisibility = () => {
@@ -99,21 +127,24 @@ export function startAutoLockWatcher(onLock: () => void): void {
   window.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("focus", checkElapsed);
   window.addEventListener("pageshow", checkElapsed);
-  // 设置面板改动后广播此事件，即时生效
-  window.addEventListener("myshell-auto-lock-changed", () => startAutoLockWatcher(onLock));
+  // 设置面板改动后广播此事件，即时生效。这个监听器必须进 autoLockListeners：
+  // 否则每次改设置都会再叠一个 watcher，多个陈旧定时器同时锁库。
+  const onAutoLockChanged = () => startAutoLockWatcher(onLock);
+  window.addEventListener("myshell-auto-lock-changed", onAutoLockChanged);
 
   autoLockListeners = [
     () => events.forEach((ev) => window.removeEventListener(ev, onActivity, { capture: true })),
     () => window.removeEventListener("visibilitychange", onVisibility),
     () => window.removeEventListener("focus", checkElapsed),
     () => window.removeEventListener("pageshow", checkElapsed),
+    () => window.removeEventListener("myshell-auto-lock-changed", onAutoLockChanged),
   ];
 }
 
 export function stopAutoLockWatcher(): void {
   if (autoLockTimer) {
     clearTimeout(autoLockTimer);
-    autoLockTimer = null;
+    autoLockTimer = undefined;
   }
   autoLockListeners.forEach((off) => off());
   autoLockListeners = [];

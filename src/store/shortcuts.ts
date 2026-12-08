@@ -20,6 +20,9 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "prev-tab", label: "上一个标签", defaultKey: "Ctrl+Shift+Tab" },
   { id: "close-tab", label: "关闭当前标签", defaultKey: "Ctrl+Shift+W" },
   { id: "reconnect-tab", label: "重连当前标签", defaultKey: "Ctrl+Shift+R" },
+  { id: "split-vertical", label: "左右分屏", defaultKey: "Ctrl+Shift+D" },
+  { id: "split-horizontal", label: "上下分屏", defaultKey: "Ctrl+Shift+E" },
+  { id: "close-pane", label: "收起分屏", defaultKey: "Ctrl+Shift+X" },
 ] as const;
 
 type Bindings = Record<string, string>;

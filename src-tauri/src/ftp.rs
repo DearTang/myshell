@@ -23,7 +23,7 @@ use crate::{AppState, ConnectionConfig, EventSink, EventSinkExt, FileEntry};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use suppaftp::list::File as FtpFile;
 use suppaftp::tokio::{
     AsyncFtpStream, AsyncRustlsConnector, AsyncRustlsStream, ImplAsyncFtpStream, TokioTlsStream,
@@ -284,7 +284,11 @@ pub async fn list_dir(s: &mut FtpSession, path: &str) -> Result<Vec<FileEntry>, 
             is_dir: f.is_directory(),
             size: f.size() as u64,
             permissions: format_pex(&f),
-            modified: format_time(f.modified()),
+            modified: f
+                .modified()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default(),
         });
     }
     out.sort_by(|a, b| match (a.is_dir, b.is_dir) {
@@ -951,12 +955,6 @@ fn format_pex(f: &FtpFile) -> String {
         bit(w(ot), 'w'),
         bit(x(ot), 'x'),
     )
-}
-
-fn format_time(t: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(t)
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string()
 }
 
 #[cfg(test)]

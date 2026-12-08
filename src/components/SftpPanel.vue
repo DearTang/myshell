@@ -3,8 +3,10 @@
      source 分流：ssh 走 russh-sftp 子系统，ftp 走 suppaftp —— 两者共享同一 UI，
      让用户跨连接类型复用肌肉记忆。 -->
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { ui } from "@/store/ui";
+import { isTauri } from "@/utils/environment";
+import { sortEntries, type SftpSortKey, type SortDirection } from "@/utils/sftpSort";
 import { useSftpTransferQueue } from "@/composables/useSftpTransferQueue";
 import { sessions, requestTerminalCwd } from "@/store/sessions";
 import {
@@ -132,7 +134,9 @@ const queue = useSftpTransferQueue({
       };
       return;
     }
-    if (t.requestId && t.requestId !== item.id.toString()) return;
+    // concurrency=1 时只有当前运行项会走到这里；取消会把 item.requestId
+    // 置空，旧代码 `t.requestId !== item.id.toString()` 是 UUID 比数字 id，
+    // 恒为真，会把取消后的完成直接吞掉（浮层卡死）。
     t.done = true;
     t.errors = errors;
     t.currentFile = item.currentFile;
@@ -143,7 +147,7 @@ const queue = useSftpTransferQueue({
   },
   concurrency: 1,
   speedLimitKbps: 0,
-  refreshAfter: async () => { if (props.source === "ssh") await loadDir(currentPath.value); },
+  refreshAfter: async () => { await loadDir(currentPath.value); },
 });
 const pendingTransfers = new Map<number, {
   itemId: number;
@@ -151,6 +155,14 @@ const pendingTransfers = new Map<number, {
 }>();
 const itemRequests = new Map<number, string>();
 const transfer = ref<TransferState | null>(null);
+/** 队列里还有多少个批次在等待（concurrency=1，浮层只显示当前批次）。 */
+const queuedCount = computed(() => queue.items.value.filter((i) => i.status === "queued").length);
+
+function cancelQueued(): void {
+  for (const item of queue.items.value) {
+    if (item.status === "queued") queue.cancel(item.id);
+  }
+}
 const editorOpen = ref(false);
 const editorPath = ref("");
 // Unlisteners for the active transfer's events — cleared on overlay close.
@@ -205,19 +217,150 @@ function cancelTransfer(requestId: string): Promise<void> {
   return props.source === "ftp" ? ftpCancelTransfer(requestId) : sftpCancelTransfer(requestId);
 }
 
+// 目录切换的请求序号：连续点击目录/后退前进时，先发后至的旧响应不能覆盖
+// 当前目录（否则地址栏与列表对不上）。只有最后一次请求的结果会落库。
+let loadSeq = 0;
 async function loadDir(path: string): Promise<void> {
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
   try {
     const files = await listDir(props.sessionId, path);
+    if (seq !== loadSeq) return;
     entries.value = files;
     currentPath.value = path;
   } catch (e) {
+    if (seq !== loadSeq) return;
     error.value = String(e);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
+
+// ── 文件列表虚拟滚动 ──
+// 大目录（/var/log、构建产物）一次挂几万行 DOM 会卡住数秒。行高由 CSS 固定
+// 28px，这里只渲染可视区 ± 8 行；entries 本身仍是完整数组（选择/排序不受影响）。
+const FILE_ROW_HEIGHT = 28;
+const FILE_OVERSCAN = 8;
+const fileListRef = ref<HTMLElement | null>(null);
+const fileScrollTop = ref(0);
+const fileViewportHeight = ref(0);
+let fileListRo: ResizeObserver | null = null;
+
+// 排序状态：默认名称升序、目录优先。不持久化（每次打开面板重置）。
+const sortKey = ref<SftpSortKey>("name");
+const sortDir = ref<SortDirection>("asc");
+const sortedEntries = computed(() => sortEntries(entries.value, sortKey.value, sortDir.value));
+
+function toggleSort(key: SftpSortKey): void {
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === "asc" ? "desc" : "asc";
+  } else {
+    sortKey.value = key;
+    sortDir.value = "asc";
+  }
+  // 排序后行号全部变化，回到顶部，避免停在一个毫无意义的中间位置。
+  fileScrollTop.value = 0;
+  fileListRef.value?.scrollTo({ top: 0 });
+}
+
+function sortIndicator(key: SftpSortKey): string {
+  if (sortKey.value !== key) return "";
+  return sortDir.value === "asc" ? "↑" : "↓";
+}
+
+function onFileScroll(e: Event): void {
+  fileScrollTop.value = (e.currentTarget as HTMLElement).scrollTop;
+}
+
+const virtualWindow = computed(() => {
+  const items = sortedEntries.value;
+  const total = items.length;
+  const start = Math.max(
+    0,
+    Math.floor(fileScrollTop.value / FILE_ROW_HEIGHT) - FILE_OVERSCAN,
+  );
+  const end = Math.min(
+    total,
+    Math.ceil((fileScrollTop.value + fileViewportHeight.value) / FILE_ROW_HEIGHT) + FILE_OVERSCAN,
+  );
+  return {
+    items: items.slice(start, end),
+    offsetY: start * FILE_ROW_HEIGHT,
+    totalHeight: total * FILE_ROW_HEIGHT,
+  };
+});
+
+// ── 窗口级拖拽上传 ──
+// Tauri 的拖放是窗口级原生事件（tauri://drag-*），不是 DOM drop。载荷坐标是
+// **物理像素**，getBoundingClientRect 是 CSS 像素，必须按 devicePixelRatio
+// 换算。隐藏标签也保持挂载（tab-stack.is-hidden），所以还要用祖先 class
+// 排除不可见面板 —— 否则一次拖入会同时命中活动和隐藏面板。
+const panelEl = ref<HTMLElement | null>(null);
+const fileDropActive = ref(false);
+let dragUnlisten: Array<() => void> = [];
+let dragDisposed = false;
+
+interface DragPayload {
+  paths?: string[];
+  position?: { x: number; y: number };
+}
+
+function dropHitSelf(position?: { x: number; y: number }): boolean {
+  const el = panelEl.value;
+  if (!position || !el) return false;
+  if (el.closest(".tab-stack.is-hidden")) return false;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = el.getBoundingClientRect();
+  const x = position.x / dpr;
+  const y = position.y / dpr;
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+async function onWindowDrop(payload: DragPayload): Promise<void> {
+  fileDropActive.value = false;
+  const paths = payload.paths;
+  if (!paths?.length || !dropHitSelf(payload.position)) return;
+  await runTransfer("upload", (rid, speed) =>
+    uploadFiles(props.sessionId, paths, currentPath.value, rid, speed),
+  );
+}
+
+async function subscribeWindowDrop(): Promise<void> {
+  if (!isTauri()) return;
+  const { listen } = await import("@tauri-apps/api/event");
+  const subs = await Promise.all([
+    listen<DragPayload>("tauri://drag-enter", (e) => {
+      fileDropActive.value = !!e.payload.paths?.length && dropHitSelf(e.payload.position);
+    }),
+    listen<DragPayload>("tauri://drag-over", (e) => {
+      fileDropActive.value = dropHitSelf(e.payload.position);
+    }),
+    listen<DragPayload>("tauri://drag-leave", () => {
+      fileDropActive.value = false;
+    }),
+    listen<DragPayload>("tauri://drag-drop", (e) => {
+      void onWindowDrop(e.payload);
+    }),
+  ]);
+  if (dragDisposed) {
+    subs.forEach((u) => u());
+    return;
+  }
+  dragUnlisten.push(...subs);
+}
+
+onMounted(() => {
+  const el = fileListRef.value;
+  if (el) {
+    fileViewportHeight.value = el.clientHeight;
+    fileListRo = new ResizeObserver(() => {
+      fileViewportHeight.value = el.clientHeight;
+    });
+    fileListRo.observe(el);
+  }
+  void subscribeWindowDrop();
+});
 
 // Initial load；sessionId 变化（重连拿到新 session）时重新从初始目录加载。
 watch(
@@ -231,10 +374,17 @@ watch(
 // Clear selection when the directory changes — stale paths would be invalid.
 watch(currentPath, () => {
   selected.value = new Set();
+  fileScrollTop.value = 0;
+  fileListRef.value?.scrollTo({ top: 0 });
 });
 
 // Cleanup any active transfer listeners on unmount.
 onUnmounted(() => {
+  dragDisposed = true;
+  dragUnlisten.forEach((u) => u());
+  dragUnlisten = [];
+  fileListRo?.disconnect();
+  fileListRo = null;
   transferUnlisten.forEach((u) => u());
   transferUnlisten = [];
   if (tickTimer) {
@@ -497,6 +647,10 @@ function onCancelTransfer(): void {
   if (!t) return;
   const item = queue.items.value.find((entry) => entry.requestId === t.requestId);
   if (item) queue.cancel(item.id);
+  // 取消是浮层的终态：队列不会为取消触发 onDone（过期完成事件也不应覆盖
+  // 状态），所以这里自己收尾，否则 done 永远 false、没有关闭按钮、tick 不停。
+  t.done = true;
+  t.errors = [...t.errors, "已取消"];
 }
 
 // 传输进行中每秒走一次 tick；done 后停表（elapsed 冻结在完成时刻）。
@@ -642,7 +796,11 @@ async function syncWithTerminal(): Promise<void> {
 </script>
 
 <template>
-  <div class="sftp-panel" :class="{ 'full-height': fullHeight }">
+  <div
+    ref="panelEl"
+    class="sftp-panel"
+    :class="{ 'full-height': fullHeight, 'is-drop-active': fileDropActive }"
+  >
     <!-- Toolbar -->
     <div class="toolbar">
       <MyIconButton
@@ -768,24 +926,34 @@ async function syncWithTerminal(): Promise<void> {
     <div class="column-headers">
       <span v-if="source === 'ssh'" class="hdr-check" />
       <span class="hdr-icon" />
-      <span class="hdr-name">名称</span>
-      <span class="hdr-size">大小</span>
-      <span class="hdr-type">类型</span>
-      <span class="hdr-mtime">修改时间</span>
+      <button type="button" class="hdr-sort hdr-name" @click="toggleSort('name')">
+        名称<span class="sort-ind">{{ sortIndicator("name") }}</span>
+      </button>
+      <button type="button" class="hdr-sort hdr-size" @click="toggleSort('size')">
+        大小<span class="sort-ind">{{ sortIndicator("size") }}</span>
+      </button>
+      <button type="button" class="hdr-sort hdr-type" @click="toggleSort('type')">
+        类型<span class="sort-ind">{{ sortIndicator("type") }}</span>
+      </button>
+      <button type="button" class="hdr-sort hdr-mtime" @click="toggleSort('modified')">
+        修改时间<span class="sort-ind">{{ sortIndicator("modified") }}</span>
+      </button>
       <span class="hdr-perm">权限</span>
       <span class="hdr-actions" />
     </div>
 
-    <!-- File List -->
-    <div class="file-list">
+    <!-- File List（虚拟滚动：行高固定 28px，只渲染可视区 ± 缓冲） -->
+    <div class="file-list" ref="fileListRef" @scroll="onFileScroll">
       <div v-if="loading" class="list-note">
         <MySpinner :size="16" />
         加载中...
       </div>
       <div v-else-if="error" class="list-note error-note">{{ error }}</div>
       <template v-else>
+        <div class="file-virtual" :style="{ height: `${virtualWindow.totalHeight}px` }">
+          <div class="file-virtual-window" :style="{ transform: `translateY(${virtualWindow.offsetY}px)` }">
         <div
-          v-for="entry in entries"
+          v-for="entry in virtualWindow.items"
           :key="entry.path"
           class="file-row"
           :class="{ selected: selected.has(entry.path) }"
@@ -829,6 +997,8 @@ async function syncWithTerminal(): Promise<void> {
             </button>
           </span>
         </div>
+          </div>
+        </div>
         <div v-if="entries.length === 0" class="list-note">空目录</div>
       </template>
     </div>
@@ -846,9 +1016,11 @@ async function syncWithTerminal(): Promise<void> {
             {{ Math.min(transfer.fileIndex + (transfer.done ? 0 : 1), transfer.fileCount) }}/{{ transfer.fileCount }}
           </span>
           <span class="tx-file">{{ transfer.currentFile || "准备中…" }}</span>
+          <span v-if="queuedCount > 0" class="tx-count">另有 {{ queuedCount }} 个排队</span>
         </div>
         <MyButton v-if="transfer.done" variant="primary" size="small" @click="closeTransfer">关闭</MyButton>
         <MyButton v-else variant="danger" size="small" @click="onCancelTransfer">取消</MyButton>
+        <MyButton v-if="queuedCount > 0" variant="secondary" size="small" @click="cancelQueued">取消排队</MyButton>
         <MyButton v-if="transfer.done" size="small" :disabled="!canRetryTransfer" @click="retryTransfer">重试</MyButton>
       </div>
 
@@ -914,6 +1086,12 @@ async function syncWithTerminal(): Promise<void> {
   width: 100%;
   min-width: 0;
   border-left: none;
+}
+
+/* 拖入本地文件时的落点提示：虚线内描边，不影响布局。 */
+.sftp-panel.is-drop-active {
+  outline: 2px dashed var(--accent-primary);
+  outline-offset: -4px;
 }
 
 /* ─── 工具条 ─── */
@@ -1026,6 +1204,27 @@ async function syncWithTerminal(): Promise<void> {
   min-width: 0;
 }
 
+/* 可排序的表头：按钮语义，但外观与普通列头一致。 */
+.hdr-sort {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hdr-sort:hover {
+  color: var(--accent-primary);
+}
+
+.sort-ind {
+  margin-left: 2px;
+  font-size: var(--fs-2xs);
+}
+
 .hdr-size {
   width: 64px;
   text-align: right;
@@ -1061,6 +1260,18 @@ async function syncWithTerminal(): Promise<void> {
   overflow-y: auto;
 }
 
+/* 虚拟滚动的两层容器：外层撑出总高度，内层按 translateY 定位到可视区。 */
+.file-virtual {
+  position: relative;
+}
+
+.file-virtual-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
 .list-note {
   padding: 24px;
   text-align: center;
@@ -1077,6 +1288,8 @@ async function syncWithTerminal(): Promise<void> {
 }
 
 .file-row {
+  height: 28px;
+  box-sizing: border-box;
   padding: 5px 10px 5px 12px;
   display: flex;
   align-items: center;

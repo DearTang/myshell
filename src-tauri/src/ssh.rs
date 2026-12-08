@@ -3059,6 +3059,12 @@ pub async fn disconnect(state: &AppState, session_id: &str) -> Result<(), String
         sessions.remove(session_id)
     };
 
+    // 重连锁表只增不删会让每个连过的 session id 永久占一条（UUID + Arc），
+    // 长期运行缓慢泄漏；会话已移除，后续不会再有人来取这把锁。
+    if let Ok(mut table) = RECONNECT_LOCKS.lock() {
+        table.remove(session_id);
+    }
+
     // Tear down port-forwarding tunnels owned by this session BEFORE the
     // handle drops. A local rule's listener is a plain OS socket that would
     // keep accepting connections with no SSH connection left to carry them

@@ -13,7 +13,9 @@ import {
   closeDisconnected,
   closeTab,
   exitAllBroadcast,
+  moveTab,
   reconnectAll,
+  renameTab,
   sessions,
   setActiveTab,
   toggleBroadcast,
@@ -187,7 +189,105 @@ onMounted(() => {
 onUnmounted(() => {
   tabsRo?.disconnect();
   tabsRo = null;
+  cleanupTabDrag();
 });
+
+// ── 标签拖拽排序（pointer 实现）──
+// 不用 HTML5 draggable：WebView2 的 OLE IDropTarget 会接管拖放，内部 drag
+// 事件不可靠。拖动过程中只更新目标下标做视觉指示，松手才真正重排 —— 实时
+// 交换会在相邻标签的中线附近来回抖动。
+const dragTabId = ref<string | null>(null);
+const dropIndex = ref<number | null>(null);
+let dragStartX = 0;
+let dragMoved = false;
+// 拖动后浏览器会补一个 click；用时间窗而不是布尔标志：click 未必派发，
+// 布尔标志一旦没被消费就会吞掉下一次真实点击。
+let suppressClickUntil = 0;
+
+function onTabPointerDown(e: PointerEvent, tab: Tab): void {
+  if (e.button !== 0) return;
+  // 关闭按钮是独立动作，按下它不进入拖拽。
+  if ((e.target as HTMLElement | null)?.closest(".tab-close")) return;
+  dragTabId.value = tab.id;
+  dropIndex.value = null;
+  dragStartX = e.clientX;
+  dragMoved = false;
+  window.addEventListener("pointermove", onTabPointerMove);
+  window.addEventListener("pointerup", onTabPointerUp);
+  window.addEventListener("pointercancel", onTabPointerUp);
+}
+
+function onTabPointerMove(e: PointerEvent): void {
+  if (!dragTabId.value) return;
+  if (!dragMoved && Math.abs(e.clientX - dragStartX) < 4) return;
+  dragMoved = true;
+  const items = tabsScrollRef.value?.querySelectorAll<HTMLElement>(".tab-item");
+  if (!items || items.length === 0) return;
+  let target = items.length - 1;
+  for (let i = 0; i < items.length; i += 1) {
+    const rect = items[i].getBoundingClientRect();
+    if (e.clientX < rect.left + rect.width / 2) {
+      target = i;
+      break;
+    }
+  }
+  dropIndex.value = target;
+}
+
+function onTabPointerUp(): void {
+  cleanupTabDrag();
+  const id = dragTabId.value;
+  const target = dropIndex.value;
+  const moved = dragMoved;
+  dragTabId.value = null;
+  dropIndex.value = null;
+  dragMoved = false;
+  if (!moved || !id || target === null) return;
+  // 拖动后浏览器还会补一个 click：吞掉它，避免顺手切换活动标签。
+  suppressClickUntil = Date.now() + 250;
+  moveTab(id, target);
+}
+
+function cleanupTabDrag(): void {
+  window.removeEventListener("pointermove", onTabPointerMove);
+  window.removeEventListener("pointerup", onTabPointerUp);
+  window.removeEventListener("pointercancel", onTabPointerUp);
+}
+
+function onTabClick(tab: Tab): void {
+  if (Date.now() < suppressClickUntil) {
+    suppressClickUntil = 0;
+    return;
+  }
+  setActiveTab(tab.id);
+}
+
+// ── 标签重命名（双击进入内联编辑）──
+const editingTabId = ref<string | null>(null);
+const editingName = ref("");
+
+function startRename(tab: Tab): void {
+  editingTabId.value = tab.id;
+  editingName.value = tab.name;
+  void nextTick(() => {
+    // v-for 内的字符串 ref 会被 Vue 收集成数组，这里按类名取当前唯一输入框。
+    const input = document.querySelector<HTMLInputElement>(".tab-rename-input");
+    input?.focus();
+    input?.select();
+  });
+}
+
+function commitRename(): void {
+  const id = editingTabId.value;
+  if (!id) return;
+  editingTabId.value = null;
+  renameTab(id, editingName.value);
+}
+
+function cancelRename(): void {
+  // Esc 先清状态；随后的 blur 会因为 id 为空直接返回。
+  editingTabId.value = null;
+}
 
 // 窗口控制按钮已抽到 WindowControls.vue（与保险库门禁页共用）。
 
@@ -273,11 +373,17 @@ function openQuickCommands(): void {
     <div class="tab-strip">
       <div ref="tabsScrollRef" class="tabs-scroll" data-tauri-drag-region>
         <div
-          v-for="tab in sessions.tabs"
+          v-for="(tab, idx) in sessions.tabs"
           :key="tab.id"
           class="tab-item"
-          :class="{ 'is-active': tab.id === sessions.activeTabId }"
-          @click="setActiveTab(tab.id)"
+          :class="{
+            'is-active': tab.id === sessions.activeTabId,
+            'is-dragging': dragTabId === tab.id && dropIndex !== null,
+            'is-drop-target': dropIndex === idx && dragTabId !== tab.id,
+          }"
+          @pointerdown="onTabPointerDown($event, tab)"
+          @click="onTabClick(tab)"
+          @dblclick.stop="startRename(tab)"
         >
           <!-- 活动指示条 -->
           <span
@@ -298,8 +404,23 @@ function openQuickCommands(): void {
 
           <!-- 主标识：服务器名称（用户指定：条上只要名称，完整 用户@host
                信息进 title 悬停看全）。名称可重复 —— 多开同一台机器时靠
-               图标状态色与 title 区分，这是「信息密度让位可用宽度」的取舍。 -->
+               图标状态色与 title 区分，这是「信息密度让位可用宽度」的取舍。
+               双击进入内联重命名；输入框内的 pointerdown 必须阻止冒泡，
+               否则会被标签拖拽逻辑接管。 -->
+          <input
+            v-if="editingTabId === tab.id"
+            v-model="editingName"
+            class="tab-rename-input"
+            aria-label="重命名标签"
+            @click.stop
+            @pointerdown.stop
+            @dblclick.stop
+            @keydown.enter.prevent="commitRename"
+            @keydown.esc.prevent="cancelRename"
+            @blur="commitRename"
+          />
           <span
+            v-else
             class="tab-name"
             :class="{ 'is-error': (tab.status || 'connected') === 'error', 'in-broadcast': sessions.broadcastIds.has(tab.id), 'has-task': !!taskBadge(tab) }"
             :title="tabTitle(tab)"
@@ -504,6 +625,8 @@ function openQuickCommands(): void {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  /* 拖拽排序时不要顺手选中标签文字。 */
+  user-select: none;
 }
 
 .tabs-scroll::-webkit-scrollbar {
@@ -544,6 +667,28 @@ function openQuickCommands(): void {
   box-shadow: inset 0 1px 0 var(--glass-border);
   color: var(--text-primary);
   opacity: 1;
+}
+
+/* 双击重命名的内联输入框：占满名称列，保持标签高度不跳动。 */
+.tab-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--accent-primary);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+/* 拖拽中：被拖标签半透明，落点标签左侧显示插入指示。 */
+.tab-item.is-dragging {
+  opacity: 0.45;
+}
+
+.tab-item.is-drop-target {
+  box-shadow: inset 2px 0 0 var(--accent-primary);
 }
 
 .tab-active-bar {

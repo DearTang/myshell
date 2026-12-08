@@ -79,9 +79,9 @@ font-kit = "0.14"
 regex = "1"
 # CLI binary: argument parsing + secure passphrase entry (no echo).
 clap = { version = "4", features = ["derive"] }
-rpassword = "0.1"
+rpassword = "7.5"
 tar = "0.4.46"
-fs2 = "0.4.3"
+fs4 = "0.13"
 flate2 = "1.1.11"
 tokio-serial = "5.5"
 

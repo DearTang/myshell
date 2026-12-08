@@ -1861,15 +1861,20 @@ fn connection_cache_valid(state: &McpState) -> bool {
 }
 
 fn cached_connections(state: &McpState, refresh: bool) -> Result<Vec<Value>, String> {
-    if !refresh && connection_cache_valid(state) {
-        return Ok(state
+    if !refresh {
+        // 一次加锁完成「读取快照」：旧实现先 connection_cache_valid() 放锁，
+        // 再 lock().as_ref().unwrap() 取值——两步之间 drop_connection_cache
+        // 置 None 就直接 panic（并发工具调用可触发）。
+        let cached = state
             .connection_cache
             .lock()
             .map_err(|e| e.to_string())?
-            .as_ref()
-            .unwrap()
-            .2
-            .clone());
+            .clone();
+        if let Some((at, revision, items)) = cached {
+            if at.elapsed().as_secs() < 5 && gui_connection_revision(state) == Some(revision) {
+                return Ok(items);
+            }
+        }
     }
     let ep = read_gui_ipc_endpoint().ok_or("GUI 未运行")?;
     let response =
@@ -2013,11 +2018,7 @@ fn finish_durable_task(
 }
 
 fn available_bytes(path: &std::path::Path) -> Option<u64> {
-    fs2::available_space(path).ok()
-}
-
-fn fs2_available_bytes(path: &std::path::Path) -> Option<u64> {
-    available_bytes(path)
+    fs4::available_space(path).ok()
 }
 
 fn task_status_payload(
@@ -4764,7 +4765,7 @@ async fn call_tool(
                     .join(parent)
             };
             std::fs::create_dir_all(&parent).map_err(|e| format!("创建父目录失败: {e}"))?;
-            if let Some(free) = fs2_available_bytes(&parent) {
+            if let Some(free) = available_bytes(&parent) {
                 if free < remote_tar_size.saturating_mul(2) {
                     let _ = sftp2.remove_file(&tmp_tar).await;
                     let _ = sftp_handle
@@ -4809,7 +4810,7 @@ async fn call_tool(
             let tar_size = std::fs::metadata(&local_tar)
                 .map_err(|e| format!("读取归档失败: {e}"))?
                 .len();
-            let free = fs2_available_bytes(&parent);
+            let free = available_bytes(&parent);
             if free.is_some_and(|n| n < tar_size.saturating_mul(2)) {
                 let _ = std::fs::remove_file(&local_tar);
                 return Err("本地可用空间不足（至少需要归档大小的两倍）".into());
@@ -5158,6 +5159,20 @@ fn read_gui_ipc_endpoint() -> Option<GuiIpcEndpoint> {
     let port = parts.next()?.parse::<u16>().ok()?;
     let token = parts.next().map(|s| s.to_string());
     Some(GuiIpcEndpoint { port, token })
+}
+
+/// MCP 客户端在线心跳：每 30 秒给 GUI 发一次 `mcp_presence`。
+///
+/// GUI 的空闲自动锁据此豁免——否则用户静置时锁库，下一次工具调用就会撞上
+/// `vault_locked`（会置前解锁窗，但正在跑的长任务已经被打断）。GUI 未运行
+/// 或连接失败时静默跳过；心跳不带连接名、凭据或任何用户数据。
+fn spawn_presence_heartbeat() {
+    std::thread::spawn(|| loop {
+        if let Some(ep) = read_gui_ipc_endpoint() {
+            let _ = ipc_request(&ep, serde_json::json!({"action": "mcp_presence"}));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
 }
 
 /// Send an "open_connection" command to the GUI over localhost TCP and wait
@@ -6379,7 +6394,15 @@ impl EventSink for McpZmodemSink {
         match event {
             "zmodem_raw" | "ssh_output" | "zmodem_progress" => {}
             _ => {
-                let preview = format!("{}", payload);
+                // payload 里的远端文件名受服务端控制，可能含换行/伪日志
+                // 前缀；原样写盘可伪造日志行。一行化并截断到 500 字符，
+                // 足够 post-mortem，又不会让文件名刷爆日志。
+                let preview: String = format!("{}", payload)
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .chars()
+                    .take(500)
+                    .collect();
                 log(&format!("[McpZmodemSink] event={} {}", event, preview));
             }
         }
@@ -6460,9 +6483,31 @@ mod tests {
     use super::sanitize_relative_path;
     use super::TransferProgress;
     use super::{
-        compose_line, open_log, prune_old_logs, strip_ansi, write_line, LogFiles, LOG_LINE_MAX,
+        compose_line, open_log, prune_old_logs, shell_quote_remote_path, strip_ansi, write_line,
+        LogFiles, LOG_LINE_MAX,
     };
     use serde_json::Value;
+
+    /// `zmodem_upload` 的 `remote_dir` 会拼进 `cd ... && rz`：`~/x; id`
+    /// 早先被原样拼接，远端会以 SSH 用户身份执行 `id`。转义后整段只是
+    /// 一个路径参数，分号/引号/换行都不能逃出引号。
+    #[test]
+    fn remote_path_quoting_keeps_tilde_paths_inert() {
+        assert_eq!(shell_quote_remote_path("~"), "\"$HOME\"");
+        assert_eq!(shell_quote_remote_path("~/upload"), "\"$HOME\"/'upload'");
+        assert_eq!(
+            shell_quote_remote_path("~/x; id"),
+            "\"$HOME\"/'x; id'"
+        );
+        assert_eq!(
+            shell_quote_remote_path("/tmp/a b"),
+            "'/tmp/a b'"
+        );
+        assert_eq!(
+            shell_quote_remote_path("/tmp/a'$(id)"),
+            "'/tmp/a'\\''$(id)'"
+        );
+    }
 
     /// 调用方反馈的头号问题：JSON 转义。`command_b64` 必须能在不破坏任何字符的
     /// 前提下还原 shell 命令 —— 尤其是引号、反斜杠、`$` 与花括号。
@@ -8911,16 +8956,12 @@ fn run_upload_task<'a>(
         }
     };
 
-    // Build the `cd` clause. `~` and `~/...` must NOT be single-quoted — the
-    // shell won't expand `~` inside quotes, so `cd '~'` fails with "No such
-    // file or directory". For paths starting with `~`, emit them unquoted
-    // (tilde expansion is safe; `~` has no shell metacharacters). For all
-    // other paths, shell_quote single-quotes with proper escaping.
-    let cd_target = if remote_dir == "~" || remote_dir.starts_with("~/") {
-        remote_dir.to_string()
-    } else {
-        shell_quote(&remote_dir)
-    };
+    // Build the `cd` clause. `~` / `~/...` must NOT be single-quoted — the
+    // shell won't expand `~` inside quotes, so `cd '~'` fails. Use the same
+    // quoter as `zmodem_download`: it expands `~` to `"$HOME"` and
+    // single-quotes the rest. Earlier this branch concatenated `~/...` raw,
+    // so `remote_dir="~/x; <cmd>"` executed arbitrary commands as the SSH user.
+    let cd_target = shell_quote_remote_path(&remote_dir);
     // Launch `rz` directly — no manual `stty`. lrzsz's rz puts the PTY into
     // raw/no-echo mode itself before sending ZRINIT (same as when a user runs
     // Launch rz exactly as a user would in the interactive terminal — NO manual
@@ -10485,6 +10526,9 @@ async fn main() {
     };
 
     log("AppState initialized");
+
+    // 启动即注册在线，此后每 30 秒一次：GUI 的空闲自动锁在心跳有效期内跳过。
+    spawn_presence_heartbeat();
 
     // SECURITY: The MCP server no longer reads the vault passphrase from the
     // OS keyring or auto-unlocks the vault. Instead, all credential access is

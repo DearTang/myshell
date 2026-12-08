@@ -273,7 +273,7 @@ impl TaskStore {
     }
 
     fn lock_record(&self, task_id: &str) -> Result<fs::File, String> {
-        use fs2::FileExt;
+        use fs4::fs_std::FileExt;
         let dir = self.task_dir(task_id)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let lock = OpenOptions::new()

@@ -506,6 +506,19 @@ impl ZmodemReceiver {
                         }
                     }
                 }
+                // 叶子也要检查：只查 parent 时，预先放在目标目录里的同名
+                // 符号链接会在 truncate 时被跟随，写穿到链接指向的文件
+                // （path_safety 的承诺是“含叶子”）。
+                if let Err(e) =
+                    crate::path_safety::ensure_no_symlink_components_sync(std::path::Path::new(p))
+                {
+                    actions
+                        .events
+                        .push(RxEvent::Error(format!("拒绝写入: {}", e)));
+                    actions.send = self.build_hex_header(frame_type::ZSKIP, [0, 0, 0, 0]);
+                    self.state = RxState::WaitingZfile;
+                    return (actions, None);
+                }
                 match std::fs::OpenOptions::new()
                     .create(true)
                     .write(true)
@@ -899,6 +912,29 @@ impl ZmodemReceiver {
                 // disk task — signaled via the RxEvent::FileComplete event
                 // (the reader loop sends DiskJob::Flush / Close).
                 self.in_zdata = false;
+                // 完整性校验：ZEOF 只说明发送端“认为”结束，不保证字节数。
+                // 此前短读（链路截断 / 发送端中途放弃）也被当成 FileComplete，
+                // 用户在磁盘上拿到一个静默损坏的文件。不完整就走 Error：
+                // 调用方会关闭磁盘任务（已写入的部分保留）并结束本次会话。
+                if self.file_size > 0 && self.bytes_written != self.file_size {
+                    let msg = format!(
+                        "文件不完整：收到 {} 字节，应为 {} 字节（已写入的部分保留）",
+                        self.bytes_written, self.file_size
+                    );
+                    log::warn!(
+                        "[zmodem_rx] ZEOF 校验失败: {} (file {:?})",
+                        msg,
+                        self.current_filename
+                    );
+                    actions.events.push(RxEvent::Progress {
+                        written: self.bytes_written,
+                        total: self.file_size,
+                    });
+                    actions.events.push(RxEvent::Error(msg));
+                    self.cleanup_file();
+                    self.state = RxState::WaitingZfile;
+                    return true;
+                }
                 log::warn!(
                     "[zmodem_rx] ZEOF received: file {:?} complete ({} bytes, expected {})",
                     self.current_filename,
@@ -1004,6 +1040,32 @@ impl ZmodemReceiver {
                     let payload = zdle_decode(&b[payload_start..payload_end]);
 
                     if !payload.is_empty() {
+                        // 发送端在 ZFILE 里声明的大小是权威值：多出来的字节不能
+                        // 写盘（否则远端可以用伪造的小文件把磁盘写爆）。截到声明
+                        // 大小后报错，调用方关闭磁盘任务、结束本次会话；已写入的
+                        // 部分保留。声明 0（空文件）同样生效——合法的空文件不会
+                        // 再发数据 subpacket，跳过检查等于给伪造者一个无限写盘洞。
+                        if self.bytes_written + payload.len() as u64 > self.file_size {
+                            let allowed =
+                                self.file_size.saturating_sub(self.bytes_written) as usize;
+                            self.pending_write
+                                .extend_from_slice(&payload[..allowed.min(payload.len())]);
+                            actions.events.push(RxEvent::Progress {
+                                written: self.file_size,
+                                total: self.file_size,
+                            });
+                            actions.events.push(RxEvent::Error(format!(
+                                "文件超过声明大小（{} 字节），已截断并中止",
+                                self.file_size
+                            )));
+                            self.cleanup_file();
+                            // 必须推进扫描位置：否则下一轮会把同一个 subpacket
+                            // 再解一次，而此时 bytes_written 已清零、file_size 已
+                            // 归零，大小检查失效，多出的字节仍会写盘。
+                            self.scan_pos = after_marker + crc_consumed;
+                            self.in_zdata = false;
+                            return true;
+                        }
                         self.pending_write.extend_from_slice(&payload);
                         self.bytes_written += payload.len() as u64;
                     }
@@ -1434,6 +1496,99 @@ mod tests {
         );
         let pending = rx.take_pending_write();
         assert_eq!(pending, vec![b'a', 0x18, b'b'], "decoded payload mismatch");
+        let _ = std::fs::remove_file(save_path);
+    }
+
+    /// 短读（发送端在声明大小之前发 ZEOF）必须报 Error，不能再报 FileComplete
+    /// —— 否则用户在磁盘上拿到一个静默损坏的文件。
+    #[test]
+    fn short_transfer_at_zeof_is_an_error() {
+        let mut rx = ZmodemReceiver::new();
+        let _ = rx.feed(&hex_header(frame_type::ZRQINIT));
+        let _ = rx.feed(&zfile_frame("short.bin", 10));
+        let save_path = std::env::temp_dir().join("zmodem_rx_test_short.bin");
+        let (_, file) = rx.accept_offer(&Some(save_path.to_string_lossy().to_string()));
+        assert!(file.is_some());
+
+        let mut zdata = vec![ZPAD, ZPAD, ZDLE, ZBIN32];
+        zdata.extend_from_slice(&[0x0a, 0x00, 0x00, 0x00, 0x00, 1, 2, 3, 4]);
+        zdata.extend_from_slice(b"abcd");
+        zdata.extend_from_slice(&[ZDLE, subpkt_end::ZCRCE, 0x00, 0x00, 0x00, 0x00]);
+        let _ = rx.feed(&zdata);
+
+        let actions = rx.feed(&hex_header(frame_type::ZEOF));
+        assert!(
+            actions
+                .events
+                .iter()
+                .any(|e| matches!(e, RxEvent::Error(_))),
+            "short file must surface an error, got {:?}",
+            actions.events
+        );
+        assert!(
+            !actions
+                .events
+                .iter()
+                .any(|e| matches!(e, RxEvent::FileComplete { .. })),
+            "must not claim completion for a short file"
+        );
+        let _ = std::fs::remove_file(save_path);
+    }
+
+    /// 超过 ZFILE 声明大小的 payload 必须在写盘前中止（防远端用伪造的小文件
+    /// 把本地磁盘写爆），多出的字节不能进入磁盘任务。
+    #[test]
+    fn oversized_payload_aborts_before_writing_extra_bytes() {
+        let mut rx = ZmodemReceiver::new();
+        let _ = rx.feed(&hex_header(frame_type::ZRQINIT));
+        let _ = rx.feed(&zfile_frame("small.bin", 4));
+        let save_path = std::env::temp_dir().join("zmodem_rx_test_oversize.bin");
+        let (_, file) = rx.accept_offer(&Some(save_path.to_string_lossy().to_string()));
+        assert!(file.is_some());
+
+        let mut zdata = vec![ZPAD, ZPAD, ZDLE, ZBIN32];
+        zdata.extend_from_slice(&[0x0a, 0x00, 0x00, 0x00, 0x00, 1, 2, 3, 4]);
+        zdata.extend_from_slice(b"abcde"); // 5 字节 > 声明的 4
+        zdata.extend_from_slice(&[ZDLE, subpkt_end::ZCRCE, 0x00, 0x00, 0x00, 0x00]);
+        let actions = rx.feed(&zdata);
+        assert!(
+            actions
+                .events
+                .iter()
+                .any(|e| matches!(e, RxEvent::Error(_))),
+            "oversized payload must abort, got {:?}",
+            actions.events
+        );
+        let pending = rx.take_pending_write();
+        assert_eq!(pending, b"abcd", "extra byte must not reach the disk task");
+        let _ = std::fs::remove_file(save_path);
+    }
+
+    /// 声明 0 字节的 offer 收到任何数据都必须中止：合法的空文件不会再发
+    /// 数据 subpacket，放任 0 大小跳过检查等于给伪造者留一个无限写盘洞。
+    #[test]
+    fn zero_size_offer_rejects_any_payload() {
+        let mut rx = ZmodemReceiver::new();
+        let _ = rx.feed(&hex_header(frame_type::ZRQINIT));
+        let _ = rx.feed(&zfile_frame("empty.bin", 0));
+        let save_path = std::env::temp_dir().join("zmodem_rx_test_zero.bin");
+        let (_, file) = rx.accept_offer(&Some(save_path.to_string_lossy().to_string()));
+        assert!(file.is_some());
+
+        let mut zdata = vec![ZPAD, ZPAD, ZDLE, ZBIN32];
+        zdata.extend_from_slice(&[0x0a, 0x00, 0x00, 0x00, 0x00, 1, 2, 3, 4]);
+        zdata.extend_from_slice(b"x");
+        zdata.extend_from_slice(&[ZDLE, subpkt_end::ZCRCE, 0x00, 0x00, 0x00, 0x00]);
+        let actions = rx.feed(&zdata);
+        assert!(
+            actions
+                .events
+                .iter()
+                .any(|e| matches!(e, RxEvent::Error(_))),
+            "data after a zero-byte offer must abort, got {:?}",
+            actions.events
+        );
+        assert_eq!(rx.take_pending_write(), b"", "no byte may reach the disk task");
         let _ = std::fs::remove_file(save_path);
     }
 

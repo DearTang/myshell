@@ -43,6 +43,13 @@ static MCP_TASKS: std::sync::LazyLock<mcp_tasks::TaskStore> =
 
 static CONNECTION_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 最近一次 MCP 心跳的 epoch 毫秒（0 = 从未）。
+///
+/// MCP server 每 30 秒发一次 `mcp_presence` IPC。前端空闲自动锁在触发前
+/// 查询它：MCP 客户端在线时跳过锁定，否则用户静置会让正在工作的 MCP 工具
+/// 撞上 vault_locked（虽然会置前解锁窗，但长任务已经被打断）。
+static MCP_PRESENCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 // GUI is authoritative. Grants are bound to one MCP client instance and one
 // stable connection id, so another client or a same-named connection cannot
 // inherit a confirmation. The map is in-memory and dies with the GUI process.
@@ -128,6 +135,13 @@ fn mcp_check_session_allowed(
         return false;
     };
     mcp_session_grant_live(&connection_id, &client_instance_id)
+}
+
+/// 最近一次 MCP 心跳的 epoch 毫秒（0 = 从未）。前端空闲自动锁触发前调用：
+/// MCP 客户端在线时跳过锁定，避免把正在使用的工具锁到 vault_locked。
+#[tauri::command]
+fn mcp_presence_state() -> u64 {
+    MCP_PRESENCE_MS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Frontend → Rust task events. Output is base64 so chunk boundaries cannot
@@ -480,6 +494,14 @@ fn copy_connection(state: State<AppState>, src_id: String) -> Result<ConnectionC
     }
 
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    // 私钥正文不在 get_all_connections 的返回里（ConnectionConfig 的
+    // private_key_pem 是 skip_serializing），而 save_connection 只按新 id 查
+    // 既有加密列——新 id 查不到就写 NULL，复制出的密钥连接因此无法认证。
+    // 显式把源私钥读进新配置，交给 save_connection 加密写入新 id。
+    if cfg.auth_method == "key" && !cfg.use_agent && cfg.has_private_key {
+        cfg.private_key_pem =
+            db::get_private_key_pem(&db, &key, &src_id).map_err(|e| e.to_string())?;
+    }
     db::save_connection(&db, &key, &cfg).map_err(|e| e.to_string())?;
     Ok(cfg)
 }
@@ -502,12 +524,22 @@ fn strip_name_suffix(name: &str) -> String {
 // ============ Encrypted Import/Export ============
 //
 // Dump format: JSON envelope with base64-encoded salt/nonce/ciphertext.
-// Plaintext is the serde_json serialization of `Vec<ConnectionConfig>` with
-// the password field populated from the keyring so the dump is self-
-// contained on the import side. AES-256-GCM + PBKDF2-HMAC-SHA256 (200k
-// iterations) — see `crypto.rs` for parameters.
+// Plaintext is a JSON object: schema / exported_at / folders plus a
+// `connections` array. Import deserializes that array into
+// `Vec<ConnectionConfig>`; export does NOT serialize `ConnectionConfig`
+// directly (see `export_connection_json`).
+// AES-256-GCM + PBKDF2-HMAC-SHA256 — see `crypto.rs` for parameters.
 
-#[derive(Serialize, Deserialize)]
+/// Import-side dump shape.
+///
+/// Export deliberately does not reuse this type. `ConnectionConfig` marks
+/// `password` / `key_passphrase` / `proxy_password` / `private_key_pem` as
+/// `skip_serializing` so they can never cross the IPC boundary into the
+/// webview; serializing a `ConnectionConfig` dump therefore silently dropped
+/// every credential — the backup reported success and restore had nothing to
+/// restore. Export injects those keys into the JSON object by hand, keeping
+/// the same field names so old dumps still import.
+#[derive(Deserialize)]
 struct ConnectionDump {
     /// Schema/format bump — bump on incompatible plaintext shape changes.
     /// Currently always 1.
@@ -519,6 +551,32 @@ struct ConnectionDump {
     /// a round-trip. Missing on imports from older dumps.
     #[serde(default)]
     folders: Vec<String>,
+}
+
+/// Serialize one connection for the backup dump, re-adding the four fields
+/// `ConnectionConfig` skips (`password`, `key_passphrase`, `proxy_password`,
+/// `private_key_pem`). Field names match the old format exactly.
+fn export_connection_json(
+    conn: &ConnectionConfig,
+    private_key_pem: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(conn).map_err(|e| format!("JSON encode: {e}"))?;
+    let obj = value
+        .as_object_mut()
+        .ok_or_else(|| "JSON encode: connection is not an object".to_string())?;
+    if let Some(p) = conn.password.as_deref() {
+        obj.insert("password".into(), p.into());
+    }
+    if let Some(p) = conn.key_passphrase.as_deref() {
+        obj.insert("key_passphrase".into(), p.into());
+    }
+    if let Some(p) = conn.proxy_password.as_deref() {
+        obj.insert("proxy_password".into(), p.into());
+    }
+    if let Some(p) = private_key_pem {
+        obj.insert("private_key_pem".into(), p.into());
+    }
+    Ok(value)
 }
 
 /// Outcome of `export_connections`.
@@ -552,6 +610,7 @@ fn export_connections(
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let mut conns = db::get_all_connections(&db, &key).map_err(|e| e.to_string())?;
         let mut missing: Vec<String> = Vec::new();
+        let mut exported: Vec<serde_json::Value> = Vec::with_capacity(conns.len());
         // Populate each config's transient password from the keyring so the
         // dump is importable on a fresh machine. Anything other than a clean
         // read is recorded so the UI can warn — the dump is written either way
@@ -588,21 +647,43 @@ fn export_connections(
                     }
                 }
             }
+            // 私钥正文不在 get_all_connections 的返回里（ConnectionConfig 的
+            // private_key_pem 是 skip_serializing，刻意不进 webview），备份必须
+            // 单独从加密列读一次，否则导出文件里根本没有 key。
+            let pem = if c.auth_method == "key" && !c.use_agent {
+                match db::get_private_key_pem(&db, &key, &c.id) {
+                    Ok(Some(pem)) => Some(pem),
+                    Ok(None) => {
+                        if c.has_private_key {
+                            missing.push(format!("{label} — 私钥缺失"));
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        log::warn!("[export] 读取 {} 的私钥失败: {}", label, e);
+                        missing.push(format!("{label} — 私钥读取失败（{e}）"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            exported.push(export_connection_json(c, pem.as_deref())?);
         }
         let folders = db::list_folders(&db).map_err(|e| e.to_string())?;
-        (conns, folders, missing)
+        (exported, folders, missing)
     };
 
     let count = connections.len();
-    let dump = ConnectionDump {
-        schema: 1,
-        exported_at: std::time::SystemTime::now()
+    let dump = serde_json::json!({
+        "schema": 1,
+        "exported_at": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
-        connections,
-        folders,
-    };
+        "connections": connections,
+        "folders": folders,
+    });
     let plaintext = serde_json::to_vec(&dump).map_err(|e| format!("JSON encode: {}", e))?;
     let envelope = crypto::encrypt(&plaintext, &passphrase)?;
     std::fs::write(&path, envelope).map_err(|e| format!("write {}: {}", path, e))?;
@@ -2427,7 +2508,10 @@ fn apply_gpu_pref_if_disabled() {
 /// Security: historically this command accepted any path and returned any
 /// file's contents to the frontend, which combined with `csp: null` made it
 /// a complete arbitrary-file-read primitive (e.g. `~/.ssh/id_rsa`,
-/// `%APPDATA%\myshell\dek.enc`). We now constrain it:
+/// `%APPDATA%\myshell\dek.enc`) — and it did so **while the vault was
+/// locked**, unlike `read_file_base64`. We now constrain it:
+///   0. Vault must be unlocked (`require_dek`) — the key picker only exists
+///      inside the connection dialog, which needs an unlocked vault anyway.
 ///   1. Size cap of 1 MiB — PEM keys are <100 KB, anything bigger is suspect.
 ///   2. Content must start with the PEM armor marker `-----BEGIN`.
 ///   3. NUL bytes in the path are rejected (block PATH-truncation tricks).
@@ -2435,8 +2519,9 @@ fn apply_gpu_pref_if_disabled() {
 ///      the path back to the frontend, so this can't double as a file
 ///      existence oracle.
 #[tauri::command]
-fn read_text_file(path: String) -> Result<String, String> {
+fn read_text_file(state: State<'_, AppState>, path: String) -> Result<String, String> {
     use std::io::Read;
+    require_dek(&state)?;
     if path.bytes().any(|b| b == 0) {
         return Err("无效路径".to_string());
     }
@@ -3154,7 +3239,14 @@ async fn ssh_connect(
     window: tauri::WebviewWindow,
     mut config: ConnectionConfig,
 ) -> Result<String, String> {
-    let target = format!("{}@{}:{}", config.username, config.host, config.port);
+    // 日志里的连接目标按 redact 规则掩码：完整 user@host:port 会落盘留存，
+    // 与 ftp.rs / reset_known_host 的脱敏口径保持一致。
+    let target = format!(
+        "{}@{}:{}",
+        redact::user(&config.username),
+        redact::host(&config.host),
+        config.port
+    );
     log::info!(
         "[ssh] connect requested: {} (auth={}, proxy={})",
         target,
@@ -4127,6 +4219,11 @@ async fn forward_stop(state: State<'_, AppState>, id: String) -> Result<(), Stri
 struct ServerInfo {
     os_pretty: String,
     kernel: String,
+    /// `hostname` (fallback `/proc/sys/kernel/hostname`). Empty when both fail.
+    hostname: String,
+    /// CPU model from `/proc/cpuinfo` (`model name`, ARM `Hardware`). Empty
+    /// when the kernel exposes none (e.g. restricted containers).
+    cpu_model: String,
     cpu_cores: u32,
     /// MemTotal from `/proc/meminfo` (kB × 1024); `free -b` fallback on
     /// systems where /proc is unreadable.
@@ -4172,6 +4269,17 @@ struct ServerInfo {
     /// A cheap liveness/latency signal that needs no extra tooling.
     /// 0 when the measurement failed (no /dev/tcp, restricted shell).
     latency_ms: u32,
+    /// 1/5/15-minute load averages from `/proc/loadavg`.
+    loadavg_1: f32,
+    loadavg_5: f32,
+    loadavg_15: f32,
+    /// Swap from `/proc/meminfo` (kB × 1024); `free -b` `Swap:` row fallback.
+    swap_total_bytes: u64,
+    swap_used_bytes: u64,
+    /// Seconds since boot (`/proc/uptime`, whole seconds).
+    uptime_secs: u64,
+    /// Number of process directories under `/proc` at probe time.
+    processes: u32,
     /// True when the last refresh timed out — the frontend should grey out
     /// the values to signal staleness.
     stale: bool,
@@ -4180,6 +4288,11 @@ struct ServerInfo {
 /// Combined probe script — runs in a single exec round-trip (~1s due to the
 /// sleep between /proc/stat samples). All sections are delimited by `=TAG=`
 /// markers so the parser can slice without relying on line counts.
+///
+/// Extra identity/health sections: `=HN=` hostname, `=CM=` CPU model (the
+/// `model name` key on x86, `Hardware` on ARM — `/proc/cpuinfo` never has
+/// both), `=LA=` load averages, `=UP=` uptime seconds, `=PC=` process count
+/// (`/proc/<pid>` directories; cheap and portable, unlike `ps`).
 ///
 /// Memory reads `/proc/meminfo` directly: the kernel generates it, so the
 /// keys are always English and the unit always kB regardless of the server's
@@ -4220,8 +4333,13 @@ struct ServerInfo {
 /// number.
 const SERVER_INFO_SCRIPT: &str = r#"echo "=OS="; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -sr
 echo "=K="; uname -r
+echo "=HN="; hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null
+echo "=CM="; awk -F: '/^(model name|Hardware)/{sub(/^[ \t]+/,"",$2); if ($2 != "") {print $2; exit}}' /proc/cpuinfo 2>/dev/null
 echo "=C="; nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo
-echo "=M="; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable):/' /proc/meminfo 2>/dev/null || LC_ALL=C free -b 2>/dev/null
+echo "=M="; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):/' /proc/meminfo 2>/dev/null || LC_ALL=C free -b 2>/dev/null
+echo "=LA="; cat /proc/loadavg 2>/dev/null
+echo "=UP="; cut -d. -f1 /proc/uptime 2>/dev/null
+echo "=PC="; ls -d /proc/[0-9]* 2>/dev/null | wc -l
 echo "=DT="; df -B1 2>/dev/null | awk 'NR>1 && $1 ~ /^\/dev\// {print $2,$3}'
 echo "=DM="; df -h 2>/dev/null | awk 'NR>1 && $1 ~ /^\/dev\// {sub(/%/,"",$5); print $1,$2,$3,$5,$6}'
 echo "=N1="; awk 'NR>2 {sub(/:/,"",$1); if ($1 !~ /^(lo|veth|docker|br-|tun|tap|virbr)/) {r+=$2; t+=$10}} END {print r+0, t+0}' /proc/net/dev 2>/dev/null
@@ -4281,6 +4399,8 @@ async fn ssh_get_server_info(
             return Ok(ServerInfo {
                 os_pretty: "unknown".into(),
                 kernel: "unknown".into(),
+                hostname: String::new(),
+                cpu_model: String::new(),
                 cpu_cores: 0,
                 mem_total_bytes: 0,
                 mem_used_bytes: 0,
@@ -4299,6 +4419,13 @@ async fn ssh_get_server_info(
                 net_rx_bps: 0,
                 net_tx_bps: 0,
                 latency_ms: 0,
+                loadavg_1: 0.0,
+                loadavg_5: 0.0,
+                loadavg_15: 0.0,
+                swap_total_bytes: 0,
+                swap_used_bytes: 0,
+                uptime_secs: 0,
+                processes: 0,
                 stale: true,
             });
         }
@@ -4333,6 +4460,10 @@ fn parse_server_info(raw: &str) -> ServerInfo {
         .unwrap_or("")
         .to_string();
     let kernel = section(raw, "=K=").lines().next().unwrap_or("").to_string();
+    let hostname = section(raw, "=HN=").trim().to_string();
+    // CPU model: `model name` on x86, `Hardware` on ARM. Empty when neither
+    // is exposed (some containers), never a fabricated string.
+    let cpu_model = section(raw, "=CM=").trim().to_string();
     let cpu_cores = section(raw, "=C=")
         .lines()
         .next()
@@ -4354,6 +4485,8 @@ fn parse_server_info(raw: &str) -> ServerInfo {
     let mut mi_buffers: u64 = 0;
     let mut mi_cached: u64 = 0;
     let mut mi_sreclaimable: u64 = 0;
+    let mut mi_swap_total: u64 = 0;
+    let mut mi_swap_free: u64 = 0;
     for line in mem_section.lines() {
         let (key, val) = match line.split_once(':') {
             Some(kv) => kv,
@@ -4375,6 +4508,8 @@ fn parse_server_info(raw: &str) -> ServerInfo {
             "Buffers" => mi_buffers = bytes,
             "Cached" => mi_cached = bytes,
             "SReclaimable" => mi_sreclaimable = bytes,
+            "SwapTotal" => mi_swap_total = bytes,
+            "SwapFree" => mi_swap_free = bytes,
             _ => {}
         }
     }
@@ -4425,6 +4560,20 @@ fn parse_server_info(raw: &str) -> ServerInfo {
                 Some((total, used))
             })
             .unwrap_or((0, 0))
+    };
+
+    // Swap: /proc/meminfo primary (`SwapTotal − SwapFree`), `free -b`'s
+    // `Swap:` row (total used free) only when meminfo yielded nothing.
+    let (swap_total, swap_used) = if mi_swap_total > 0 {
+        (mi_swap_total, mi_swap_total.saturating_sub(mi_swap_free))
+    } else if let Some(line) = mem_section.lines().find(|l| l.starts_with("Swap:")) {
+        let v: Vec<&str> = line.split_whitespace().collect();
+        (
+            v.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+            v.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+        )
+    } else {
+        (0, 0)
     };
 
     // =DT= is two columns (total used) per partition in raw bytes; we sum
@@ -4486,9 +4635,24 @@ fn parse_server_info(raw: &str) -> ServerInfo {
         .and_then(|l| l.trim().parse::<u32>().ok())
         .unwrap_or(0);
 
+    // /proc/loadavg: "0.12 0.34 0.56 1/234 5678" — only the first three
+    // tokens are load averages; missing tokens stay 0.
+    let mut load = section(raw, "=LA=")
+        .split_whitespace()
+        .take(3)
+        .map(|v| v.parse::<f32>().unwrap_or(0.0));
+    let loadavg_1 = load.next().unwrap_or(0.0);
+    let loadavg_5 = load.next().unwrap_or(0.0);
+    let loadavg_15 = load.next().unwrap_or(0.0);
+
+    let uptime_secs = section(raw, "=UP=").trim().parse::<u64>().unwrap_or(0);
+    let processes = section(raw, "=PC=").trim().parse::<u32>().unwrap_or(0);
+
     ServerInfo {
         os_pretty,
         kernel,
+        hostname,
+        cpu_model,
         cpu_cores,
         mem_total_bytes: mem_total,
         mem_used_bytes: mem_used,
@@ -4507,6 +4671,13 @@ fn parse_server_info(raw: &str) -> ServerInfo {
         net_rx_bps,
         net_tx_bps,
         latency_ms,
+        loadavg_1,
+        loadavg_5,
+        loadavg_15,
+        swap_total_bytes: swap_total,
+        swap_used_bytes: swap_used,
+        uptime_secs,
+        processes,
         stale: false,
     }
 }
@@ -4577,6 +4748,70 @@ fn pct(used: u64, total: u64) -> f32 {
 #[cfg(test)]
 mod server_info_tests {
     use super::*;
+
+    /// 主机名 / CPU 型号 / 负载 / 运行时长 / 进程数逐字段锁定：
+    /// `/proc/loadavg` 的 1/5/15 三个值不能串位，`=PC=` 与 `=UP=` 也不能
+    /// 被相邻段吞掉（section 以 `\n=` 切分，尾部换行是段边界）。
+    #[test]
+    fn identity_and_health_sections_parse() {
+        let raw = "=OS=\nUbuntu 24.04 LTS\n\
+                   =K=\n6.8.0-31-generic\n\
+                   =HN=\nprod-web-01\n\
+                   =CM=\nIntel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz\n\
+                   =C=\n16\n\
+                   =LA=\n0.52 0.41 0.33 2/345 6789\n\
+                   =UP=\n93784\n\
+                   =PC=\n   183\n";
+        let info = parse_server_info(raw);
+        assert_eq!(info.hostname, "prod-web-01");
+        assert_eq!(info.cpu_model, "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz");
+        assert!((info.loadavg_1 - 0.52).abs() < 0.001);
+        assert!((info.loadavg_5 - 0.41).abs() < 0.001);
+        assert!((info.loadavg_15 - 0.33).abs() < 0.001);
+        assert_eq!(info.uptime_secs, 93784);
+        assert_eq!(info.processes, 183);
+    }
+
+    /// Swap 走 meminfo 主路径：used = SwapTotal − SwapFree。
+    #[test]
+    fn swap_from_meminfo() {
+        let raw = "=M=\nMemTotal:         8192000 kB\n\
+                   MemFree:          1164000 kB\n\
+                   MemAvailable:     6000000 kB\n\
+                   SwapTotal:        2097152 kB\n\
+                   SwapFree:         1048576 kB\n";
+        let info = parse_server_info(raw);
+        assert_eq!(info.swap_total_bytes, 2097152 * 1024);
+        assert_eq!(info.swap_used_bytes, 1048576 * 1024);
+    }
+
+    /// /proc 不可读时 `free -b` 的 `Swap:` 行（total used free）兜底；
+    /// 这里 used 直接取第三列，不能误用 total − free 去推（free 的 free
+    /// 列与 Mem 的 available 语义不同）。
+    #[test]
+    fn swap_from_free_fallback() {
+        let raw = "=M=\n               total        used        free      shared  buff/cache   available\n\
+                   Mem:     16266356000  4194304000  2097152000   268435456  8589934592  11534336000\n\
+                   Swap:     2147483648  1073741824  1073741824\n";
+        let info = parse_server_info(raw);
+        assert_eq!(info.swap_total_bytes, 2147483648);
+        assert_eq!(info.swap_used_bytes, 1073741824);
+    }
+
+    /// 缺段 / 老版本服务器 → 新字段归零，不 panic。
+    #[test]
+    fn missing_health_sections_are_zero() {
+        let info = parse_server_info("=OS=\nLinux\n");
+        assert_eq!(info.hostname, "");
+        assert_eq!(info.cpu_model, "");
+        assert_eq!(info.loadavg_1, 0.0);
+        assert_eq!(info.loadavg_5, 0.0);
+        assert_eq!(info.loadavg_15, 0.0);
+        assert_eq!(info.swap_total_bytes, 0);
+        assert_eq!(info.swap_used_bytes, 0);
+        assert_eq!(info.uptime_secs, 0);
+        assert_eq!(info.processes, 0);
+    }
 
     /// /proc/meminfo is the primary source: kernel-generated English keys in
     /// kB — immune to the server's locale (zh_CN `free` prints `内存：`,
@@ -5052,7 +5287,12 @@ async fn ftp_connect(
         config.proxy_password =
             secrets::get_proxy_password(&config.id, &key)?.map(|p| p.to_string());
     }
-    let target = format!("{}@{}:{}", config.username, config.host, port);
+    let target = format!(
+        "{}@{}:{}",
+        redact::user(&config.username),
+        redact::host(&config.host),
+        port
+    );
     let result = ftp::connect(&config).await;
     match &result {
         Ok(_) => log::info!("[ftp] connected to {}", target),
@@ -6188,6 +6428,43 @@ fn publish_port_file(path: &std::path::Path, port: u16, token: &str) -> std::io:
     }
 }
 
+/// 启动期的致命错误：日志 + 让用户看见原因，然后退出。
+///
+/// 之前 `db::init_db().expect(...)` 直接 panic：数据库损坏、配置目录只读、
+/// 磁盘满都会在窗口出现前崩掉，用户只看到进程消失，也走不到后面的备份/
+/// 回滚逻辑。这里把错误变成可读文案；Windows 用原生 MessageBox（不依赖
+/// Tauri 窗口），其它平台走 stderr + 退出码。
+#[cfg(windows)]
+fn fatal_startup_error(message: &str) -> ! {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL};
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    log::error!("[startup] {}", message);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("MyShell 启动失败").as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL | MB_SETFOREGROUND,
+        );
+    }
+    std::process::exit(1);
+}
+
+#[cfg(not(windows))]
+fn fatal_startup_error(message: &str) -> ! {
+    eprintln!("[startup] {message}");
+    log::error!("[startup] {}", message);
+    std::process::exit(1);
+}
+
 pub fn run() {
     // GPU acceleration escape hatch — MUST run before any window is created.
     // WebView2 reads WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS once during its
@@ -6236,7 +6513,15 @@ pub fn run() {
         log::info!("[startup] {}", msg);
     }
 
-    let conn = db::init_db().expect("Failed to initialize database");
+    let conn = match db::init_db() {
+        Ok(conn) => conn,
+        Err(e) => fatal_startup_error(&format!(
+            "无法打开数据库：{e}\n\n\
+             可能原因：数据库损坏、配置目录不可写或磁盘已满。\n\
+             可从备份目录恢复后重试：{}",
+            backup::backup_root_display()
+        )),
+    };
     log::info!("[startup] database initialized");
     // v0.1 → v0.2 schema migration (group_name rename, conn_type/ftp_*
     // columns, drop plaintext password column). v0.2 → vault migration
@@ -6284,6 +6569,7 @@ pub fn run() {
             mcp_task_cancel,
             mcp_set_session_allowed,
             mcp_check_session_allowed,
+            mcp_presence_state,
             audit_get_settings,
             audit_save_settings,
             audit_list_entries,
@@ -6804,7 +7090,14 @@ fn handle_ipc_connection(
     let cmd: serde_json::Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(reader.get_mut(), "{{\"ok\":false,\"error\":\"invalid JSON: {}\"}}", e);
+            // 错误文本可能含引号/换行，直接格式化会生成畸形 JSON；交给
+            // serde_json 编码后再写，客户端始终能解析到 ok=false。
+            let response = serde_json::json!({
+                "ok": false,
+                "error": format!("invalid JSON: {e}"),
+            })
+            .to_string();
+            let _ = writeln!(reader.get_mut(), "{}", response);
             return;
         }
     };
@@ -6834,6 +7127,17 @@ fn handle_ipc_connection(
                                     "capabilities": ["connection_list", "resolve_connection", "check_session_allowed"],
                                 });
                                 let _ = writeln!(reader.get_mut(), "{}", response);
+                            }
+                            // MCP server 的心跳：只更新时间戳，不带任何连接信息。
+                            // 前端自动锁据此判断「MCP 客户端仍在运行」。
+                            "mcp_presence" => {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                MCP_PRESENCE_MS
+                                    .store(now, std::sync::atomic::Ordering::Relaxed);
+                                let _ = writeln!(reader.get_mut(), "{{\"ok\":true}}");
                             }
                             "connection_list" | "resolve_connection" => {
                                 let state = ipc_handle.state::<AppState>();
@@ -7642,6 +7946,61 @@ fn drain_all_sessions(app_handle: &tauri::AppHandle) {
     }
     for tx in &serial_senders {
         let _ = tx.send(crate::serial::SerialCommand::Disconnect);
+    }
+}
+
+#[cfg(test)]
+mod export_dump_tests {
+    use super::*;
+
+    fn sample_connection() -> ConnectionConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": "c1",
+            "name": "prod",
+            "host": "10.0.0.1",
+            "port": 22,
+            "username": "root",
+            "auth_method": "key",
+            "created_at": "0",
+            "use_agent": false,
+            "password": "pw",
+            "key_passphrase": "kp",
+            "proxy_password": "pp"
+        }))
+        .expect("sample connection")
+    }
+
+    /// 导出必须保留 ConnectionConfig 刻意跳过的四个字段；否则备份“成功”
+    /// 但换机恢复时凭据全空。
+    #[test]
+    fn export_json_keeps_credentials_that_connection_config_skips() {
+        let conn = sample_connection();
+        // 前提：直接序列化 ConnectionConfig 确实丢掉这些字段。
+        let plain = serde_json::to_value(&conn).expect("serialize");
+        assert!(plain.get("password").is_none());
+        assert!(plain.get("private_key_pem").is_none());
+
+        let exported =
+            export_connection_json(&conn, Some("-----BEGIN KEY-----")).expect("export");
+        assert_eq!(exported["password"], "pw");
+        assert_eq!(exported["key_passphrase"], "kp");
+        assert_eq!(exported["proxy_password"], "pp");
+        assert_eq!(exported["private_key_pem"], "-----BEGIN KEY-----");
+        assert_eq!(exported["host"], "10.0.0.1");
+    }
+
+    /// 导出的 JSON 必须能被旧导入结构（ConnectionConfig）反序列化——备份格式
+    /// 保持向后兼容，旧版本也能读新文件。
+    #[test]
+    fn export_json_still_imports_as_connection_config() {
+        let conn = sample_connection();
+        let exported = export_connection_json(&conn, Some("PEM")).expect("export");
+        let back: ConnectionConfig = serde_json::from_value(exported).expect("import");
+        assert_eq!(back.password.as_deref(), Some("pw"));
+        assert_eq!(back.key_passphrase.as_deref(), Some("kp"));
+        assert_eq!(back.private_key_pem.as_deref(), Some("PEM"));
+        assert_eq!(back.proxy_password.as_deref(), Some("pp"));
+        assert_eq!(back.id, "c1");
     }
 }
 

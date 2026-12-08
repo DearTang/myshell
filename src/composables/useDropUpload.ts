@@ -432,6 +432,10 @@ export function useDropUpload(deps: DropUploadDeps): DropUploadController {
   function hitSelf(physX: number, physY: number): boolean {
     const el = panelEl.value;
     if (!el) return false;
+    // 所有标签面板都保持挂载（tab-stack.is-hidden），隐藏面板的 rect 仍在
+    // 屏幕上与活动面板重叠。不看可见性的话，一次拖入会同时命中隐藏的终端
+    // 面板与当前面板（双上传）。
+    if (el.closest(".tab-stack.is-hidden")) return false;
     const dpr = window.devicePixelRatio || 1;
     const x = physX / dpr;
     const y = physY / dpr;

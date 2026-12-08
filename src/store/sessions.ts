@@ -5,6 +5,7 @@ import { reactive, ref } from "vue";
 import type { Terminal } from "@xterm/xterm";
 import {
   type ConnectionConfig,
+  type SplitPane,
   type Tab,
   sshConnect,
   sshDisconnect,
@@ -138,6 +139,131 @@ export function setActiveTab(tabId: string | null): void {
   sessions.activeTabId = tabId;
 }
 
+/** 把标签移到指定下标（拖拽排序）。越界会夹到有效范围；原地不动直接返回。
+ *  顺序变化会被 installSessionPersistence 的 deep watch 捕获并落盘。 */
+export function moveTab(tabId: string, toIndex: number): void {
+  const from = sessions.tabs.findIndex((t) => t.id === tabId);
+  if (from < 0) return;
+  const to = Math.max(0, Math.min(sessions.tabs.length - 1, toIndex));
+  if (from === to) return;
+  const [tab] = sessions.tabs.splice(from, 1);
+  sessions.tabs.splice(to, 0, tab);
+}
+
+/** 重命名标签（会话级覆盖，不改连接配置里的名称）。空名回退到连接名，
+ *  避免出现一个无法辨认的空标签。 */
+export function renameTab(tabId: string, name: string): void {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  const fallback = tab.config?.name ?? tab.name;
+  const trimmed = name.trim();
+  patchTab(tabId, { name: trimmed || fallback });
+}
+
+// ── 终端分屏（同一标签内的第二个 pane） ──
+// 主 pane 继续用 Tab 自身的 session 字段；第二个 pane 存在 tab.split 里。
+// 广播、MCP 标签复用、命令历史都只认主 pane，分屏会话不参与，避免被当成
+// 独立标签重复注册。
+
+function patchSplit(tabId: string, patch: Partial<SplitPane>): void {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab?.split) return;
+  patchTab(tabId, { split: { ...tab.split, ...patch } });
+}
+
+/** 拆出第二个终端 pane，复用当前标签的连接配置新建一个独立 SSH 会话。 */
+export async function splitTab(tabId: string, layout: "row" | "column"): Promise<void> {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab || tab.type !== "terminal" || tab.connType !== "ssh" || tab.split) return;
+  const base = tab.config;
+  if (!base) return;
+  const config = connectionsStore.connections.find((c) => c.id === base.id) ?? base;
+  patchTab(tabId, {
+    split: { connectionId: config.id, connType: "ssh", status: "connecting", config },
+    splitLayout: layout,
+    splitRatio: tab.splitRatio ?? 0.5,
+    activePane: "split",
+  });
+  try {
+    const sessionId = await sshConnect(config);
+    patchSplit(tabId, { sessionId, status: "connected", errorMessage: undefined });
+  } catch (e) {
+    patchSplit(tabId, { status: "error", errorMessage: String(e) });
+  }
+}
+
+/** 关闭分屏：断开会话并把标签恢复为单 pane。 */
+export async function closePane(tabId: string): Promise<void> {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab?.split) return;
+  const sessionId = tab.split.sessionId;
+  patchTab(tabId, { split: undefined, splitRatio: undefined, activePane: "main" });
+  if (sessionId) {
+    try {
+      await sshDisconnect(sessionId);
+    } catch {
+      /* 尽量而为：后端断开是幂等的 */
+    }
+  }
+}
+
+/** 切换活动 pane；底栏与服务器信息条跟随它。 */
+export function setActivePane(tabId: string, pane: "main" | "split"): void {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab?.split) return;
+  patchTab(tabId, { activePane: pane });
+}
+
+/** 设置主 pane 占比（0.2–0.8），供分隔条拖拽使用。 */
+export function setSplitRatio(tabId: string, ratio: number): void {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab?.split) return;
+  patchTab(tabId, { splitRatio: Math.min(0.8, Math.max(0.2, ratio)) });
+}
+
+/** 分屏 pane 掉线：只标记它自己，不影响主 pane 的自动重连策略。 */
+export function markSplitDisconnected(tabId: string): void {
+  patchSplit(tabId, { status: "disconnected" });
+}
+
+/** 清掉分屏 pane 已消费的重连快照。 */
+export function clearSplitReconnectSnapshot(tabId: string): void {
+  patchSplit(tabId, { reconnectSnapshot: undefined });
+}
+
+/** 重连分屏 pane（重新拨号并替换 sessionId）。 */
+export async function reconnectSplit(tabId: string): Promise<void> {
+  const tab = sessions.tabs.find((t) => t.id === tabId);
+  if (!tab?.split) return;
+  const config =
+    connectionsStore.connections.find((c) => c.id === tab.split!.connectionId) ??
+    tab.split!.config;
+  if (!config) return;
+  // 与 reconnectOne 对称：先用旧会话抓快照，新 xterm 挂载时消费。
+  const snapshot = tab.split.sessionId
+    ? scrollbackSnapshot(tab.split.sessionId)
+    : undefined;
+  if (tab.split.sessionId) {
+    try {
+      await sshDisconnect(tab.split.sessionId);
+    } catch {
+      /* 旧会话可能已死 */
+    }
+  }
+  patchSplit(tabId, {
+    sessionId: undefined,
+    status: "connecting",
+    errorMessage: undefined,
+    reconnectSnapshot: snapshot,
+  });
+  try {
+    const sessionId = await sshConnect(config);
+    patchSplit(tabId, { sessionId, status: "connected" });
+  } catch (e) {
+    patchSplit(tabId, { status: "error", errorMessage: String(e) });
+  }
+}
+
 /** 清掉已消费的重连快照，避免后续重挂载重复写入。 */
 export function clearReconnectSnapshot(tabId: string): void {
   patchTab(tabId, { reconnectSnapshot: undefined });
@@ -195,29 +321,49 @@ export async function connect(config: ConnectionConfig): Promise<void> {
   }
 }
 
+/** 抓取 xterm 最近 5000 行；快照失败返回 undefined，不阻塞调用方。 */
+function scrollbackSnapshot(sessionId: string): string | undefined {
+  const term = terminalRegistry.get(sessionId);
+  if (!term) return undefined;
+  try {
+    const buf = term.buffer.active;
+    const lines: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      const line = buf.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    return lines.slice(-5000).join("\r\n");
+  } catch {
+    /* 快照失败不阻塞重连/布局切换 */
+    return undefined;
+  }
+}
+
+/** 布局切换（进入/退出多窗口）会卸载 TerminalPanel 并 dispose xterm，
+ *  未参与切换布局的标签缓冲也一起丢。切换前为每个已连接终端写一份
+ *  reconnectSnapshot，新面板挂载时消费。分屏 pane 与主 pane 各自保留。 */
+export function captureAllScrollback(): void {
+  for (const tab of sessions.tabs) {
+    if (tab.type !== "terminal" || !tab.sessionId) continue;
+    const snapshot = scrollbackSnapshot(tab.sessionId);
+    if (snapshot) patchTab(tab.id, { reconnectSnapshot: snapshot });
+    if (tab.split?.sessionId) {
+      const splitSnapshot = scrollbackSnapshot(tab.split.sessionId);
+      if (splitSnapshot) patchSplit(tab.id, { reconnectSnapshot: splitSnapshot });
+    }
+  }
+}
+
 /** 重连单个 tab。成功返回 true。优先用连接列表里的最新配置。 */
 export async function reconnectOne(tabId: string): Promise<boolean> {
   const tab = getTab(tabId);
   if (!tab || !tab.config) return false;
 
   // 抓旧终端 scrollback 快照，重连后由新 xterm 恢复（上限 5000 行）
-  let snapshot: string | undefined;
-  if (tab.type === "terminal" && tab.sessionId) {
-    const oldTerm = terminalRegistry.get(tab.sessionId);
-    if (oldTerm) {
-      try {
-        const buf = oldTerm.buffer.active;
-        const lines: string[] = [];
-        for (let i = 0; i < buf.length; i++) {
-          const line = buf.getLine(i);
-          if (line) lines.push(line.translateToString(true));
-        }
-        snapshot = lines.slice(-5000).join("\r\n");
-      } catch {
-        /* 快照失败不阻塞重连 */
-      }
-    }
-  }
+  const snapshot =
+    tab.type === "terminal" && tab.sessionId
+      ? scrollbackSnapshot(tab.sessionId)
+      : undefined;
 
   if (tab.sessionId) {
     try {
@@ -342,6 +488,13 @@ export async function closeTab(tabId: string): Promise<void> {
   manuallyClosedTabs.add(tabId);
   cancelAutoReconnect(tabId);
   const tab = getTab(tabId);
+  if (tab?.split?.sessionId) {
+    try {
+      await sshDisconnect(tab.split.sessionId);
+    } catch (e) {
+      console.error("Split disconnect error:", e);
+    }
+  }
   if (tab?.sessionId) {
     try {
       if (tab.connType === "ftp" && tab.ftpSessionId) {

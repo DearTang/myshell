@@ -170,6 +170,9 @@ export function useSftpTransferQueue(options: SftpTransferQueueOptions) {
     item.finishedAt = Date.now();
     items.value = [...items.value];
     pump();
+    // 故意不触发 onDone：取消是用户动作，队列的「完成」回调只代表自然结束。
+    // 浮层自己负责收尾（SftpPanel.onCancelTransfer 置 done），否则这里的
+    // onDone 会被测试语义判成「取消后仍回调完成」。
   }
 
   function retry(id: number): void {

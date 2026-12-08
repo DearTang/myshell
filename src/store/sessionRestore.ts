@@ -15,6 +15,8 @@ interface PersistedTab {
   connectionId: string;
   type: Tab["type"];
   connType?: ConnType;
+  /** 会话级自定义标签名（双击标签重命名）；旧数据没有该字段，回退连接名。 */
+  name?: string;
 }
 
 interface PersistedSession {
@@ -55,6 +57,7 @@ export function persistSessionTabs(): void {
       connectionId: t.connectionId!,
       type: t.type,
       connType: t.connType,
+      name: t.name,
     })),
     activeIndex: Math.max(0, activeIndex),
   };
@@ -97,7 +100,9 @@ export function restoreSessionTabs(): number {
       p.type ?? (connType === "ftp" ? "ftp" : connType === "sftp" ? "sftp" : "terminal");
     restored.push({
       id: `tab-restored-${restored.length}-${Date.now()}`,
-      name: connType === "local" ? config.name : `${config.username}@${config.host}`,
+      name:
+        p.name ??
+        (connType === "local" ? config.name : `${config.username}@${config.host}`),
       type,
       connType,
       connectionId: config.id,

@@ -30,9 +30,17 @@ import {
   getBroadcastTargets,
   callSessionAction,
   scheduleAutoReconnect,
+  captureAllScrollback,
+  splitTab,
+  closePane,
+  setActivePane,
+  setSplitRatio,
+  markSplitDisconnected,
+  reconnectSplit,
+  clearSplitReconnectSnapshot,
 } from "@/store/sessions";
 import { installSessionPersistence, restoreSessionTabs } from "@/store/sessionRestore";
-import { refreshVaultStatus, vault } from "@/composables/useVault";
+import { refreshVaultStatus, vault, useVault } from "@/composables/useVault";
 import { startMcpBridge } from "@/composables/useMcpBridge";
 import {
   autoCheckUpdates,
@@ -194,6 +202,24 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
       hint: hint("reconnect-tab"),
       run: () => { if (sessions.activeTabId) void reconnectTab(sessions.activeTabId); },
     },
+    {
+      id: "split-vertical",
+      label: "左右分屏",
+      hint: hint("split-vertical"),
+      run: () => splitActive("row"),
+    },
+    {
+      id: "split-horizontal",
+      label: "上下分屏",
+      hint: hint("split-horizontal"),
+      run: () => splitActive("column"),
+    },
+    {
+      id: "close-pane",
+      label: "收起分屏",
+      hint: hint("close-pane"),
+      run: () => closeActivePane(),
+    },
     { id: "quick-commands", label: "快捷命令", run: () => { ui.showQuickCommands = true; } },
     { id: "multi-window", label: "多窗口模式", run: () => { ui.showMultiWindowPicker = true; } },
     { id: "feedback", label: "反馈与建议", run: () => { ui.showFeedback = true; } },
@@ -206,6 +232,17 @@ async function onVaultReady(): Promise<void> {
   vault.value = "checking";
   await refreshVaultStatus();
 }
+
+// 把保险库状态机挂到应用作用域：watch(vault) 是自动锁定 watcher 的唯一挂载点，
+// 没有这次调用，设置里的「空闲自动锁定」永远不会生效。
+useVault();
+
+// 多窗口模式的 v-if 会卸载另一套 TerminalPanel（含 xterm），切换前先把
+// 每个已连接终端的 scrollback 存进 reconnectSnapshot，否则缓冲直接丢。
+watch(
+  () => ui.multiWindowMode,
+  () => captureAllScrollback(),
+);
 
 // 标签增删 / 顺序 / 活动页变化落盘，供下次启动恢复标签壳。
 installSessionPersistence();
@@ -223,11 +260,15 @@ onMounted(async () => {
     "prev-tab": () => activateRelativeTab(-1),
     "close-tab": () => { if (sessions.activeTabId) void closeTabAction(sessions.activeTabId); },
     "reconnect-tab": () => { if (sessions.activeTabId) void reconnectTab(sessions.activeTabId); },
+    "split-vertical": () => splitActive("row"),
+    "split-horizontal": () => splitActive("column"),
+    "close-pane": () => closeActivePane(),
   });
   await refreshVaultStatus();
 });
 
 onUnmounted(() => {
+  endSplitDrag();
   uninstallGlobalShortcuts?.();
   uninstallGlobalShortcuts = null;
   uninstallFontShortcuts?.();
@@ -359,22 +400,145 @@ interface BottomTarget {
   tab: Tab;
   sessionId: string;
   connectionId: string;
+  /** 活动 pane 的连接类型与状态。分屏后不能读 Tab 上主 pane 的字段 ——
+   *  底栏命令栏必须跟着当前 pane 走（发送、重连、状态标签都依赖它）。 */
+  connType?: Tab["connType"];
+  status?: Tab["status"];
+}
+
+/** 底栏服务器信息条的目标：命令栏目标之上带主机标识（IP 段与详情浮窗用）。 */
+interface ServerInfoTarget extends BottomTarget {
+  host: string;
+  port: number;
+  username: string;
+}
+
+/** 当前活动的终端 pane：分屏时跟随 tab.activePane，否则就是主 pane。 */
+function activePane(tab: Tab): {
+  sessionId: string;
+  connectionId: string;
+  connType?: Tab["connType"];
+  status?: Tab["status"];
+  config?: Tab["config"];
+} {
+  if (tab.type === "terminal" && tab.split && tab.activePane === "split") {
+    const s = tab.split;
+    return {
+      sessionId: s.sessionId ?? "",
+      connectionId: s.connectionId ?? "",
+      connType: s.connType,
+      status: s.status,
+      config: s.config,
+    };
+  }
+  return {
+    sessionId: tab.sessionId ?? "",
+    connectionId: tab.connectionId ?? "",
+    connType: tab.connType,
+    status: tab.status,
+    config: tab.config,
+  };
 }
 
 const bottomCommandTab = computed<BottomTarget | null>(() => {
   if (ui.multiWindowMode) return null;
   const t = activeTab.value;
-  if (!t || t.type !== "terminal" || !t.sessionId || !t.connectionId) return null;
-  return { tab: t, sessionId: t.sessionId, connectionId: t.connectionId };
+  if (!t || t.type !== "terminal") return null;
+  const pane = activePane(t);
+  if (!pane.sessionId || !pane.connectionId) return null;
+  return { tab: t, ...pane };
 });
 
-const bottomServerInfoTab = computed<BottomTarget | null>(() => {
+const bottomServerInfoTab = computed<ServerInfoTarget | null>(() => {
   if (ui.multiWindowMode) return null;
   const t = activeTab.value;
-  if (!t || !t.sessionId || t.connType !== "ssh" || t.type !== "terminal") return null;
-  if (t.status !== "connected" || !t.connectionId) return null;
-  return { tab: t, sessionId: t.sessionId, connectionId: t.connectionId };
+  if (!t || t.type !== "terminal") return null;
+  const pane = activePane(t);
+  if (pane.connType !== "ssh" || !pane.sessionId || !pane.connectionId) return null;
+  if (pane.status !== "connected") return null;
+  // 连接列表里的配置优先：用户改了 IP/端口后，tab.config 仍是连接时的
+  // 快照，而 IP 段是「这是哪台机器」的标识，必须跟着当前保存的配置走。
+  const cfg =
+    connectionsStore.connections.find((c) => c.id === pane.connectionId) ?? pane.config;
+  return {
+    tab: t,
+    sessionId: pane.sessionId,
+    connectionId: pane.connectionId,
+    connType: pane.connType,
+    status: pane.status,
+    host: cfg?.host ?? "",
+    port: cfg?.port ?? 22,
+    username: cfg?.username ?? "",
+  };
 });
+
+/** 底栏「重连」：分屏 pane 掉线时重连它自己，不能把整个标签重置。 */
+function reconnectBottom(): void {
+  const target = bottomCommandTab.value;
+  if (!target) return;
+  if (target.tab.split && target.tab.activePane === "split") void reconnectSplit(target.tab.id);
+  else void reconnectTab(target.tab.id);
+}
+
+/** 快捷键 / 命令面板入口：对当前活动标签分屏。非 SSH 或已分屏时 store 忽略。 */
+function splitActive(direction: "row" | "column"): void {
+  if (sessions.activeTabId) void splitTab(sessions.activeTabId, direction);
+}
+
+function closeActivePane(): void {
+  if (sessions.activeTabId) void closePane(sessions.activeTabId);
+}
+
+// ── 分屏分隔条拖拽 ──
+// 只调 flex 占比：布局方向在分屏创建时固定（row/column），拖拽期间不改结构，
+// 两个 xterm 因此只在结束时由各自的尺寸监听做一次最终 fit。
+interface SplitDrag {
+  tabId: string;
+  layout: "row" | "column";
+  /** 拖拽开始时容器在分割轴上的起点与总长；移动过程中不重算容器尺寸，
+   *  避免分隔条自身位移带来的 oscillation。 */
+  origin: number;
+  total: number;
+}
+let splitDrag: SplitDrag | null = null;
+
+/** 主/分屏 pane 在分割轴上的 flex 占比（已夹到 0.2–0.8）。 */
+function paneFlex(tab: Tab, pane: "main" | "split"): string {
+  const ratio = Math.min(0.8, Math.max(0.2, tab.splitRatio ?? 0.5));
+  return String(pane === "main" ? ratio : 1 - ratio);
+}
+
+function startSplitDrag(e: PointerEvent, tab: Tab): void {
+  const shell = (e.currentTarget as HTMLElement | null)?.parentElement;
+  if (!shell || !tab.split) return;
+  e.preventDefault();
+  const rect = shell.getBoundingClientRect();
+  const layout = tab.splitLayout ?? "row";
+  const total = layout === "column" ? rect.height : rect.width;
+  if (total <= 0) return;
+  splitDrag = {
+    tabId: tab.id,
+    layout,
+    origin: layout === "column" ? rect.top : rect.left,
+    total,
+  };
+  window.addEventListener("pointermove", onSplitDragMove);
+  window.addEventListener("pointerup", endSplitDrag, { once: true });
+  window.addEventListener("pointercancel", endSplitDrag, { once: true });
+}
+
+function onSplitDragMove(e: PointerEvent): void {
+  if (!splitDrag) return;
+  const pos = splitDrag.layout === "column" ? e.clientY : e.clientX;
+  setSplitRatio(splitDrag.tabId, (pos - splitDrag.origin) / splitDrag.total);
+}
+
+function endSplitDrag(): void {
+  splitDrag = null;
+  window.removeEventListener("pointermove", onSplitDragMove);
+  window.removeEventListener("pointerup", endSplitDrag);
+  window.removeEventListener("pointercancel", endSplitDrag);
+}
 
 /** 底部命令栏的「📷 截图」：动作本身由拥有那个 xterm 实例的 TerminalPanel 执行
  *  （闭包里的 term + 「正在截取」提示都在那边），这里只按 sessionId 转发。 */
@@ -534,29 +698,100 @@ function onOpenQuickCommandsManage(cid?: string): void {
               />
             </template>
 
-            <!-- 终端面板。:command-bar="false" —— 命令栏已提升到壳层底部行，
-                 由下面 .shell-bottom 统一渲染一条给活动标签用。 -->
-            <TerminalPanel
+            <!-- 终端：主 pane 始终留在同一 vnode 位置，分屏只在它后面插入
+                 第二个 pane。若按 tab.split 切换容器结构，创建/收起分屏会
+                 卸载主 TerminalPanel —— xterm 实例与回滚缓冲一起丢。 -->
+            <div
               v-else-if="tab.type === 'terminal'"
-              :tab-id="tab.id"
-              :session-id="tab.sessionId!"
-              :connection-id="tab.connectionId ?? ''"
-              :conn-type="tab.connType"
-              :font-override="tab.config?.terminal_font"
-              :renderer-backend="rendererBackend"
-              :active="tab.id === sessions.activeTabId"
-              :status="tab.status"
-              :connection-name="tab.name"
-              :reconnect-snapshot="tab.reconnectSnapshot"
-              :broadcast-targets="getBroadcastTargets(tab)"
-              :command-bar="false"
-              @terminal-ready="registerTerminal"
-              @terminal-gone="unregisterTerminal"
-              @reconnect="reconnectTab(tab.id)"
-              @snapshot-consumed="clearReconnectSnapshot(tab.id)"
-              @disconnected="onTabDisconnected(tab.id)"
-              @open-quick-commands-manage="onOpenQuickCommandsManage"
-            />
+              class="split-shell"
+              :class="tab.split && tab.splitLayout === 'column' ? 'is-column' : 'is-row'"
+            >
+              <div
+                class="split-pane"
+                :style="{ flex: tab.split ? paneFlex(tab, 'main') : '1' }"
+                @pointerdown="setActivePane(tab.id, 'main')"
+              >
+                <TerminalPanel
+                  :tab-id="tab.id"
+                  :session-id="tab.sessionId!"
+                  :connection-id="tab.connectionId ?? ''"
+                  :conn-type="tab.connType"
+                  :font-override="tab.config?.terminal_font"
+                  :renderer-backend="rendererBackend"
+                  :active="tab.id === sessions.activeTabId && (!tab.split || (tab.activePane ?? 'main') === 'main')"
+                  :status="tab.status"
+                  :connection-name="tab.name"
+                  :reconnect-snapshot="tab.reconnectSnapshot"
+                  :broadcast-targets="getBroadcastTargets(tab)"
+                  :command-bar="false"
+                  @terminal-ready="registerTerminal"
+                  @terminal-gone="unregisterTerminal"
+                  @reconnect="reconnectTab(tab.id)"
+                  @snapshot-consumed="clearReconnectSnapshot(tab.id)"
+                  @disconnected="onTabDisconnected(tab.id)"
+                  @open-quick-commands-manage="onOpenQuickCommandsManage"
+                />
+              </div>
+              <template v-if="tab.split">
+              <div
+                class="split-divider"
+                role="separator"
+                :aria-orientation="tab.splitLayout === 'column' ? 'horizontal' : 'vertical'"
+                aria-label="拖动调整分屏比例"
+                @pointerdown="startSplitDrag($event, tab)"
+              ></div>
+              <div
+                class="split-pane"
+                :style="{ flex: paneFlex(tab, 'split') }"
+                @pointerdown="setActivePane(tab.id, 'split')"
+              >
+                <div
+                  v-if="!tab.split.sessionId && tab.split.status === 'connecting'"
+                  class="connecting-state"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div class="connecting-icon" aria-hidden="true">
+                    <MyIcon :size="24" name="Loading" spin />
+                  </div>
+                  <div class="connecting-title">正在连接</div>
+                  <div class="connecting-detail">正在为分屏建立通道…</div>
+                </div>
+                <div v-else-if="tab.split.status === 'error'" class="error-state">
+                  <div class="error-icon" aria-hidden="true">
+                    <MyIcon :size="24" name="Warning" />
+                  </div>
+                  <div class="error-title">分屏连接失败</div>
+                  <div class="error-message" role="alert">{{ tab.split.errorMessage }}</div>
+                  <div class="error-actions">
+                    <MyButton variant="primary" @click="reconnectSplit(tab.id)">重新连接</MyButton>
+                    <MyButton variant="secondary" @click="closePane(tab.id)">收起分屏</MyButton>
+                  </div>
+                </div>
+                <TerminalPanel
+                  v-else-if="tab.split.sessionId"
+                  :tab-id="tab.id"
+                  :session-id="tab.split.sessionId!"
+                  :connection-id="tab.split.connectionId ?? ''"
+                  :conn-type="tab.split.connType"
+                  :font-override="tab.config?.terminal_font"
+                  :renderer-backend="rendererBackend"
+                  :active="tab.id === sessions.activeTabId && tab.activePane === 'split'"
+                  :status="tab.split.status"
+                  :connection-name="tab.name"
+                  :reconnect-snapshot="tab.split.reconnectSnapshot"
+                  :broadcast-targets="[]"
+                  :command-bar="false"
+                  @terminal-ready="registerTerminal"
+                  @terminal-gone="unregisterTerminal"
+                  @reconnect="reconnectSplit(tab.id)"
+                  @snapshot-consumed="clearSplitReconnectSnapshot(tab.id)"
+                  @disconnected="markSplitDisconnected(tab.id)"
+                  @open-quick-commands-manage="onOpenQuickCommandsManage"
+                />
+              </div>
+              </template>
+            </div>
           </div>
         </div>
       </template>
@@ -576,10 +811,11 @@ function onOpenQuickCommandsManage(cid?: string): void {
         :key="bottomCommandTab.sessionId"
         :session-id="bottomCommandTab.sessionId"
         :connection-id="bottomCommandTab.connectionId"
-        :conn-type="bottomCommandTab.tab.connType"
+        :conn-type="bottomCommandTab.connType"
         :broadcast-targets="getBroadcastTargets(bottomCommandTab.tab)"
-        :status="bottomCommandTab.tab.status"
-        @reconnect="reconnectTab(bottomCommandTab.tab.id)"
+        :status="bottomCommandTab.status"
+        :tab-id="bottomCommandTab.tab.id"
+        @reconnect="reconnectBottom"
         @open-quick-commands-manage="onOpenQuickCommandsManage"
         @screenshot="onBottomScreenshot"
         @repair-terminal="onBottomRepairTerminal"
@@ -588,6 +824,9 @@ function onOpenQuickCommandsManage(cid?: string): void {
       <ServerInfoPanel
         v-if="bottomServerInfoTab"
         :session-id="bottomServerInfoTab.sessionId"
+        :host="bottomServerInfoTab.host"
+        :port="bottomServerInfoTab.port"
+        :username="bottomServerInfoTab.username"
         :active="true"
       />
     </div>
@@ -906,5 +1145,59 @@ function onOpenQuickCommandsManage(cid?: string): void {
   .error-state {
     padding: 24px;
   }
+}
+
+/* ── 终端分屏 ──
+   容器占满 .tab-stack 的可用高度；两个 pane 都是 flex 列，内部 TerminalPanel
+   自己撑满。分隔条只负责改 flex 占比，不参与布局计算。 */
+.split-shell {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.split-shell.is-row {
+  flex-direction: row;
+}
+
+.split-shell.is-column {
+  flex-direction: column;
+}
+
+.split-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.split-divider {
+  flex: 0 0 4px;
+  background: var(--border-subtle, var(--glass-border));
+  cursor: col-resize;
+  transition: background var(--duration-fast);
+}
+
+.split-shell.is-column > .split-divider {
+  cursor: row-resize;
+}
+
+.split-divider:hover,
+.split-divider:active {
+  background: var(--accent-primary);
+}
+
+/* 分隔条 4px 在触屏/高 DPI 下不好抓，用伪元素把可点击区扩到 10px。 */
+.split-divider {
+  position: relative;
+}
+
+.split-divider::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
 }
 </style>

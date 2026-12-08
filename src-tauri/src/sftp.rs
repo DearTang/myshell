@@ -47,49 +47,106 @@ async fn open_sftp_session(state: &AppState, session_id: &str) -> Result<SftpSes
     })
 }
 
+/// Drop idle/closed channels from the pool, collecting them so the caller can
+/// close them outside the lock (closing may await on the network).
+fn evict_expired(
+    pool: &mut HashMap<String, CachedSftp>,
+    expired: &mut Vec<Arc<SftpSession>>,
+) {
+    let now = Instant::now();
+    pool.retain(|_, cached| {
+        if now.duration_since(cached.idle_since) < SFTP_IDLE_TTL && !cached.handle.is_closed() {
+            true
+        } else {
+            expired.push(cached.session.clone());
+            false
+        }
+    });
+}
+
 /// Borrow a healthy SFTP channel for a request. The pool lock is released before
-/// the caller uses it: SftpSession multiplexes requests on one channel. Opening
-/// is serialized so simultaneous small-file listings still create one channel.
+/// the caller uses it: SftpSession multiplexes requests on one channel.
+///
+/// Opening happens OUTSIDE the pool lock and under a timeout. It used to run
+/// while holding `SFTP_POOL.lock().await`, so one half-dead server (channel
+/// open that never returns) blocked every tab's SFTP for the whole process.
 async fn get_sftp_session(state: &AppState, session_id: &str) -> Result<Arc<SftpSession>, String> {
     let mut expired = Vec::new();
-    let (session, handle) = {
+    let hit = {
         let mut pool = SFTP_POOL.lock().await;
-        let now = Instant::now();
-        // Eviction needs no network round-trip; a closed SSH handle invalidates
-        // every channel opened from it. Per-session operations serialize below.
-        pool.retain(|_, cached| {
-            if now.duration_since(cached.idle_since) < SFTP_IDLE_TTL && !cached.handle.is_closed() {
-                true
-            } else {
-                expired.push(cached.session.clone());
-                false
-            }
-        });
-        if let Some(cached) = pool.get_mut(session_id) {
+        evict_expired(&mut pool, &mut expired);
+        pool.get_mut(session_id).map(|cached| {
             cached.idle_since = Instant::now();
-            return Ok(cached.session.clone());
-        }
-        let session = Arc::new(open_sftp_session(state, session_id).await?);
-        let handle = {
-            let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
-            Arc::clone(&sessions.get(session_id).ok_or("SSH session not found")?.handle)
-        };
-        pool.insert(session_id.to_string(), CachedSftp {
-            session: session.clone(),
-            handle: handle.clone(),
-            idle_since: Instant::now(),
-        });
-        (session, handle)
+            cached.session.clone()
+        })
     };
-    // Close after dropping the pool lock. A reconnect during open() invalidates
-    // the handle; never cache a channel belonging to a session that has died.
+    if let Some(session) = hit {
+        for stale in expired {
+            let _ = stale.close().await;
+        }
+        return Ok(session);
+    }
+
+    // Slow path: open a fresh channel without holding the pool lock.
+    let session = Arc::new(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            open_sftp_session(state, session_id),
+        )
+        .await
+        .map_err(|_| "SFTP 打开超时（服务器无响应）".to_string())??,
+    );
+    let handle = {
+        let sessions = state.ssh_sessions.lock().map_err(|e| e.to_string())?;
+        Arc::clone(&sessions.get(session_id).ok_or("SSH session not found")?.handle)
+    };
+
+    // Double-check: a concurrent request may have inserted a channel while we
+    // were opening. Reuse that one and close ours.
+    let existing = {
+        let mut pool = SFTP_POOL.lock().await;
+        match pool.get_mut(session_id) {
+            Some(cached) if !cached.handle.is_closed() => {
+                cached.idle_since = Instant::now();
+                Some(cached.session.clone())
+            }
+            Some(_) => {
+                pool.insert(
+                    session_id.to_string(),
+                    CachedSftp {
+                        session: session.clone(),
+                        handle: handle.clone(),
+                        idle_since: Instant::now(),
+                    },
+                );
+                None
+            }
+            None => {
+                pool.insert(
+                    session_id.to_string(),
+                    CachedSftp {
+                        session: session.clone(),
+                        handle: handle.clone(),
+                        idle_since: Instant::now(),
+                    },
+                );
+                None
+            }
+        }
+    };
+    for stale in expired {
+        let _ = stale.close().await;
+    }
+    if let Some(existing) = existing {
+        let _ = session.close().await;
+        return Ok(existing);
+    }
+    // A reconnect during open() invalidates the handle; never cache a channel
+    // belonging to a session that has died.
     if handle.is_closed() {
         let _ = session.close().await;
         SFTP_POOL.lock().await.remove(session_id);
         return Err("SSH session closed while opening SFTP".to_string());
-    }
-    for stale in expired {
-        let _ = stale.close().await;
     }
     Ok(session)
 }
