@@ -5,10 +5,12 @@
      - 宽度拖拽 emit width-change，由壳层（ui.aiPanelWidth）持久化。 -->
 <script setup lang="ts">
 import { MyButton, MyIcon, MyIconButton, MyPopover, MyTextArea, isImeKeyEvent } from "myui";
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, onUnmounted, reactive, ref, watch } from "vue";
 import type { Terminal } from "@xterm/xterm";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import AiMarkdown from "./AiMarkdown.vue";
+import McpActivityPanel from "./McpActivityPanel.vue";
+import { ui } from "@/store/ui";
 import {
   aiChat,
   aiInspectHealthLocal,
@@ -34,12 +36,24 @@ interface Props {
    * let the panel read terminal output/selection and paste commands. */
   activeConnType?: ConnType;
   activeConnectionName?: string;
+  /** 当前活动连接的稳定 id：对话历史按它分桶，跨连接不混在一起。 */
+  activeConnectionId?: string;
   activeSessionId?: string;
   width: number;
 }
 
 const props = defineProps<Props>();
 const emit = defineEmits<{ close: []; "width-change": [w: number] }>();
+
+/** MCP tab 的运行中计数（只算当前活动连接）。 */
+const runningMcpCount = computed(
+  () =>
+    props.activeConnectionId
+      ? ui.mcpActivityLog.filter(
+          (entry) => entry.status === "running" && entry.connectionId === props.activeConnectionId,
+        ).length
+      : 0,
+);
 
 interface Msg {
   id: string;
@@ -145,7 +159,14 @@ const pickerLabel = computed(() =>
     : "选择模型",
 );
 
-const messages = ref<Msg[]>([]);
+/** 对话历史按连接隔离：同一副屏在 A 机/B 机之间切换时不混在一起，
+ *  与 MCP 记录同一原则。键用稳定的 connectionId；无活动连接时用连接名兜底。 */
+const messagesByConn = reactive<Record<string, Msg[]>>({});
+const connKey = computed(
+  () => props.activeConnectionId || props.activeConnectionName || "__none__",
+);
+const EMPTY_MESSAGES: Msg[] = [];
+const messages = computed<Msg[]>(() => messagesByConn[connKey.value] ?? EMPTY_MESSAGES);
 // Vue 的 ref 读取是实时的：异步回调里读 messages.value 即最新会话历史
 // （对应旧版用 messagesRef 镜像规避 React setState 异步的写法）。
 const input = ref("");
@@ -218,20 +239,30 @@ function pasteToTerminal(text: string): void {
   activeTerm.value?.paste(text);
 }
 
+/** 把新消息追加到指定连接的桶（而不是"当前"桶——用户可能在等回复时切走）。 */
+function appendMessages(key: string, ...msgs: Msg[]): void {
+  messagesByConn[key] = [...(messagesByConn[key] ?? []), ...msgs];
+}
+
+function patchConnMessages(key: string, mapper: (m: Msg) => Msg): void {
+  messagesByConn[key] = (messagesByConn[key] ?? []).map(mapper);
+}
+
 /** 订阅某个 reqId 的 token/done/error 三事件，返回退订列表。 */
 async function subscribeStream(
   reqId: string,
+  key: string,
   finish: () => void,
 ): Promise<UnlistenFn[]> {
   return Promise.all([
     onAiToken(reqId, (tok) => {
       // 就地追加：不重建数组，避免每个 token 让整个消息列表换引用。
-      const msg = messages.value.find((m) => m.id === reqId);
+      const msg = (messagesByConn[key] ?? []).find((m) => m.id === reqId);
       if (msg) msg.content += tok;
     }),
     onAiDone(reqId, finish),
     onAiError(reqId, (err) => {
-      const msg = messages.value.find((m) => m.id === reqId);
+      const msg = (messagesByConn[key] ?? []).find((m) => m.id === reqId);
       if (msg) {
         msg.content = err;
         msg.error = true;
@@ -245,17 +276,20 @@ async function subscribeStream(
 function cancelActive(): void {
   cancelSubscriptions();
   streaming.value = false;
-  messages.value = messages.value.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+  for (const key of Object.keys(messagesByConn)) {
+    patchConnMessages(key, (m) => (m.streaming ? { ...m, streaming: false } : m));
+  }
 }
 
 function send(): void {
   const text = input.value.trim();
   if (!text || streaming.value) return;
+  const key = connKey.value;
   const reqId = newId();
   const sel = snapshotSelection();
   const userMsg: Msg = { id: `${reqId}-u`, role: "user", content: text, selection: sel };
   const aiMsg: Msg = { id: reqId, role: "assistant", content: "", streaming: true };
-  messages.value = [...messages.value, userMsg, aiMsg];
+  appendMessages(key, userMsg, aiMsg);
   input.value = "";
   attachedSelection.value = null;
   streaming.value = true;
@@ -265,10 +299,10 @@ function send(): void {
   const finish = (): void => {
     streaming.value = false;
     cancelSubscriptions();
-    messages.value = messages.value.map((m) => (m.id === reqId ? { ...m, streaming: false } : m));
+    patchConnMessages(key, (m) => (m.id === reqId ? { ...m, streaming: false } : m));
   };
 
-  void subscribeStream(reqId, finish).then((subs) => {
+  void subscribeStream(reqId, key, finish).then((subs) => {
     activeReq = { reqId, unlistens: subs };
 
     const context = collectContext();
@@ -280,12 +314,12 @@ function send(): void {
     // bubble carries no usable answer to build on. 与 React 版逐字一致：本轮
     // user 消息已在上方追加进列表，因此历史末尾会再补一条相同输入（重复一次），
     // 这是旧版既有线上行为，移植时不做"修复"。
-    const history: ChatMessage[] = messages.value
+    const history: ChatMessage[] = (messagesByConn[key] ?? [])
       .filter((m) => !m.error && !m.streaming && m.content.trim().length > 0)
       .map((m) => ({ role: m.role, content: m.content }));
     history.push({ role: "user", content: text });
     aiChat(reqId, history, null, context).catch((e) => {
-      messages.value = messages.value.map((m) =>
+      patchConnMessages(key, (m) =>
         m.id === reqId ? { ...m, content: `请求失败: ${e}`, error: true, streaming: false } : m,
       );
       finish();
@@ -300,6 +334,7 @@ function send(): void {
 // shell, so the button only shows for ssh/local.
 function runInspection(): void {
   if (streaming.value) return;
+  const key = connKey.value;
   const reqId = newId();
   const isSsh = props.activeConnType === "ssh" && !!props.activeSessionId;
   const userMsg: Msg = {
@@ -308,7 +343,7 @@ function runInspection(): void {
     content: isSsh ? "正在采集服务器指标并生成健康报告…" : "正在采集本机指标并生成健康报告…",
   };
   const aiMsg: Msg = { id: reqId, role: "assistant", content: "", streaming: true };
-  messages.value = [...messages.value, userMsg, aiMsg];
+  appendMessages(key, userMsg, aiMsg);
   attachedSelection.value = null;
   streaming.value = true;
 
@@ -316,24 +351,28 @@ function runInspection(): void {
   const finish = (): void => {
     streaming.value = false;
     cancelSubscriptions();
-    messages.value = messages.value.map((m) => (m.id === reqId ? { ...m, streaming: false } : m));
+    patchConnMessages(key, (m) => (m.id === reqId ? { ...m, streaming: false } : m));
   };
-  void subscribeStream(reqId, finish).then((subs) => {
+  void subscribeStream(reqId, key, finish).then((subs) => {
     activeReq = { reqId, unlistens: subs };
 
     const kickoff = isSsh
       ? aiInspectHealthSsh(props.activeSessionId!, reqId)
       : aiInspectHealthLocal(reqId);
     kickoff.catch((e) => {
-      messages.value = messages.value.map((m) =>
-        m.id === reqId
-          ? { ...m, content: `巡检失败: ${e}`, error: true, streaming: false }
-          : m,
+      patchConnMessages(key, (m) =>
+        m.id === reqId ? { ...m, content: `巡检失败: ${e}`, error: true, streaming: false } : m,
       );
       finish();
     });
   });
 }
+
+// 切换连接时丢弃旧连接的"附带选区"：那是上一台机器的终端文本，带进新的
+// 对话会把两台机器的上下文混在一起（与消息分桶同一原则）。
+watch(connKey, () => {
+  attachedSelection.value = null;
+});
 
 function attachSelection(): void {
   const term = activeTerm.value;
@@ -430,8 +469,31 @@ function onSelectModel(supplierId: number, modelString: string): void {
   <div class="ai-panel" :style="{ width: `${width}px` }">
     <div class="resize-handle" @mousedown="onResizeStart" />
 
+    <!-- 副屏 tab：AI 助手 / MCP 调用记录共用同一栏位；× 关闭整栏。
+         这一栏是 grid 的独立列（挤压工作区），不是覆盖浮层，不会遮挡终端输入。 -->
+    <div class="panel-tabs" role="tablist" aria-label="右侧副屏">
+      <button
+        type="button"
+        role="tab"
+        class="panel-tab"
+        :class="{ 'is-active': ui.rightPanelTab === 'ai' }"
+        :aria-selected="ui.rightPanelTab === 'ai'"
+        @click="ui.rightPanelTab = 'ai'"
+      >AI 助手</button>
+      <button
+        type="button"
+        role="tab"
+        class="panel-tab"
+        :class="{ 'is-active': ui.rightPanelTab === 'mcp' }"
+        :aria-selected="ui.rightPanelTab === 'mcp'"
+        @click="ui.rightPanelTab = 'mcp'"
+      >MCP 记录<span v-if="runningMcpCount" class="tab-count">{{ runningMcpCount }}</span></button>
+      <MyIconButton
+        title="关闭右侧副屏" class="panel-close" label="关闭右侧副屏" size="14" name="Close" @click="emit('close')" />
+    </div>
+
     <!-- Header -->
-    <header class="panel-header">
+    <header v-if="ui.rightPanelTab === 'ai'" class="panel-header">
       <div class="header-titles">
         <span class="panel-title">
           <MyIcon class="title-icon" :size="14" name="MagicStick" />
@@ -451,11 +513,10 @@ function onSelectModel(supplierId: number, modelString: string): void {
         <MyIcon :size="12" name="Search" />
         巡检
       </MyButton>
-      <MyIconButton
-        title="关闭 AI 面板" class="close-btn" label="关闭 AI 面板" size="14" name="Close" @click="emit('close')" />
     </header>
 
     <!-- Messages -->
+    <template v-if="ui.rightPanelTab === 'ai'">
     <div ref="scrollRef" class="messages" @click="onMdActionClick">
       <div v-if="messages.length === 0" class="empty-hint">
         向 AI 描述你想做的事，比如：<br />· “生成一个查找最大文件的命令”<br />· “解释 awk -F: {print $1} /etc/passwd”<br />· 选中终端里的报错，点下方“附带选区”让 AI 排查
@@ -610,6 +671,17 @@ Enter 发送 ● Shift+Enter 换行"
         </MyPopover>
       </div>
     </div>
+    </template>
+
+    <!-- MCP 调用记录（同一副屏的另一个 tab）：embedded 模式去掉它自带的
+         header，标题与关闭统一由上方 tab 条承担。 -->
+    <McpActivityPanel
+      v-else
+      embedded
+      :connection-id="activeConnectionId"
+      :connection-name="activeConnectionName"
+      @hide="emit('close')"
+    />
   </div>
 </template>
 
@@ -646,6 +718,61 @@ Enter 发送 ● Shift+Enter 换行"
   width: 6px;
   cursor: col-resize;
   z-index: 5;
+}
+
+/* ── 副屏 tab 条 ── */
+.panel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.panel-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  border-bottom: 2px solid transparent;
+}
+
+.panel-tab:hover {
+  color: var(--text-primary);
+  background: var(--surface-translucent-hover);
+}
+
+.panel-tab.is-active {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent-primary);
+}
+
+.tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-full);
+  background: var(--accent-primary);
+  color: var(--text-inverse);
+  font-size: var(--fs-2xs);
+  line-height: 1;
+}
+
+.panel-close {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-sm);
 }
 
 /* ── Header ── */

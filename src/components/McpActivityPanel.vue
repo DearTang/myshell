@@ -4,6 +4,7 @@
      记录只在前端内存（ui.mcpActivityLog，最近 200 条），不落盘。 -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { MyIconButton } from "myui";
 import { ui } from "@/store/ui";
 import {
   channelLabel,
@@ -14,10 +15,30 @@ import {
 
 defineOptions({ name: "McpActivityPanel" });
 
+/** embedded = 作为右侧副屏的 tab 内容：标题与关闭由外层 tab 条承担。
+ *  connectionId / connectionName = 只展示该连接的记录（副屏跟随当前活动连接）。 */
+const props = withDefaults(
+  defineProps<{ embedded?: boolean; connectionId?: string; connectionName?: string }>(),
+  { embedded: false },
+);
+
+const emit = defineEmits<{ (e: "hide"): void }>();
+
 const expanded = ref<Set<string>>(new Set());
-const groups = computed(() => groupMcpActivity(ui.mcpActivityLog));
+// 每个连接只看自己的调用：MCP 日志是全局内存表，展示时按当前活动连接过滤，
+// 避免两台服务器（或多台连接）的记录混在一起。
+const scopedLog = computed(() => {
+  if (props.connectionId) {
+    return ui.mcpActivityLog.filter((entry) => entry.connectionId === props.connectionId);
+  }
+  if (props.connectionName) {
+    return ui.mcpActivityLog.filter((entry) => entry.connectionName === props.connectionName);
+  }
+  return [];
+});
+const groups = computed(() => groupMcpActivity(scopedLog.value));
 const runningCount = computed(
-  () => ui.mcpActivityLog.filter((entry) => entry.status === "running").length,
+  () => scopedLog.value.filter((entry) => entry.status === "running").length,
 );
 
 function toggle(operationId: string): void {
@@ -37,16 +58,27 @@ function formatDuration(ms: number): string {
 </script>
 
 <template>
-  <div class="float-panel mcp-activity-panel" role="dialog" aria-label="AI 活动">
-    <div class="float-header">
+  <div class="float-panel mcp-activity-panel" role="complementary" aria-label="MCP 调用记录">
+    <div v-if="!props.embedded" class="float-header">
       <span class="float-title">
-        AI 活动
+        MCP 调用记录
         <span v-if="runningCount" class="running-count">{{ runningCount }} 个执行中</span>
       </span>
-      <span class="panel-hint">仅本次运行 · 不落盘</span>
+      <span class="header-actions">
+        <span class="panel-hint">仅本次运行 · 不落盘</span>
+        <MyIconButton
+          title="关闭记录栏"
+          label="关闭记录栏"
+          size="12"
+          name="Close"
+          @click="emit('hide')"
+        />
+      </span>
     </div>
 
-    <div v-if="groups.length === 0" class="empty">尚无 MCP 调用</div>
+    <div v-if="groups.length === 0" class="empty">
+      {{ props.connectionName ? `${props.connectionName} 暂无 MCP 调用` : "当前无活动连接" }}
+    </div>
 
     <div v-else class="act-groups">
       <section v-for="group in groups" :key="group.clientPid" class="act-group">
@@ -112,14 +144,9 @@ function formatDuration(ms: number): string {
 .mcp-activity-panel {
   display: flex;
   flex-direction: column;
-  max-height: min(60vh, 520px);
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
-  /* 与 CommandBar 的 .float-panel 同一套玻璃表面。scoped 样式不穿透子组件，
-     所以面板自己画一遍，不能指望父组件的 .float-panel 生效。 */
-  background: var(--glass-bg-popup);
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--glass-highlight), var(--shadow-lg);
 }
 
 .float-header {
@@ -272,14 +299,22 @@ function formatDuration(ms: number): string {
 }
 
 .act-detail {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   margin-left: 13px;
+  max-height: 72px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
   font-family: var(--font-mono, monospace);
   font-size: var(--fs-2xs);
   color: var(--text-primary);
   opacity: 0.85;
+}
+
+/* 顶栏右侧：提示文案 + 隐藏按钮 */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .act-expand {
@@ -305,7 +340,7 @@ function formatDuration(ms: number): string {
 
 .act-block pre {
   margin: 2px 0 0;
-  max-height: 180px;
+  max-height: 260px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;

@@ -174,7 +174,15 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
       id: "toggle-ai",
       label: ui.showAiPanel ? "隐藏 AI 助手" : "显示 AI 助手",
       hint: hint("toggle-ai"),
-      run: () => { ui.showAiPanel = !ui.showAiPanel; persistUi(); },
+      run: () => {
+        if (ui.showAiPanel) {
+          ui.showAiPanel = false;
+        } else {
+          ui.showAiPanel = true;
+          ui.rightPanelTab = "ai";
+        }
+        persistUi();
+      },
     },
     {
       id: "toggle-monitor",
@@ -253,7 +261,15 @@ onMounted(async () => {
     "command-palette": () => { paletteOpen.value = true; },
     "new-connection": () => openConnectionDialog(),
     settings: () => { ui.showSettings = true; },
-    "toggle-ai": () => { ui.showAiPanel = !ui.showAiPanel; persistUi(); },
+    "toggle-ai": () => {
+      if (ui.showAiPanel) {
+        ui.showAiPanel = false;
+      } else {
+        ui.showAiPanel = true;
+        ui.rightPanelTab = "ai";
+      }
+      persistUi();
+    },
     "toggle-monitor": () => toggleMonitor(),
     "toggle-sidebar": () => { ui.sidebarCollapsed = !ui.sidebarCollapsed; persistUi(); },
     "next-tab": () => activateRelativeTab(1),
@@ -447,6 +463,28 @@ const bottomCommandTab = computed<BottomTarget | null>(() => {
   const pane = activePane(t);
   if (!pane.sessionId || !pane.connectionId) return null;
   return { tab: t, ...pane };
+});
+
+/** 右侧副屏的上下文目标：跟随当前活动 pane（分屏时不是 tab 主 pane）。
+ *  AI 对话历史与 MCP 记录都按 connectionId 分桶，所以这里必须给出当前 pane
+ *  的真实连接，否则分屏两边会共用一份上下文/记录。 */
+const aiPanelTarget = computed<{
+  connType?: Tab["connType"];
+  connectionId: string;
+  connectionName: string;
+  sessionId?: string;
+} | null>(() => {
+  const t = activeTab.value;
+  if (!t) return null;
+  const pane = activePane(t);
+  if (!pane.connectionId) return null;
+  const cfg = connectionsStore.connections.find((c) => c.id === pane.connectionId) ?? pane.config;
+  return {
+    connType: pane.connType,
+    connectionId: pane.connectionId,
+    connectionName: cfg?.name ?? pane.connectionId,
+    sessionId: pane.sessionId || undefined,
+  };
 });
 
 const bottomServerInfoTab = computed<ServerInfoTarget | null>(() => {
@@ -841,13 +879,15 @@ function onOpenQuickCommandsManage(cid?: string): void {
       @close="monitorOpen = false"
     />
 
-    <!-- AI 助手（右栏） -->
+    <!-- 右侧副屏：AI 助手 / MCP 调用记录两个 tab 共用同一栏位（grid 列，
+         挤压工作区而非覆盖，不会遮挡终端输入）。 -->
     <AiPanel
       v-if="ui.showAiPanel"
       class="shell-ai"
-      :active-conn-type="activeTab?.connType"
-      :active-connection-name="activeTab?.config?.name ?? activeTab?.connectionId"
-      :active-session-id="activeTab?.sessionId"
+      :active-conn-type="aiPanelTarget?.connType ?? activeTab?.connType"
+      :active-connection-name="aiPanelTarget?.connectionName ?? activeTab?.connectionId"
+      :active-connection-id="aiPanelTarget?.connectionId ?? activeTab?.connectionId"
+      :active-session-id="aiPanelTarget?.sessionId ?? activeTab?.sessionId"
       :width="ui.aiPanelWidth"
       @close="ui.showAiPanel = false"
       @width-change="onAiWidthChange"

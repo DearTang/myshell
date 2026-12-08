@@ -422,6 +422,7 @@ onUnmounted(() => {
       :conn-type="connType"
       :broadcast-targets="broadcastTargets"
       :status="status"
+      :tab-id="tabId"
       @reconnect="emit('reconnect')"
       @open-quick-commands-manage="emit('open-quick-commands-manage', connectionId)"
       @screenshot="handleScreenshot"

@@ -7128,8 +7128,9 @@ fn handle_ipc_connection(
                                 });
                                 let _ = writeln!(reader.get_mut(), "{}", response);
                             }
-                            // MCP server 的心跳：只更新时间戳，不带任何连接信息。
-                            // 前端自动锁据此判断「MCP 客户端仍在运行」。
+                            // MCP 服务器的心跳：更新时间戳 + 转发到前端（前端据此
+                            // 维护实例存活表：心跳超时 = 进程已死）。只带 pid /
+                            // instance_id，不含连接名、主机或凭据。
                             "mcp_presence" => {
                                 let now = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -7137,6 +7138,24 @@ fn handle_ipc_connection(
                                     .unwrap_or(0);
                                 MCP_PRESENCE_MS
                                     .store(now, std::sync::atomic::Ordering::Relaxed);
+                                let payload = serde_json::json!({
+                                    "action": "mcp_presence",
+                                    "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                    "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
+                                });
+                                let _ = ipc_handle.emit("mcp-gui-command", payload);
+                                let _ = writeln!(reader.get_mut(), "{{\"ok\":true}}");
+                            }
+                            // MCP 进程正常退出（stdin EOF）：通知前端关闭它打开的
+                            // 标签并断开 SSH。崩溃 / kill -9 不发这条，由前端的心跳
+                            // 超时兜底。
+                            "mcp_client_exit" => {
+                                let payload = serde_json::json!({
+                                    "action": "mcp_client_exit",
+                                    "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                    "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
+                                });
+                                let _ = ipc_handle.emit("mcp-gui-command", payload);
                                 let _ = writeln!(reader.get_mut(), "{{\"ok\":true}}");
                             }
                             "connection_list" | "resolve_connection" => {
@@ -7756,6 +7775,7 @@ fn handle_ipc_connection(
                                     "operation_id": cmd["operation_id"].as_str().unwrap_or(""),
                                     "status": cmd["status"].as_str().unwrap_or("running"),
                                     "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                    "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
                                 });
                                 // Absent keys stay absent: the frontend merges
                                 // the completion event onto the running one and

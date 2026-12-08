@@ -144,6 +144,9 @@ export interface Tab {
    * consumed once by TerminalPanel on its next mount to restore scrollback
    * history. Cleared after consumption. */
   reconnectSnapshot?: string;
+  /** MCP 服务器进程拥有此标签：进程退出/心跳超时/长时间空闲时，GUI 据此
+   *  自动关闭标签并断开 SSH。用户手工打开的标签永不带此字段。 */
+  mcpOwner?: { pid: number; instanceId: string };
 }
 
 // ============ Connection API ============

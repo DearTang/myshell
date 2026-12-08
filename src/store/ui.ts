@@ -44,6 +44,11 @@ interface UiState {
   } | null;
   /** 会话授权按 MCP 客户端实例与连接 ID 隔离，空闲 30 分钟失效。 */
   mcpSessionAllowedScopes: Record<string, number>;
+  /** MCP 调用时是否自动展开右侧记录栏（设置 → MCP 支持）。关闭后不再
+   *  自动展开；记录仍留在前端内存里，重新开启时可见。 */
+  showMcpActivity: boolean;
+  /** 右侧副屏当前 tab：AI 助手 / MCP 调用记录（运行期状态）。 */
+  rightPanelTab: "ai" | "mcp";
   /** MCP 最近一次活动，仅作状态提示（标签角标）。 */
   mcpActivity: {
     operationId: string;
@@ -106,6 +111,7 @@ const PERSISTED_KEYS = [
   "themeChoice",
   "sidebarCollapsed",
   "showAiPanel",
+  "showMcpActivity",
 ] as const;
 
 /** 系统主题变化只在跟随模式下生效；手动选择不会被系统偏好盖回去。 */
@@ -147,6 +153,8 @@ export const ui = reactive<UiState>({
   statsPrompt: null,
   mwOverflowPrompt: null,
   mcpConfirm: null,
+  showMcpActivity: true,
+  rightPanelTab: "ai",
   mcpSessionAllowedScopes: {},
   mcpActivity: null,
   mcpActivityLog: [],
@@ -194,6 +202,7 @@ export function persistUi(): void {
     themeChoice: ui.themeChoice,
     sidebarCollapsed: ui.sidebarCollapsed,
     showAiPanel: ui.showAiPanel,
+    showMcpActivity: ui.showMcpActivity,
   };
   localStorage.setItem(PERSIST_KEY, JSON.stringify(snapshot));
 }

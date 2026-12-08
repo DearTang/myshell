@@ -17,7 +17,7 @@
 - **通用确认**：简单确认框用 myui 的 `confirmDialog({ message, title, type })`（返回 `Promise<boolean>`）；文本输入用 `promptDialog(...)`；提示用 `toast(msg, { type })`。禁止 `window.confirm/alert`（Tauri webview 会被吞）。
 - **组件选择**：只用 myui 组件 + 本地 SFC；**Element Plus 已移除**，不要再用 `el-*` 标签或 `--el-*` 变量。
 
-## 3. myui 组件清单（`import { MyButton, ... } from "myui"`，v1.50.2）
+## 3. myui 组件清单（`import { MyButton, ... } from "myui"`，v1.51.2）
 
 MyButton(variant: primary/secondary/ghost/danger, size, loading, disabled) · MyInput(label, required, error, placeholder, v-model) · MyTextArea · MySelect(options: {label,value}[], filterable, clearable, multiple, label, required, error, v-model) · MyNumberField · MyToggle(v-model) · MySlider · MyCheckbox · MyRadioGroup · MyDateRangeField · MyDialog(modelValue, title, width, danger, confirmText, cancelText, confirmLoading, manualClose; slots: default/footer; emits confirm/cancel) · MyDrawer · MyPanel · MySection · MyFieldRow/MyFieldShell · MyTabs/MySegmented · MyTree(data, nodeKey, props, defaultExpandAll, draggable, showFilter, highlightCurrent; emits node-click/node-drag-start/node-drag-end/node-drop; empty slot) · MyBadge/MyStatusTag/MyStatusDot(tone, pulse) · MyResultState · MySpinner/MyProgress · MyIcon/MyIconButton · MyTag · MyDescriptions · MyStatCard · MySignalTrack · MyPageHeader/MyFilterBar · MyDataTable · MyCommandPalette · MyNotificationBell · MyMenuTreeEditor · MyRow/MyCol(栅格) · confirmDialog/toast/notify · registerIcon/resolveIcon。
 

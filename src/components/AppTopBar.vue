@@ -106,6 +106,16 @@ function taskBadge(tab: Tab): string {
   return (tab.connectionId && sessions.taskBadges[tab.connectionId]) || "";
 }
 
+/** 打开右侧副屏时切到 AI 助手 tab（与 MCP 记录 tab 共用一个栏位）。 */
+function toggleAiPanel(): void {
+  if (ui.showAiPanel) {
+    ui.showAiPanel = false;
+    return;
+  }
+  ui.showAiPanel = true;
+  ui.rightPanelTab = "ai";
+}
+
 function activityBadge(tab: Tab): string {
   const activity = ui.mcpActivity;
   if (!activity || activity.connectionId !== tab.connectionId) return "";
@@ -507,7 +517,7 @@ function openQuickCommands(): void {
         label="AI 助手"
         size="16"
         name="Robot"
-        @click="ui.showAiPanel = !ui.showAiPanel"
+        @click="toggleAiPanel"
       />
       <MyIconButton
         title="快捷命令"

@@ -1,7 +1,7 @@
 {
   "name": "myshell",
   "private": true,
-  "version": "2.26.0",
+  "version": "2.26.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -29,7 +29,7 @@
     "@xterm/xterm": "^5.5.0",
     "fflate": "^0.8.3",
     "markdown-it": "^14.3.3",
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.50.2",
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.51.2",
     "reka-ui": "^2.11.0",
     "vue": "^3.5.32",
     "vue-i18n": "11.4.26",

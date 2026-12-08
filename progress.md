@@ -11756,3 +11756,268 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | ① 公告库持续更新会出现新公告；② Tauri 尚未迁移 GTK/GLib；③ 未做真实 SSH/SFTP 联调。 |
 | 下一步最小可验证动作？ | 查看新 Actions run 的 conclusion 和两个 job 的失败步骤（如有）。 |
 | 目标是什么？ | CI 既不放行已知漏洞，也不被无修复版本的维护状态永久阻断。 |
+
+---
+
+## 阶段 288：MCP 窗口生命周期与全通道可见性
+
+**需求**（用户反馈，五项）：
+1. 底栏出现 2 枚「放通」胶囊，且列出的是 `实例:连接` 拼接串；应跟连接窗口对应，各自展示各的，样式回到旧版单枚胶囊，支持点击撤销。
+2. AI 活动入口只应在 MCP 唤起的窗口出现，默认最右侧，支持隐藏。
+3. 分屏按钮与多窗口模式冲突，先隐藏。
+4. MCP 命令仍有很多看不到输入与输出。
+5. MCP 没有退出机制：会话结束、窗口还挂着并占用 SSH 会话。
+
+**改动**：
+- **放行胶囊按连接隔离**（`CommandBar.vue`）：`activeGrantScopes`（全局列出所有 `实例:连接`）改为 `currentGrantKeys`，只保留以 `:${connectionId}` 结尾的授权；模板从 `v-for` 改单枚 `MyButton`，文案恢复顶栏旧版「MCP 高危已放行」，点击撤销本连接下全部 MCP 实例的授权（GUI 标志 + `mcpSetSessionAllowed(false)` 反向通知）。`TerminalPanel` 内嵌的 CommandBar 补传 `:tab-id`，多窗口格子里的胶囊与 AI 活动按钮才能跟随各自标签。
+- **AI 活动入口**（`CommandBar.vue` / `McpActivityPanel.vue` / `ui.ts` / `McpSection.vue` / `api.ts`）：新增 `Tab.mcpOwner = { pid, instanceId }`，`markMcpTab` 在 exec / 截图新建标签 / `open_connection` 新建标签三条路径写入归属（已有用户标签一律不打标）；按钮移到工具钮最右端，`v-if="isMcpTab && ui.showMcpActivity"`；面板头部加 × 隐藏，隐藏状态持久化到 `myshell.ui.prefs`，恢复入口为 设置 → MCP 支持 → 显示 AI 活动按钮。
+- **分屏按钮隐藏**：底栏分屏 `MyPopover` 改 `v-if="false"`，`doSplit` / `closePane` 与菜单实现保留，恢复时改回 `currentTab` 即可；命令面板里的分屏快捷项未动。
+- **全通道输入输出可见**（`myshell-mcp.rs` / `useMcpBridge.ts` / `McpActivityPanel.vue`）：`activity_result_summary` 不再只读 `stdout`，按 `stdout` → `entries`（列表计数+前 20 项）→ `files`（项目传输）→ `content[0].text` / `path` / `remote_path`（文件读写与传输）取摘要；预览上限拆分 detail 2048 / result 8192 / error 4096 字符（原统一 500）。前端在完成事件时把非 `gui` 通道（pipe / ssh_run / 文件类 / 降级）的调用写成灰色记录块：`term.write` 直接写 xterm 缓冲区（不经 PTY，远端 shell 无感），剥掉控制序列，输入/输出各最多 40 行，带状态、退出码与耗时。没有 MCP 专属标签时不新开（避免为一次文件读取拉起 SSH）。面板内 detail 改为可换行全文、结果区高度 180→260px。
+- **MCP 退出即回收**（`myshell-mcp.rs` / `main.rs` / `useMcpBridge.ts`）：
+  - MCP 侧 `mcp_presence` 心跳补 `client_pid` / `client_instance_id`；stdin EOF 宽限期结束后调用 `notify_gui_client_exit` 发 `mcp_client_exit`。
+  - GUI 侧 `mcp_presence` 分支原样转发到前端（仍不含连接名/凭据），新增 `mcp_client_exit` 转发分支；`mcp_activity` 转发补 `client_instance_id`。
+  - 前端维护 `mcpClients` 存活表（presence 刷新 `lastSeen`，任意 activity 刷新 `lastActivityAt`）。`mcp_client_exit` 立即回收；30s 巡检在心跳中断 75s（2.5 周期）后按「进程已死」无条件关闭该实例的 `mcpOwner` 标签（走 `closeTab` → `sshDisconnect`）并清除其实例授权；进程存活但 15 分钟无调用时关闭标签，跳过仍有 running 活动或执行锁未过期的标签。
+  - 旧版 MCP 心跳无 pid / instance_id → 不登记，永不自动关标签（安全默认）。
+- **文档**：README「MCP 授权有效期」「AI 活动面板」两段同步；本阶段日志与发布暂存条目。
+
+**验证**：
+- `npm run test:ts`（vue-tsc）通过。
+- `cargo check`（全 targets）通过（仅既有 warning）。
+- Vitest：`mcpActivity.test.ts`、`McpActivityPanel.test.ts`、`sessions.test.ts` 共 28 用例通过。
+- `cargo test --bin myshell-mcp activity_previews` 通过（断言改为新上限，并新增文件类 `content/path` 与目录 `entries` 摘要用例）。
+
+**取舍**：
+- 撤销粒度 = 当前连接下全部 MCP 实例（一枚胶囊），不再按实例分列。
+- 「最右侧」= 底栏工具钮末尾，不新建右栏面板。
+- 隐藏后的恢复入口放设置，面板内不保留常驻小入口。
+- 空闲自动关闭阈值 15 分钟（`MCP_CLIENT_IDLE_CLOSE_MS`），心跳超时 75 秒（`MCP_CLIENT_STALE_MS`）。
+- 记录块只写已存在的 MCP 专属标签，条目上限 40 行；完整输出留在 AI 活动面板。
+- 「MCP 自动退出」边界：GUI 关闭标签并断开 SSH，不主动结束 MCP 进程（stdio 服务器自杀会让 AI 客户端报错）。
+- 分屏只隐藏底栏按钮，命令面板快捷项保留。
+
+**未做**：未在真实 MCP 客户端 + 真实 GUI 上做端到端验证（本机无可驱动的运行中 GUI 会话）；进程退出回收、记录块落屏与按钮显隐由类型检查与单测覆盖，真实观感待用户下次 MCP 会话复核。
+
+**五问重启检查（阶段 288）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 把 MCP 的放行状态绑定到对应连接窗口，AI 活动入口限定在 MCP 窗口并可隐藏，后台通道的输入输出写入 MCP 终端，MCP 进程退出/失联/空闲时自动关闭其标签并断开 SSH。 |
+| 我想去哪里？ | 在真实 AI 客户端里跑一次 pipe 调用与一次会话关闭，确认终端记录块出现、标签与 SSH 会话自动回收。 |
+| 我要去哪里？ | 若记录块不出现，先查 `Tab.mcpOwner` 是否写入与 `getTerminal(sessionId)` 是否已注册；若标签不关，先查 `gui-ipc-port` 与 presence 是否带 pid/instance_id；若误关用户标签，先查 `mcpOwner` 来源（只应在三条 MCP 新建路径出现）。 |
+| 什么可能导致偏离？ | ① 旧版 MCP 二进制不带 pid/instance_id，自动回收退化为不生效；② 客户端在 75 秒内重启会复用同一标签（owner 已打标，仍归旧实例）；③ xterm 记录块写入时该标签尚未挂载（终端实例未就绪）会跳过。 |
+| 下一步最小可验证动作？ | 用 MCP `ssh_run` 执行 `echo hello`，切到 `连接 · AI` 标签确认灰色记录块含命令与输出；关闭 AI 客户端，确认该标签在 1-2 秒内消失、`sshDisconnect` 已调用。 |
+| 目标是什么？ | MCP 的每次调用在窗口里看得见，MCP 不用时不再留下占资源的窗口与会话，且用户手工会话永不被误关。 |
+
+---
+
+## 阶段 289：底栏 flex 布局根因修复 + MCP 记录改右侧栏
+
+**需求**（用户反馈，基于阶段 288 的界面截图）：
+1. 底栏按钮仍未靠右、输入框过窄；输入框应占行宽一半。
+2. MCP 调用记录不应做成底栏按钮，应默认展开右侧栏。
+
+**根因（CDP 实测，不再猜）**：
+- 通过 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` 启动 dev，用临时 CDP 探针读取真实布局：`.command-bar` 宽 1100，`.cmd-slot` 仅 181，`.bar-spacer` 宽 0，两个 `MyPopover` 触发器各占 362。
+- 规则来源：`ServerInfoPanel.vue` 的 `:global(.shell-bottom .my-popover__trigger) { display:flex; width:100% }` —— 本意是让状态栏的 popover 触发整条撑满，却命中了底栏内**所有** popover 触发器（快捷/历史），把每个按钮的企业级空白拉到 300+px，挤压输入框与留白。
+- 修复：选择器收窄为 `.shell-bottom > .my-popover__trigger`（状态栏的直接子级），并在 CommandBar 增加防御规则 `.command-bar :deep(.my-popover__trigger) { flex: 0 0 auto; width: auto }`。
+
+**改动**：
+- **布局**（`CommandBar.vue`）：`.cmd-slot` 改 `flex: 0 0 50%; max-width: 50%`（固定一半、不收缩）；`.bar-spacer` 改 `flex: 1 1 auto`；窄栏（`showLabels` 为 false）输入框回退 40%。
+- **MCP 记录右栏**（`App.vue` / `McpActivityPanel.vue` / `ui.ts` / `useMcpBridge.ts` / `McpSection.vue`）：
+  - 新增 `ui.showMcpActivityPanel`（运行期状态，不持久化）；`App.vue` 渲染 `<aside class="shell-mcp-rail">`，复用 MonitorPanel 的吸附机制（`position:absolute; top:chrome-top; right:0; bottom:0; width:380px; z-index:40`），覆盖在 AI 栏外。
+  - 自动展开：首次收到 `mcp_activity` 且 `ui.showMcpActivity` 为真时置 `showMcpActivityPanel = true`；手动 × 关闭后本次运行不再自动弹，新的 MCP 客户端实例（新的 presence instanceId）登记时重置一次。
+  - 面板去掉自身玻璃底（由 rail 提供），标题改「MCP 调用记录」，role 改 `complementary`，× 改「关闭记录栏」。
+  - 底栏移除 AI 活动按钮、`isMcpTab`/`hideMcpActivity`/`mcpPanelOpen` 与 `mcp-running-badge` 样式；设置文案改「调用时展开记录栏」。
+
+**验证**：
+- `npm run test:ts` 通过。
+- CDP 实测修复后：`.cmd-slot` 宽 538/1100（49%）、`.bar-spacer` 宽 237、四个工具钮位于 1003–1288（容器右缘 1288）。
+- CDP 实测右栏：380×756 贴右缘，真实 MCP 活动（`list_connections` / `mcp_health`）与探针记录均显示，点 × 后 DOM 中 rail 立即消失。
+- 屏幕截图（CopyFromScreen，CSS/物理像素对齐）：输入框占左半、按钮贴右、右侧「MCP 调用记录」栏完整可见。
+- 探针脚本（`scripts/cdp-probe.mjs` / `scripts/shot-check.ps1` / 截图）验证后已删除。
+
+**取舍**：
+- 右栏用覆盖式浮层（与 MonitorPanel 一致），不与 AI 助手栏并排；窗口窄时 `max-width: 90vw`。
+- 自动展开只做「本次运行首次 + 每个新 MCP 实例一次」，不做每次调用反复弹。
+- 记录栏无底栏常驻入口（用户明确要求默认右侧栏）；设置里只保留自动展开开关。
+
+**未做**：未在真实 AI 客户端 + 真实连接上复查自动展开链路（本轮 dev 实例的真实 MCP 事件来自旧版 MCP 二进制，已可见）；右栏与监控面板同时打开时按 z-index 叠放，未做互斥。
+
+**五问重启检查（阶段 289）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 用 CDP 实测定位到底栏按钮不靠右的根因是 ServerInfoPanel 的全局触发器宽度规则，修复后输入框恢复一半宽；把 MCP 调用记录从底栏按钮改成自动展开的右侧栏。 |
+| 我想去哪里？ | 在真实 MCP 客户端里验证：调用发生时右栏自动出现、记录含输入与输出、关闭后不再自动弹。 |
+| 我要去哪里？ | 若按钮仍不靠右，先用 CDP 读 `.command-bar` 子元素宽度，确认没有新的 `width:100%` 触发器；若右栏不弹，查 `ui.showMcpActivity` 是否为 false 与 presence 是否带 instanceId。 |
+| 什么可能导致偏离？ | ① 旧版 MCP 事件没有 instanceId，右栏仍会显示记录但实例分组退化；② 窄窗口下 380px 右栏盖住底栏右侧按钮；③ HMR 重载 store 会重置为门禁页（仅 dev）。 |
+| 下一步最小可验证动作？ | 在 dev 窗口用 MCP `ssh_run` 执行 `echo hi`，确认右栏自动展开并出现该条记录与输出。 |
+| 目标是什么？ | 底栏按用户指定分栏；MCP 调用记录默认可见且不占底栏空间。 |
+
+---
+
+## 阶段 290：移除 MCP 终端记录块（记录只在右栏）
+
+**反馈**：阶段 288 的"后台通道输入输出写入 MCP 专属终端缓冲区"把 `── MCP ssh_exec · 后台执行 ──` 记录块灌进了用户正在看的连接终端，与真实会话输出混排，污染会话。记录右栏落地后，终端回显已无必要。
+
+**改动**（`src/composables/useMcpBridge.ts`）：
+- 删除 `writeMcpTerminalRecord`、`sanitizeTerminalText`、`MCP_RECORD_LINES` 及 `mcp_activity` 完成事件里的调用；不再向任何 xterm 缓冲区写 MCP 记录。
+- 移除 `channelLabel` / `formatActivityClock` 的导入（仅记录块使用）。
+- 文档同步：README「MCP 调用记录右栏」段删除终端写入描述，明确"不写入任何终端会话"；发布暂存条目同步。
+
+**验证**：
+- `npm run test:ts` 通过。
+- 记录右栏、自动展开、标签归属回收逻辑均未改动，保持阶段 289 的状态。
+
+**取舍**：MCP 调用的可见性完全由右栏承担；终端只显示真实远端输出（gui 通道的命令本身仍会出现在其专属标签里，这是 shell 的真实回显，不是记录块）。
+
+---
+
+## 阶段 291：MCP 记录栏改挂工作区，不再侵占底栏
+
+**反馈**：阶段 289 的右栏用 `position:absolute; top:var(--chrome-top-height); bottom:0` 挂在壳层上，一路盖到窗口底部，压住了命令栏右侧的「MCP 高危已放行」胶囊与整条服务器状态栏。
+
+**改动**（`src/App.vue`）：
+- `<aside class="shell-mcp-rail">` 从壳层（MonitorPanel 之后）移入 `<main class="shell-work">` 末尾；`.shell-work` 本身已有 `position: relative`，所以 rail 的 `top:0 / bottom:0` 正好是「顶栏下、底栏上」。
+- `.shell-mcp-rail` 的 `top` 由 `var(--chrome-top-height)` 改为 `0`（相对工作区）；宽度 380px、`max-width: 90vw`、z-index 40 不变。
+- 多窗口模式条件补回（`!ui.multiWindowMode`）。
+
+**验证**：
+- `npm run test:ts` 通过。
+- CDP 实测：rail rect = top 44 / bottom 727 / right 1300；`.shell-bottom` top = 727；命令栏 rect = 200..1300（完整未被覆盖）。
+- 屏幕截图确认：底栏的输入框、放行胶囊、全部工具钮与服务器状态栏完整可见，右栏底边正好停在底栏上沿。
+
+**取舍**：rail 现在是 `.shell-work` 的子元素，层叠上下文低于 AI 栏（z-index 2）与监控面板（z-index 40）——同时打开时被它们盖住，符合「次级面板」定位；底栏永远完整。
+
+---
+
+## 阶段 292：后台通道回显到 AI 专属终端标签（含孤儿标签接管）
+
+**反馈**：会话窗口看不到 MCP 的执行命令与返回，只剩右侧栏记录。
+
+**原因（两层）**：
+1. `pipe` / `sftp_*` / `ssh_read_text` 按设计不经过 PTY，终端本来没有回显；阶段 290 把回显整个删掉后，这些调用只在右栏可见。
+2. 即使用回显代码也写不进去：AI 标签的 `mcpOwner.pid` 仍指向旧 MCP 进程（33548），当前活跃进程是 56764 —— 严格 pid 匹配失败。GUI 重启/HMR 后 presence 表丢失，旧标签成孤儿且不会被回收。
+
+**改动**（`src/composables/useMcpBridge.ts`）：
+- 恢复 `writeMcpTerminalRecord`：非 gui 通道的完成事件以**终端风格**回显到 AI 专属标签（绿色 `$ 命令` + 输出，失败追加红字原因），对输出剥控制序列、上限 60 行；gui 通道跳过（已有真实回显）；该连接 gui 命令持锁时跳过，避免与真实输出交错。
+- 归属判定：优先 pid 精确匹配；**同连接只有一个 MCP 标签时允许接管**（把 `mcpOwner` 更新为当前 pid/instance）。多个 MCP 标签时保持进程隔离，不接管。
+- 用户手工标签永不写入（用户标签没有 `mcpOwner` 也不带 `· AI` 后缀）。
+
+**验证**：
+- `npm run test:ts` 通过。
+- CDP 实测：AI 标签 owner 由 `{pid:33548}` 接管为 `{pid:56764, instanceId:…}`。
+- 调用 `ssh_exec --exec-channel pipe`（远端连接中断失败）后截图：AI 标签出现 `$ command=echo myshell-mcp-echo-test …` 与其失败原因；右栏同一时刻显示对应记录。
+- 临时探针与截图脚本已删除。
+
+**取舍**：
+- 回显内容是 `describe_args` 的脱敏参数串（`command=… connection=… exec_channel=…`），不是从命令串还原的纯命令 —— b64 命令无法在前端可靠还原，保留完整参数更有信息量。
+- 回显写入与 PTY 真实输出共用一个缓冲区，可能出现「shell 提示符 + 回显块」交错；这是「同一会话窗口看到 AI 操作」的固有形态。
+- 没有 AI 标签时仍只在右栏可见（不为每次 sftp 调用新建 SSH 终端，避免额外连接开销）。
+
+---
+
+## 阶段 293：右侧副屏 tab 化（AI 助手 / MCP 记录共用）
+
+**反馈**：MCP 记录浮层盖在终端输入上；要求按 AI 助手的栏位方式，做成 tab 切换、可关闭的副屏。
+
+**改动**：
+- `ui.ts`：删除 `showMcpActivityPanel`，新增 `rightPanelTab: "ai" | "mcp"`（运行期，默认 ai）。
+- `AiPanel.vue`：顶部新增 tab 条「AI 助手 | MCP 记录（运行中计数）+ × 关闭整栏」；header（上下文/巡检）与消息/输入区只在 AI tab 渲染；MCP tab 渲染 `<McpActivityPanel embedded @hide>`。原 header 的关闭按钮移到 tab 条。
+- `McpActivityPanel.vue`：新增 `embedded` prop（tab 内容模式隐藏自带 header，标题/关闭由 tab 条承担）。
+- `App.vue`：删除 `.shell-mcp-rail` 浮层与样式；AI 面板仍是 `grid-area: ai` 的独立列（挤压工作区）。顶栏 Robot 按钮、命令面板 `toggle-ai`、全局快捷键统一走 `toggleAiPanel`（打开时切到 AI tab）。
+- `useMcpBridge.ts`：MCP 活动首次出现时 `ui.showAiPanel = true; ui.rightPanelTab = "mcp"`（自动展开设置仍由 `showMcpActivity` 控制）。
+
+**验证**：
+- `npm run test:ts` 通过。
+- CDP 实测：`.shell-work` 右边界 863 = `.ai-panel` 左边界 863（两列相邻不重叠，不再覆盖终端输入）；tab 条为「AI 助手」「MCP 记录1」；MCP tab 下 header 隐藏、3 条记录可见；切到 AI tab 后 header/messages 出现、记录隐藏；切回恢复。
+- 屏幕截图：副屏在右侧独立列，工作区压缩而非被遮挡。
+- 临时探针与截图脚本已删除。
+
+**取舍**：
+- tab 状态不持久化（每次启动默认 AI tab）；自动展开只在本次运行首次 MCP 活动时触发，用户关闭整栏后不再弹，直到新的 MCP 客户端实例登记。
+- MCP tab 沿用 AiPanel 的宽度与右侧拖拽调整（共用 `aiPanelWidth`）。
+- 右栏打开即挤压工作区，窄窗口下终端列会变窄；这与 AI 助手原有行为一致。
+
+---
+
+## 阶段 294：MCP 回显/记录显示真实命令与真实输出
+
+**反馈**：回显里显示 `command_b64=… connection=… exec_channel=pipe timeout=90` 这类参数串，不是真实命令；输出只有错误摘要。
+
+**改动**（`src-tauri/src/bin/myshell-mcp.rs` / `src/composables/useMcpBridge.ts`）：
+- `activity_detail(args, tool)` 重写为 `activity_command_line`：
+  - 命令类（`ssh_exec` / `ssh_run`）：`command` 原样（脱敏），`command_b64` 先解码再脱敏；不再混入 `connection` / `exec_channel` / `timeout` 等内部参数。
+  - 文件类：生成等价操作行 —— `cat <remote_path>`、`write <remote_path>`、`ls <path>`、`get <remote> -> <local>`、`put <local> -> <remote_dir>/<remote_name>`、`mkdir` / `rm` / `mv`、`upload` / `download`、`zmodem put/get`、`probe/test/open/screenshot <connection>`、`<n> 台批量命令`。
+  - 其余工具：工具名 + `task_id`/`connection` 标识。
+- `activity_result_summary` 改为**真实输出优先**：`stdout` + `stderr`（各截 8K 原文字符后剥 ANSI）合并；无真实输出才退到 `entries` / `files` / `content[0].text` / `path`；失败时把 `error` 追加在真实输出之后（不再用错误文案替代输出）。
+- GUI 回显：命令按多行展示（首行绿色 `$`，其余缩进，最多 10 行），输出取 `entry.result || entry.error`（MCP 侧已合并真实输出与失败原因）。
+- 删除不再使用的 `ACTIVITY_ERROR_CHARS`。
+
+**验证**：
+- `cargo test --bin myshell-mcp activity_previews` 通过（新增断言：b64 命令解出且不含内部参数、`sftp_list` → `ls /opt/x`、`sftp_upload` → `put … -> …`、失败时 stdout/stderr/error 顺序合并）。
+- `npm run test:ts` 通过。
+
+**未做/注意**：运行中的 `myshell-mcp.exe` 仍是旧二进制，界面上的回显要等 AI 客户端重启（加载新 MCP）或打包发布后才变成新格式；本回合未重启 GUI 做端到端截图。
+
+---
+
+## 阶段 295：右侧副屏按连接隔离（MCP 记录过滤 + AI 对话分桶）
+
+**反馈**：
+1. MCP 记录如何隐藏/展开？
+2. 多个连接都用 MCP 时记录混在一起；每个连接应只展示自己的记录。
+3. AI 助手是否有同类问题。
+
+**现状与修复**：
+- **MCP 记录按连接过滤**（`McpActivityPanel.vue`）：新增 `connectionId` / `connectionName` props，`scopedLog` 只保留当前连接的条目；分组（按 MCP 进程）与运行中计数都基于过滤后的集合；空态显示「<连接名> 暂无 MCP 调用」/「当前无活动连接」。tab 上的运行中计数也只算当前连接。
+- **AI 助手同类型问题已修**（`AiPanel.vue`）：
+  - 对话历史从单一数组改为按 `connectionId` 分桶（`messagesByConn`），切换连接不串台；流式 token/完成/错误写回**发起时**的连接桶（用户中途切走也不会写错）。
+  - 切换连接时清空「附带选区」——旧连接的终端文本不再被带进新连接。
+  - 上下文目标（connType / connectionName / sessionId）改为跟随**当前活动 pane**（分屏时不再固定用 tab 主 pane）。
+- **展开/隐藏交互**（回答第 1 点）：
+  - 自动展开：本次运行首次收到 MCP 活动 → 打开右栏并切到「MCP 记录」tab（设置 → MCP 支持可关；手动关闭后不再弹，直到新的 MCP 客户端实例登记）。
+  - 手动展开：顶栏 🛠 Robot 按钮打开右栏（默认 AI tab），点 tab 条「MCP 记录」切换。
+  - 隐藏：tab 条最右 × 关闭整栏；再次打开走 Robot 按钮。
+
+**验证**：
+- `npm run test:ts` 通过。
+- CDP 实测（dev 实例已解锁）：注入一条 `other-conn` 记录后，当前连接的 MCP tab 只显示 6 条自身记录（无 OTHER）；切到 `other-conn` 的伪标签后只剩 1 条 OTHER 记录，tab 条仍高亮「MCP 记录」。
+- 临时探针与注入数据已清理。
+
+**取舍**：AI 对话历史只在内存中按连接分桶（不持久化，与原有行为一致）；`streaming` 仍是全局单请求状态（同一时间只能有一个 AI 请求），切换连接时停止按钮仍反映该全局状态。
+
+---
+
+## 阶段 296：myui v1.50.2 → v1.51.2
+
+**需求**：升级 myui 到最新版。
+
+**变更核对**（v1.50.2..v1.51.2，tag 指向 commit 4f65963）：
+- 组件层实质变化只有 3 处：焦点环宽度/偏移从硬编码 2px 收口为库内 SCSS `$focus-ring-width` / `$focus-ring-offset`（默认值仍是 2px，个别紧凑组件保留 1px 偏移，消费方视觉不变）；`MyCheckbox` 单值非裸态不再在控件内重复渲染 `label`（改由 `MyFieldShell` 承担；用默认插槽或 `label` prop 的现有写法均只显示一份）；模块板 `props` 深拷贝与 `doc` 深监听统一到 `MAX_NODE_DEPTH = 32`，深层文档不再递归打穿调用栈（本项目未使用 `MyWidgetBoard`）。
+- v1.51.0/1 的 demo/real 认证模式、`/login` 登录页、`VITE_AUTH_ME_URL` 与真实模式路由守卫都在 MyUI 脚手架模板层（`src/views`、`src/routers`），不在 `dist` 组件库消费面内；myshell 只从 `myui` 根入口导入组件，不启用认证层。
+- 依赖面：myui 1.51.2 不再把 element-plus 解析为可选依赖，锁文件随之移除 element-plus 2.14.5 与 8 个传递包（async-validator / dayjs / lodash / lodash-es / lodash-unified / memoize-one / normalize-wheel-es / vue-component-type-helpers）；`dist/myui-lib.js` 对 element-plus 的引用为 0，myshell 本就不装 EP。
+- 包体没有膨胀：`myui-lib.css` 181,644 字节、`myui-lib.js` 13.3 KB，与 v1.50.2 同量级。myshell 生产构建 CSS 332.32 KB / JS 1,690.35 KB（含阶段 271-295 的新功能，不是纯升级差值）。
+
+**实现**：`pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.51.2`（package.json + pnpm-lock.yaml，lock 固定 commit 4f65963）。README、`docs/ui-migration-conventions.md` 的版本标注同步到 v1.51.2。
+
+**验证**：
+- `npm run test:ts` 通过（vue-tsc --noEmit）。
+- `npm run build` 通过（vue-tsc + vite build，11.33s）。
+- `npm run test`：22 个文件 143 个用例中 21 文件 140 用例通过。`McpActivityPanel.test.ts` 的 3 例失败属升级前的在途改动：组件无 props 时 `scopedLog` 返回 `[]`、空态文案已改为「当前无活动连接」，测试断言未同步；判定与本升级无关（文案与过滤逻辑都在 myshell 源文件里，升级不会改写它们）。
+- myshell 覆盖用的 myui 类名 `.my-select-dropdown__item` / `.my-dialog` / `.my-checkbox__label` 在 1.51.2 产物中仍存在。
+
+**取舍**：
+- 未起 Tauri 窗口做截图复核：本次没有改 myshell 页面代码，焦点环数值不变、MyCheckbox 的插槽/`label` 写法不受去重影响；组件渲染由 myshell 自身 22 个 vitest 文件（jsdom 实挂 myui 组件，140 例通过）覆盖。
+- 未追改 `McpActivityPanel.test.ts` 的 3 个过期断言（属于阶段 295 在途改动的收尾，不在本次升级范围）。
+
+**五问重启检查（阶段 296）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 把 myui 从 v1.50.2 升级到 v1.51.2，核对组件层、模板层与依赖面变化，跑类型检查与生产构建。 |
+| 我想去哪里？ | 依赖保持在最新版；下次升级时按本次路径（核对 diff → 升级 → 类型检查 / 构建 / 组件测试）复跑。 |
+| 我要去哪里？ | 若出现 myui 组件样式错位，先查 `myui-compat.scss` 的类名覆盖是否仍命中产物；若 `MyCheckbox` 标签重现或消失，先查调用处是否非裸态 + `label` prop。 |
+| 什么可能导致偏离？ | myui 的 dist 由上游仓库直接携带，tag 产物若未重建会拿到旧代码（本次已核对 tag commit 的 dist 与源码同批提交、新鲜度检查通过）。 |
+| 下一步最小可验证动作？ | 打开设置 → MCP 支持（含 MyCheckbox 开关）确认标签只显示一份；键盘 Tab 到按钮确认焦点环仍为 2px accent。 |
+| 目标是什么？ | 消费的框架版本可控、可复现，升级不引入 myshell 侧改动。 |

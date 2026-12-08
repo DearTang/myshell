@@ -15,7 +15,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { MyButton, MyIcon, MyIconButton, MyInput, MyPopover, isImeKeyEvent } from "myui";
-import McpActivityPanel from "@/components/McpActivityPanel.vue";
 import {
   addCommandHistory,
   auditRecordCommand,
@@ -30,7 +29,7 @@ import {
 } from "@/api";
 import type { CommandHistoryItem, ConnType, QuickCommandExecItem, Tab } from "@/api";
 import { registerHistoryRefresher, unregisterHistoryRefresher, sessions, splitTab, closePane } from "@/store/sessions";
-import { setMcpSessionAllowed, revokeMcpSessionAllowed, mcpSessionAllowed, ui } from "@/store/ui";
+import { revokeMcpSessionAllowed, ui } from "@/store/ui";
 import { mcpSetSessionAllowed } from "@/api";
 
 defineOptions({ name: "CommandBar" });
@@ -146,13 +145,7 @@ const quickPanelOpen = ref(false);
 const quickCommands = ref<QuickCommandExecItem[]>([]);
 const quickLoading = ref(false);
 
-// AI 活动浮层：MCP 全通道调用历史（含终端不可见的 pipe/ssh_run/降级）。
-const mcpPanelOpen = ref(false);
-const runningMcpCount = computed(
-  () => ui.mcpActivityLog.filter((entry) => entry.status === "running").length,
-);
-
-// 终端分屏菜单：同一标签内再拆一个 pane，或收起分屏。
+// AI 活动面板在右侧副屏（与 AI 助手同一栏位的 tab），底栏不再保留入口。
 const splitMenuOpen = ref(false);
 const currentTab = computed(() =>
   props.tabId ? sessions.tabs.find((t) => t.id === props.tabId) : undefined,
@@ -214,19 +207,24 @@ async function reload(): Promise<void> {
   }
 }
 
-const activeGrantScopes = computed(() =>
+// 当前连接自己的放行授权：一个连接可能被多个 MCP 客户端实例授权，合并成
+// 一枚胶囊展示（用户指定：跟连接窗口对应，各自展示各的）。scope 键格式为
+// `${clientInstanceId}:${connectionId}`，connectionId 是 UUID，不含冒号。
+const currentGrantKeys = computed(() =>
   Object.entries(ui.mcpSessionAllowedScopes)
-    .filter(([, deadline]) => deadline > Date.now())
-    .map(([scope]) => scope),
+    .filter(([key, deadline]) => deadline > Date.now() && key.endsWith(`:${props.connectionId}`))
+    .map(([key]) => key),
 );
 
-function revokeActiveGrant(grantKey: string): void {
-  revokeMcpSessionAllowed(grantKey);
-  const separator = grantKey.indexOf(":");
-  const clientInstanceId = separator >= 0 ? grantKey.slice(0, separator) : "";
-  const connectionId = separator >= 0 ? grantKey.slice(separator + 1) : "";
-  if (clientInstanceId && connectionId) {
-    void mcpSetSessionAllowed(connectionId, clientInstanceId, false).catch(() => {});
+/** 撤销本连接的全部放行：GUI 标志 + 通知对应 MCP 实例清除自己的授权标志。 */
+function revokeCurrentGrants(): void {
+  for (const grantKey of currentGrantKeys.value) {
+    revokeMcpSessionAllowed(grantKey);
+    const separator = grantKey.indexOf(":");
+    const clientInstanceId = separator >= 0 ? grantKey.slice(0, separator) : "";
+    if (clientInstanceId) {
+      void mcpSetSessionAllowed(props.connectionId, clientInstanceId, false).catch(() => {});
+    }
   }
 }
 
@@ -476,7 +474,7 @@ function firstLine(cmd: string): string {
 </script>
 
 <template>
-  <div ref="containerRef" class="command-bar">
+  <div ref="containerRef" class="command-bar" :class="{ 'is-compact': !showLabels }">
     <!-- Command input.
          外层 div 不是多余的包装：MyInput 是 inheritAttrs:false 且把 $attrs
          **显式转给了内层 ElInput**，所以 class 落在 ElInput 的根上，而不是
@@ -502,50 +500,21 @@ function firstLine(cmd: string): string {
          没有它的话按钮会紧贴输入框右侧，栏的右半看起来是空的。 -->
     <div class="bar-spacer" />
 
-    <!-- 会话放行指示器（2026-11-13 用户指定位置：输入框右侧、快捷按钮左侧）：
-         MCP 高危命令「本轮会话均允许」授权期间常驻显示，点击撤销。文案带
-         MCP 前缀 —— 放行作用于 MCP 工具发起的命令（进程级），与终端标签
-         无关，靠近终端动作区时必须自我说明，消除「属于当前标签」的歧义。 -->
+    <!-- 会话放行指示器（用户指定：与连接窗口对应，各自展示各的；样式沿用
+         顶栏旧版的单枚胶囊）：MCP 高危命令「本轮会话均允许」授权期间常驻，
+         点击撤销本连接的全部放行。作用于 MCP 工具发起的命令（进程级）。 -->
     <MyButton
-      v-for="scope in activeGrantScopes"
-      :key="scope"
+      v-if="currentGrantKeys.length"
       variant="ghost-success"
       size="small"
       class="session-allowed-chip"
-      :title="`连接「${scope}」的 MCP 高危操作已放行，点击撤销（空闲 30 分钟后自动失效）`"
-      :aria-label="`撤销连接 ${scope} 的 MCP 高危命令放行`"
-      @click="revokeActiveGrant(scope)"
+      title="本连接的高危命令已放行（点击撤销，撤销后恢复逐条确认）。作用于 MCP 客户端会话，空闲 30 分钟后自动失效。"
+      aria-label="撤销本连接的 MCP 高危命令放行"
+      @click="revokeCurrentGrants"
     >
       <MyIcon :size="13" name="Unlock" />
-      <span>{{ scope }}：高危已放行</span>
+      <span>MCP 高危已放行</span>
     </MyButton>
-
-    <!-- AI 活动：MCP 每次调用的输入与结果摘要，覆盖终端看不到的 pipe /
-         ssh_run / headless_fallback 通道。只读展示，不抢终端焦点。 -->
-    <MyPopover
-      v-model="mcpPanelOpen"
-      placement="top-end"
-      trigger="click"
-      popper-class="cb-popper cb-activity-popper"
-      :popper-style="{ width: 'min(560px, calc(100vw - 32px))' }"
-    >
-      <MyButton
-        class="bar-btn"
-        :variant="mcpPanelOpen ? 'primary' : 'secondary'"
-        size="small"
-        title="AI 活动：查看 MCP 调用记录（含后台通道）"
-        aria-label="AI 活动"
-        aria-haspopup="dialog"
-        :aria-expanded="mcpPanelOpen"
-      >
-        <MyIcon :size="14" name="Robot" />
-        <span v-if="showLabels">AI 活动</span>
-        <span v-if="runningMcpCount" class="mcp-running-badge">{{ runningMcpCount }}</span>
-      </MyButton>
-      <template #content>
-        <McpActivityPanel />
-      </template>
-    </MyPopover>
 
     <!-- Quick commands button -->
     <!-- popper-style 承担面板宽度：宽度必须给到 popper 外壳，定位与视口碰撞
@@ -740,11 +709,10 @@ function firstLine(cmd: string): string {
       </template>
     </MyPopover>
 
-    <!-- Split menu: second terminal pane inside this tab. The trigger stays
-         disabled on non-SSH / already-split tabs, so the menu never offers an
-         action the tab cannot carry out. -->
+    <!-- 分屏入口暂时隐藏（用户指定：与多窗口模式冲突，先隐藏待后续处置）。
+         实现与 doSplit / doClosePane 保留，恢复时把 v-if 改回 currentTab 即可。 -->
     <MyPopover
-      v-if="currentTab"
+      v-if="false"
       v-model="splitMenuOpen"
       placement="top-end"
       trigger="click"
@@ -823,8 +791,16 @@ function firstLine(cmd: string): string {
    .cmd-slot 保持块级即可（myui v1.9.6 起 .my-field--bare 自身 width:100%，
    块上下文里会自动撑满，不再依赖「逐级撑满」的隐式行为）。 */
 .cmd-slot {
-  flex: 0 1 50%;
+  /* 固定占行宽一半，不参与收缩：用户指定输入框必须够宽。 */
+  flex: 0 0 50%;
+  max-width: 50%;
   min-width: 0;
+}
+
+/* 窄栏（多窗口格子）：按钮文字已隐藏，输入框退到 40% 给按钮留位置。 */
+.command-bar.is-compact .cmd-slot {
+  flex-basis: 40%;
+  max-width: 40%;
 }
 
 /* 输入框底色改透明：命令栏本身已是 var(--glass-bg)（颜色随主题色、alpha
@@ -838,7 +814,19 @@ function firstLine(cmd: string): string {
 
 /* 输入框与工具钮之间的弹性空档 */
 .bar-spacer {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 工具钮的 popover 触发器必须按内容宽度参与 flex 布局。
+   ServerInfoPanel 曾用全局规则 `.shell-bottom .my-popover__trigger
+   { width: 100% }` 撑满状态栏，结果把底栏里每个按钮的触发器都拉成几百像素
+   的空白（阶段 288 实测：两个触发器各占 362px，输入框被压到 181px）。那条
+   规则已收窄为直接子元素选择器，这里再兜一道 —— 工具栏里任何 width:100%
+   的触发器都是布局事故。 */
+.command-bar :deep(.my-popover__trigger) {
+  flex: 0 0 auto;
+  width: auto;
   min-width: 0;
 }
 
@@ -874,21 +862,6 @@ function firstLine(cmd: string): string {
   flex-shrink: 0;
   white-space: nowrap;
   gap: 4px;
-}
-
-/* AI 活动计数：运行中的 MCP 调用条数，紧贴按钮文字。 */
-.mcp-running-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: var(--radius-full);
-  background: var(--accent-primary);
-  color: var(--text-inverse);
-  font-size: var(--fs-2xs);
-  line-height: 1;
 }
 
 /* 分屏菜单：虽然弹层 teleport 到 body，内容元素仍带本组件的 scope id，

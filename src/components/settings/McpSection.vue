@@ -15,6 +15,7 @@ import {
   type AiToolInfo,
 } from "@/api";
 import CommandRulesEditor from "./CommandRulesEditor.vue";
+import { persistUi, ui } from "@/store/ui";
 
 defineOptions({ name: "McpSection" });
 
@@ -146,6 +147,12 @@ async function removeToolConfig(tool: AiToolInfo): Promise<void> {
   }
 }
 
+/** MCP 调用记录栏的自动展开开关（关闭栏在记录栏头部的 ×）。 */
+function onShowMcpActivityChange(next: string | number | boolean): void {
+  ui.showMcpActivity = Boolean(next);
+  persistUi();
+}
+
 /** 工具图标 → myui 图标注册表名（MyIcon 的 name 入参接受注册表名）。 */
 function toolIcon(id: string): string {
   return id === "claude" ? "ChatDotRound" : id === "opencode" ? "Lightning" : "Tools";
@@ -160,6 +167,23 @@ function toolIcon(id: string): string {
       <div class="field-control">
         <MyToggle :model-value="mcpEnabled" bare label="启用 MCP 支持" aria-label="启用 MCP 支持" @update:model-value="onMcpEnabledChange" />
         <span class="field-hint">允许 AI 工具（Claude / Opencode / Zcode）通过 MyShell 操作远程服务器</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="settings-block">
+    <h2 class="block-title">界面</h2>
+    <div class="field-row">
+      <span class="field-label">调用时展开记录栏</span>
+      <div class="field-control">
+        <MyToggle
+          :model-value="ui.showMcpActivity"
+          bare
+          label="调用时展开记录栏"
+          aria-label="调用时展开记录栏"
+          @update:model-value="onShowMcpActivityChange"
+        />
+        <span class="field-hint">MCP 调用发生时自动展开右侧「MCP 调用记录」栏；关闭栏后本次运行不再自动弹出</span>
       </div>
     </div>
   </section>

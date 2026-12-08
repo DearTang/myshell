@@ -5169,10 +5169,37 @@ fn read_gui_ipc_endpoint() -> Option<GuiIpcEndpoint> {
 fn spawn_presence_heartbeat() {
     std::thread::spawn(|| loop {
         if let Some(ep) = read_gui_ipc_endpoint() {
-            let _ = ipc_request(&ep, serde_json::json!({"action": "mcp_presence"}));
+            let _ = ipc_request(
+                &ep,
+                serde_json::json!({
+                    "action": "mcp_presence",
+                    // 进程身份：GUI 据此维护实例存活表（心跳超时 = 进程已死，
+                    // 关闭该实例打开的标签并断开 SSH）。不含连接名或凭据。
+                    "client_pid": std::process::id(),
+                    "client_instance_id": &*CLIENT_INSTANCE_ID,
+                }),
+            );
         }
         std::thread::sleep(std::time::Duration::from_secs(30));
     });
+}
+
+/// Tell the GUI this MCP client is exiting so it can close the tabs and SSH
+/// sessions this process opened. Best-effort: a dead GUI needs no cleanup,
+/// and a crash (no chance to call this) is covered by the GUI's presence
+/// heartbeat timeout.
+fn notify_gui_client_exit() {
+    let Some(ep) = read_gui_ipc_endpoint() else {
+        return;
+    };
+    let _ = ipc_request(
+        &ep,
+        serde_json::json!({
+            "action": "mcp_client_exit",
+            "client_pid": std::process::id(),
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
+        }),
+    );
 }
 
 /// Send an "open_connection" command to the GUI over localhost TCP and wait
@@ -5204,6 +5231,9 @@ fn send_gui_open_command(
             "connection_id": connection_id,
             "tab_type": tab_type,
             "focus_existing": focus_existing,
+            // 新建的标签归本实例所有：GUI 在其退出/空闲时自动关闭并断开。
+            "client_pid": std::process::id(),
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
         }),
     );
     writeln!(stream, "{}", cmd).map_err(|e| format!("发送命令失败: {}", e))?;
@@ -5257,6 +5287,9 @@ fn send_gui_screenshot_command(
             // Optional filename tag (jump-host captures name the TARGET machine).
             // Empty string = absent; the frontend treats it as no label.
             "label": label.unwrap_or(""),
+            // 为截图新建的标签归本实例所有（已有的用户标签不打标）。
+            "client_pid": std::process::id(),
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
         }),
     );
     writeln!(stream, "{}", cmd).map_err(|e| format!("发送命令失败: {e}"))?;
@@ -5844,8 +5877,11 @@ fn send_gui_activity(
     }
 }
 
-/// Characters carried to the GUI panel for one command/result preview.
-const ACTIVITY_PREVIEW_CHARS: usize = 500;
+/// Preview caps (characters). The panel keeps 200 entries in memory, so each
+/// field must stay bounded — but 500 chars could not hold one screen of a
+/// command's output, and the user needs to actually SEE input and output.
+const ACTIVITY_DETAIL_CHARS: usize = 2048;
+const ACTIVITY_RESULT_CHARS: usize = 8192;
 
 /// Cut a string to `max` characters, appending an ellipsis when truncated.
 fn activity_truncate(s: &str, max: usize) -> String {
@@ -5867,37 +5903,173 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Input preview for the activity panel: commands are base64-decoded and
-/// credential-redacted by `describe_args`, which is exactly the shape the
-/// log uses. Short enough to render on one wrapped line.
-fn activity_detail(args: &serde_json::Value) -> String {
-    activity_truncate(&describe_args(args), ACTIVITY_PREVIEW_CHARS)
+/// 人类可读的「这条调用要做什么」：命令类工具显示真实命令（b64 解码、脱敏），
+/// 文件类工具显示等价的操作行（cat/ls/get/put/rm/mv），不再把
+/// connection / exec_channel / timeout 这些内部参数塞进回显与记录面板。
+fn activity_detail(args: &serde_json::Value, tool: &str) -> String {
+    activity_truncate(&activity_command_line(args, tool), ACTIVITY_DETAIL_CHARS)
 }
 
-/// Result preview for the activity panel. Errors win; otherwise the beginning
-/// of stdout (ANSI stripped). Only the first 2K raw characters are copied
-/// before stripping — a 4 MiB stdout must not be cloned just to show a preview.
-fn activity_result_summary(result: &serde_json::Value) -> Option<String> {
-    if result["isError"].as_bool() == Some(true) {
-        let text = result["error"]
-            .as_str()
-            .or_else(|| {
-                result["content"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|c| c["text"].as_str())
-            })?;
-        return Some(activity_truncate(text, ACTIVITY_PREVIEW_CHARS));
+fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    args[key].as_str().filter(|s| !s.is_empty())
+}
+
+fn activity_command_line(args: &serde_json::Value, tool: &str) -> String {
+    // 命令类：真实命令（b64 解码、脱敏），多行原样保留。
+    if let Some(cmd) = arg_str(args, "command") {
+        return redact_command(cmd);
     }
-    let stdout = result["stdout"].as_str()?;
-    if stdout.trim().is_empty() {
+    if let Some(b64) = arg_str(args, "command_b64") {
+        return match decode_command_b64(b64) {
+            Ok(decoded) => redact_command(&decoded),
+            Err(_) => format!("<无法解码的命令，{} 字符>", b64.chars().count()),
+        };
+    }
+    let conn = arg_str(args, "connection").unwrap_or("—");
+    match tool {
+        "ssh_read_text" => format!("cat {}", arg_str(args, "remote_path").unwrap_or("")),
+        "ssh_write_text" => format!("write {}", arg_str(args, "remote_path").unwrap_or("")),
+        "sftp_list" => format!("ls {}", arg_str(args, "path").unwrap_or("~")),
+        "sftp_download" => format!(
+            "get {} -> {}",
+            arg_str(args, "remote_path").unwrap_or(""),
+            arg_str(args, "local_path").unwrap_or("")
+        ),
+        "sftp_upload" => {
+            let name = arg_str(args, "remote_name").unwrap_or("");
+            let dir = arg_str(args, "remote_dir").unwrap_or("");
+            let target = if name.is_empty() {
+                dir.to_string()
+            } else {
+                format!("{}/{}", dir, name)
+            };
+            format!("put {} -> {}", arg_str(args, "local_path").unwrap_or(""), target)
+        }
+        "sftp_mkdir" => format!("mkdir {}", arg_str(args, "path").unwrap_or("")),
+        "sftp_remove" => format!("rm {}", arg_str(args, "path").unwrap_or("")),
+        "sftp_rename" => format!(
+            "mv {} -> {}",
+            arg_str(args, "old_path").unwrap_or(""),
+            arg_str(args, "new_path").unwrap_or("")
+        ),
+        "upload_project" => format!(
+            "upload {} -> {}",
+            arg_str(args, "local_dir").unwrap_or(""),
+            arg_str(args, "remote_dir").unwrap_or("")
+        ),
+        "download_project" => format!(
+            "download {} -> {}",
+            arg_str(args, "remote_dir").unwrap_or(""),
+            arg_str(args, "local_dir").unwrap_or("")
+        ),
+        "transfer_preflight" => format!("probe {}", conn),
+        "test_connection" => format!("test {}", conn),
+        "open_in_gui" => format!("open {}", conn),
+        "screenshot_terminal" => format!("screenshot {}", conn),
+        "zmodem_upload" => format!("zmodem put {}", arg_str(args, "remote_dir").unwrap_or("")),
+        "zmodem_download" => format!("zmodem get {}", arg_str(args, "remote_path").unwrap_or("")),
+        "ssh_exec_many" => {
+            let n = args["targets"].as_array().map(|a| a.len()).unwrap_or(0);
+            format!("{} 台批量命令", n)
+        }
+        other => {
+            let extra = arg_str(args, "task_id").or_else(|| arg_str(args, "connection"));
+            match extra {
+                Some(v) => format!("{} {}", other, v),
+                None => other.to_string(),
+            }
+        }
+    }
+}
+
+/// Successful result's human summary (`content[0].text`).
+fn content_text(result: &serde_json::Value) -> Option<&str> {
+    result["content"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|c| c["text"].as_str())
+}
+
+/// Result preview for the activity panel / terminal echo. Real output wins:
+/// `stdout` + `stderr` (ANSI-stripped, each capped before stripping so a 4 MiB
+/// result is never cloned). Only when there is no real output do we fall back
+/// to the tool-specific fields (`entries` / `files` / `content[0].text` /
+/// `path`). A failed call keeps its real output and appends the error reason,
+/// so the echo reads like a terminal instead of a bare error sentence.
+fn activity_result_summary(result: &serde_json::Value) -> Option<String> {
+    let mut body = String::new();
+    for key in ["stdout", "stderr"] {
+        if let Some(text) = result[key].as_str() {
+            if !text.trim().is_empty() {
+                let head: String = text.chars().take(8192).collect();
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&strip_ansi(&head));
+            }
+        }
+    }
+    if body.is_empty() {
+        // Directory listing: count + first few entries, never the whole table.
+        if let Some(entries) = result["entries"].as_array() {
+            let mut text = format!("{} 项", entries.len());
+            for item in entries.iter().take(20) {
+                let name = item["name"]
+                    .as_str()
+                    .or_else(|| item["path"].as_str())
+                    .unwrap_or("?");
+                let kind = if item["is_dir"].as_bool() == Some(true) { "/" } else { "" };
+                text.push('\n');
+                text.push_str(name);
+                text.push_str(kind);
+            }
+            body = text;
+        }
+    }
+    if body.is_empty() {
+        // Project transfers report a file list.
+        if let Some(files) = result["files"].as_array() {
+            let mut text = format!("{} 个文件", files.len());
+            if let Some(first) = files.first().and_then(|f| f.as_str()) {
+                text.push('\n');
+                text.push_str(first);
+            }
+            body = text;
+        }
+    }
+    if body.is_empty() {
+        // File reads / writes / transfers: the one-line human summary plus path.
+        if let Some(text) = result["text"].as_str().or_else(|| content_text(result)) {
+            if !text.trim().is_empty() {
+                body = text.to_string();
+            }
+        }
+    }
+    if body.is_empty() {
+        if let Some(path) = result["path"]
+            .as_str()
+            .or_else(|| result["remote_path"].as_str())
+        {
+            if !path.trim().is_empty() {
+                body = path.to_string();
+            }
+        }
+    }
+    // 失败原因追加在真实输出之后：命令跑过但失败时，两段都要看得到。
+    if result["isError"].as_bool() == Some(true) {
+        if let Some(err) = result["error"].as_str() {
+            if !err.trim().is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(err);
+            }
+        }
+    }
+    if body.trim().is_empty() {
         return None;
     }
-    let head: String = stdout.chars().take(2048).collect();
-    Some(activity_truncate(
-        &strip_ansi(&head),
-        ACTIVITY_PREVIEW_CHARS,
-    ))
+    Some(activity_truncate(&body, ACTIVITY_RESULT_CHARS))
 }
 
 /// Ask the GUI to bring its window (and thus the master-password gate) to the
@@ -6542,24 +6714,52 @@ mod tests {
     }
 
     /// 活动面板预览：输入必须解 base64 并按既有规则脱敏，长内容截断；
-    /// 结果只取 stdout 开头并剥 ANSI。面板是可见性工具，不是审计库。
+    /// 结果按字段优先级取（stdout 剥 ANSI，文件类取 content/path）。
+    /// 面板是可见性工具，不是审计库。
     #[test]
     fn activity_previews_are_redacted_truncated_and_ansi_free() {
-        use super::{activity_detail, activity_result_summary};
+        use super::{
+            activity_detail, activity_result_summary, ACTIVITY_DETAIL_CHARS,
+        };
         use base64::Engine as _;
         let b64 =
             base64::engine::general_purpose::STANDARD.encode(b"mysql -uroot -pS3cret -e 'select 1'");
-        let detail =
-            activity_detail(&serde_json::json!({"command_b64": b64, "connection": "db"}));
+        let detail = activity_detail(
+            &serde_json::json!({"command_b64": b64, "connection": "db", "exec_channel": "pipe"}),
+            "ssh_exec",
+        );
         assert!(detail.contains("mysql -uroot"), "命令必须解出来: {detail}");
         assert!(!detail.contains("S3cret"), "密码必须脱敏: {detail}");
-
-        let long = "x".repeat(900);
-        let detail = activity_detail(&serde_json::json!({"command": long, "connection": "db"}));
         assert!(
-            detail.chars().count() <= 501,
+            !detail.contains("connection=") && !detail.contains("exec_channel="),
+            "内部参数不得混进命令: {detail}"
+        );
+
+        let long = "x".repeat(9000);
+        let detail = activity_detail(
+            &serde_json::json!({"command": long, "connection": "db"}),
+            "ssh_exec",
+        );
+        assert!(
+            detail.chars().count() <= ACTIVITY_DETAIL_CHARS + 1,
             "预览必须截断，实际 {} 字符",
             detail.chars().count()
+        );
+
+        // 文件类工具：显示等价操作行，而不是 key=value 参数串。
+        assert_eq!(
+            activity_detail(
+                &serde_json::json!({"connection": "192.168.3.30", "path": "/opt/x"}),
+                "sftp_list"
+            ),
+            "ls /opt/x"
+        );
+        assert_eq!(
+            activity_detail(
+                &serde_json::json!({"connection": "c", "local_path": "F:/a.sh", "remote_dir": "/home/argus", "remote_name": "a.sh"}),
+                "sftp_upload"
+            ),
+            "put F:/a.sh -> /home/argus/a.sh"
         );
 
         let result = serde_json::json!({"stdout": "\u{1b}[31mred\u{1b}[0m\nline2"});
@@ -6569,12 +6769,37 @@ mod tests {
             activity_result_summary(&serde_json::json!({"stdout": "   "})),
             None
         );
+        // 失败时保留真实输出，错误原因追加在后。
+        let failed = activity_result_summary(&serde_json::json!({
+            "isError": true,
+            "stdout": "listing\n",
+            "stderr": "warning\n",
+            "error": "exit 2",
+        }))
+        .unwrap();
+        assert_eq!(failed, "listing\n\nwarning\n\nexit 2");
         let err = activity_result_summary(&serde_json::json!({
             "isError": true,
             "content": [{"type": "text", "text": "错误: permission denied"}],
         }))
         .unwrap();
         assert!(err.contains("permission denied"));
+
+        // 文件类工具没有 stdout，仍必须给出可见输出（此前一律「无输出」）。
+        let file_result = activity_result_summary(&serde_json::json!({
+            "content": [{"type": "text", "text": "已创建目录 /opt/x"}],
+            "path": "/opt/x",
+        }))
+        .unwrap();
+        assert!(file_result.contains("/opt/x"), "文件类结果必须可见: {file_result}");
+        let listing = activity_result_summary(&serde_json::json!({
+            "entries": [
+                {"name": "src", "is_dir": true},
+                {"name": "README.md", "is_dir": false},
+            ],
+        }))
+        .unwrap();
+        assert!(listing.contains("2 项") && listing.contains("src/"), "列表摘要: {listing}");
     }
 
     fn tool<'a>(defs: &'a Value, name: &str) -> &'a Value {
@@ -10648,7 +10873,7 @@ async fn main() {
                     let connection = args["connection"].as_str().unwrap_or("");
                     // 摘要计算涉及 base64 解码与正则脱敏：同一个调用只算一次
                     // （运行中与完成事件共用）。
-                    let activity_detail_text = activity_detail(&args);
+                    let activity_detail_text = activity_detail(&args, &tool_name);
                     // ssh_exec defaults to the visible gui channel — reporting it
                     // as "headless" during the running phase (the old fallback
                     // for an absent exec_channel) made the panel lie about the
@@ -10772,6 +10997,9 @@ async fn main() {
     if in_flight.load(Ordering::SeqCst) > 0 {
         log_err("stdin 已关闭，仍有未完成的工具调用；超过 30 秒宽限期后退出");
     }
+    // 通知 GUI 回收本进程打开的标签与 SSH 会话（崩溃/kill -9 由 GUI 的心跳
+    // 超时兜底）。
+    notify_gui_client_exit();
     log("stdin loop ended — exiting");
 }
 

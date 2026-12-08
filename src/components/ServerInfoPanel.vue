@@ -357,7 +357,7 @@ function clampPct(pct: number): number {
 /* MyPopover 的触发器是 inline span，直接包住整条底栏时必须撑满：
    .shell-bottom 是 flex column，span 作为 flex item 会被 stretch，但
    flex 之外（探针/未来布局变化）会收缩到内容宽度，整条底栏背景只铺一半。 */
-:global(.shell-bottom .my-popover__trigger) {
+:global(.shell-bottom > .my-popover__trigger) {
   display: flex;
   width: 100%;
 }
