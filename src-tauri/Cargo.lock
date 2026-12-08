@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "myshell"
-version = "2.25.0"
+version = "2.26.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
