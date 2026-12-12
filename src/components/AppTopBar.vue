@@ -13,13 +13,17 @@ import {
   closeDisconnected,
   closeTab,
   exitAllBroadcast,
+  getTabTaskBadge,
+  isMcpTab,
   moveTab,
   reconnectAll,
   renameTab,
   sessions,
   setActiveTab,
   toggleBroadcast,
+  toggleTabSidePanel,
 } from "@/store/sessions";
+import { matchesMcpSession } from "@/composables/mcpActivity";
 import type { Tab } from "@/api";
 import ConnIcon from "./ConnIcon.vue";
 import SessionDropdownPanel from "./SessionDropdownPanel.vue";
@@ -98,33 +102,46 @@ function tabTitle(tab: Tab): string {
   return badge ? `${base} — MCP 任务：${badge}` : base;
 }
 
-/** 该标签对应的 MCP 后台任务角标文案（无则空串）。
- *
- * 键是 connectionId（跨重连稳定），不是 tab.id —— 同一台机器的多个标签页
- * 共享同一个任务状态，任务本来就是按连接跑的。 */
-function taskBadge(tab: Tab): string {
-  return (tab.connectionId && sessions.taskBadges[tab.connectionId]) || "";
-}
-
-/** 打开右侧副屏时切到 AI 助手 tab（与 MCP 记录 tab 共用一个栏位）。 */
-function toggleAiPanel(): void {
-  if (ui.showAiPanel) {
-    ui.showAiPanel = false;
-    return;
+const activeTab = computed<Tab | undefined>(() =>
+  sessions.tabs.find((t) => t.id === sessions.activeTabId),
+);
+const sidePanelDisabled = computed(() => ui.multiWindowMode || !activeTab.value);
+const sidePanelIsMcp = computed(() => isMcpTab(activeTab.value));
+const sidePanelOpen = computed(
+  () => !sidePanelDisabled.value && !!activeTab.value?.sidePanelOpen,
+);
+const sidePanelIcon = computed(() => (sidePanelIsMcp.value ? "Tools" : "Robot"));
+const sidePanelLabel = computed(() => {
+  if (sidePanelDisabled.value) return "打开会话后可使用 AI 助手 / MCP 记录";
+  if (sidePanelIsMcp.value) {
+    return sidePanelOpen.value ? "隐藏当前会话的 MCP 记录" : "打开当前会话的 MCP 记录";
   }
-  ui.showAiPanel = true;
-  ui.rightPanelTab = "ai";
+  return sidePanelOpen.value ? "隐藏当前会话的 AI 助手" : "打开当前会话的 AI 助手";
+});
+
+/** 切换当前活动会话的右侧副屏（普通会话 = AI 助手，MCP 会话 = MCP 记录）。 */
+function toggleSidePanel(): void {
+  if (sidePanelDisabled.value || !activeTab.value) return;
+  toggleTabSidePanel(activeTab.value.id);
 }
 
-/** 该连接上正在执行的 MCP 调用。记录面板的控制台命令不是 AI 发起的，不进角标。
- *  记录是全局一张表，按连接各自查：两台机器同时被操作时，两个标签都要有角标。 */
+/** 该标签对应的 MCP 后台任务角标：仅 MCP 专属标签按实例精确展示，普通标签恒为空。 */
+function taskBadge(tab: Tab): string {
+  return getTabTaskBadge(tab);
+}
+
+/** 该 MCP 专属会话上正在执行的调用（按实例精确隔离，普通手工标签不显示角标）。 */
 function runningActivity(tab: Tab) {
-  if (!tab.connectionId) return undefined;
+  if (!isMcpTab(tab) || !tab.connectionId) return undefined;
   return ui.mcpActivityLog.find(
     (entry) =>
       entry.status === "running" &&
-      entry.connectionId === tab.connectionId &&
-      entry.tool !== "console",
+      matchesMcpSession(entry, {
+        connectionId: tab.connectionId,
+        connectionName: tab.config?.name ?? tab.name,
+        clientInstanceId: tab.mcpOwner?.instanceId,
+        clientPid: tab.mcpOwner?.pid,
+      }),
   );
 }
 
@@ -522,12 +539,14 @@ function openQuickCommands(): void {
         @click="emit('toggle-monitor')"
       />
       <MyIconButton
-        title="AI 助手"
+        :title="sidePanelLabel"
         class="icon-btn"
-        label="AI 助手"
+        :label="sidePanelLabel"
         size="16"
-        name="Robot"
-        @click="toggleAiPanel"
+        :name="sidePanelIcon"
+        :active="sidePanelOpen"
+        :disabled="sidePanelDisabled"
+        @click="toggleSidePanel"
       />
       <MyIconButton
         title="快捷命令"

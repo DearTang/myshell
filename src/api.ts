@@ -109,7 +109,9 @@ export interface Tab {
   id: string;
   name: string;
   sessionId?: string;
-  type: "terminal" | "sftp" | "ftp";
+  /** mcp = 轻量 MCP 专属会话标签（纯后台调用时创建，不额外拨号占 SSH PTY；
+   *  若同一实例后续发起 gui 通道命令，原地升级为 terminal）。 */
+  type: "terminal" | "sftp" | "ftp" | "mcp";
   connType?: ConnType;
   ftpSessionId?: string;
   /** 分屏的第二个终端 pane。主 pane 继续用 Tab 自身的 session 字段；
@@ -147,6 +149,12 @@ export interface Tab {
   /** MCP 服务器进程拥有此标签：进程退出/心跳超时/长时间空闲时，GUI 据此
    *  自动关闭标签并断开 SSH。用户手工打开的标签永不带此字段。 */
   mcpOwner?: { pid: number; instanceId: string };
+  /** 本会话右侧副屏（普通会话 = AI 助手，MCP 会话 = MCP 记录）的展开状态，
+   *  仅运行期有效，不持久化，各标签页完全隔离。 */
+  sidePanelOpen?: boolean;
+  /** 用户是否曾手动切换过本会话右侧副屏：MCP 首次调用自动展开只尊重未手动
+   *  操作过的会话，用户手动关闭后不再自动弹出。 */
+  sidePanelUserToggled?: boolean;
 }
 
 // ============ Connection API ============
@@ -1070,24 +1078,48 @@ export function aiChat(
   requestId: string,
   messages: ChatMessage[],
   system: string | null,
-  context: AiContext | null
+  context: AiContext | null,
+  supplierId?: number | null,
+  modelString?: string | null,
 ): Promise<void> {
-  return invoke("ai_chat", { requestId, messages, system, context });
+  return invoke("ai_chat", {
+    requestId,
+    messages,
+    system,
+    context,
+    supplierId: supplierId ?? null,
+    modelString: modelString ?? null,
+  });
 }
 
 /** Run the read-only health-inspection script on an SSH/Linux host and stream
  * an AI health report. */
 export function aiInspectHealthSsh(
   sessionId: string,
-  requestId: string
+  requestId: string,
+  supplierId?: number | null,
+  modelString?: string | null,
 ): Promise<void> {
-  return invoke("ai_inspect_health_ssh", { sessionId, requestId });
+  return invoke("ai_inspect_health_ssh", {
+    sessionId,
+    requestId,
+    supplierId: supplierId ?? null,
+    modelString: modelString ?? null,
+  });
 }
 
 /** Run the read-only health-inspection script on the local machine and stream
  * an AI health report. */
-export function aiInspectHealthLocal(requestId: string): Promise<void> {
-  return invoke("ai_inspect_health_local", { requestId });
+export function aiInspectHealthLocal(
+  requestId: string,
+  supplierId?: number | null,
+  modelString?: string | null,
+): Promise<void> {
+  return invoke("ai_inspect_health_local", {
+    requestId,
+    supplierId: supplierId ?? null,
+    modelString: modelString ?? null,
+  });
 }
 
 /** Read the AI provider config (no key — only `hasKey`). Works with the vault

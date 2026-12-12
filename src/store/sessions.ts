@@ -21,15 +21,16 @@ import {
 } from "../api";
 import { connectionsStore } from "./connections";
 import { ui } from "./ui";
+import { disposeSessionAi } from "./sessionAi";
 
 interface SessionsState {
   tabs: Tab[];
   activeTabId: string | null;
   /** 广播组：组内 SSH 终端 tab 的键击互相镜像 */
   broadcastIds: Set<string>;
-  /** MCP 后台任务角标：connectionId → 阶段文案（"连接中"/"执行中"…）。
-   *  由 useMcpBridge 的 exec_task_progress 事件写入/清除；标签标题渲染时拼接，
-   *  因此不改 Tab 结构（那是持久化形状，角标是纯会话态）。 */
+  /** MCP 后台任务角标：由 mcpTaskBadgeKey(connectionId, instanceId, pid) 索引的
+   *  阶段文案（"连接中"/"执行中"…）。只展示在对应 MCP 专属标签页上，绝不污染
+   *  用户手工打开的普通标签。 */
   taskBadges: Record<string, string>;
 }
 
@@ -137,6 +138,58 @@ export function getTab(tabId: string): Tab | undefined {
 
 export function setActiveTab(tabId: string | null): void {
   sessions.activeTabId = tabId;
+}
+
+/** 判定标签是否属于 MCP 专属会话（与普通手工会话严格隔离的唯一事实来源）。 */
+export function isMcpTab(tab?: Pick<Tab, "type" | "mcpOwner" | "name"> | null): boolean {
+  if (!tab) return false;
+  return tab.type === "mcp" || !!tab.mcpOwner || tab.name.endsWith(" · AI");
+}
+
+/** 切换指定会话标签的右侧副屏开关（并标记为用户手动操作）。 */
+export function toggleTabSidePanel(tabId: string): void {
+  const tab = getTab(tabId);
+  if (!tab) return;
+  patchTab(tabId, {
+    sidePanelOpen: !tab.sidePanelOpen,
+    sidePanelUserToggled: true,
+  });
+}
+
+/** 显式设置指定会话标签的右侧副屏开关。 */
+export function setTabSidePanel(tabId: string, open: boolean, userAction = true): void {
+  const tab = getTab(tabId);
+  if (!tab) return;
+  patchTab(tabId, {
+    sidePanelOpen: open,
+    ...(userAction ? { sidePanelUserToggled: true } : {}),
+  });
+}
+
+/** 生成 MCP 后台任务角标的隔离键：优先按实例 ID，其次按进程 PID，旧版无标识走 legacy。 */
+export function mcpTaskBadgeKey(
+  connectionId: string,
+  clientInstanceId?: string,
+  clientPid?: number,
+): string {
+  if (clientInstanceId) return `${connectionId}:inst:${clientInstanceId}`;
+  if (clientPid && clientPid > 0) return `${connectionId}:pid:${clientPid}`;
+  return `${connectionId}:legacy`;
+}
+
+/** 读取某个标签应展示的 MCP 后台任务角标；普通手工标签永远返回空串。 */
+export function getTabTaskBadge(tab: Tab): string {
+  if (!isMcpTab(tab) || !tab.connectionId) return "";
+  const owner = tab.mcpOwner;
+  if (owner?.instanceId) {
+    const byInst = sessions.taskBadges[mcpTaskBadgeKey(tab.connectionId, owner.instanceId)];
+    if (byInst) return byInst;
+  }
+  if (owner?.pid && owner.pid > 0) {
+    const byPid = sessions.taskBadges[mcpTaskBadgeKey(tab.connectionId, undefined, owner.pid)];
+    if (byPid) return byPid;
+  }
+  return sessions.taskBadges[mcpTaskBadgeKey(tab.connectionId)] || "";
 }
 
 /** 把标签移到指定下标（拖拽排序）。越界会夹到有效范围；原地不动直接返回。
@@ -275,6 +328,108 @@ function patchTab(tabId: string, patch: Partial<Tab>): void {
 }
 
 // ── 连接生命周期 ──
+
+/** 为纯后台 MCP 调用创建轻量专属会话标签（不建立 SSH PTY 连接，也不抢占
+ *  用户当前的活动标签；仅当窗口没有任何活动标签时占位）。 */
+export function openMcpSessionTab(
+  config: ConnectionConfig,
+  owner?: { pid: number; instanceId: string },
+  options?: { openPanel?: boolean },
+): Tab {
+  const baseName = config.name?.trim() || `${config.username}@${config.host}`;
+  const name = baseName.endsWith(" · AI") ? baseName : `${baseName} · AI`;
+  const newTabId = `tab-mcp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const newTab: Tab = {
+    id: newTabId,
+    name,
+    type: "mcp",
+    connType: config.conn_type ?? "ssh",
+    connectionId: config.id,
+    status: "connected",
+    config,
+    ...(owner && owner.pid > 0 && owner.instanceId ? { mcpOwner: owner } : {}),
+    sidePanelOpen: options?.openPanel === true,
+  };
+  sessions.tabs.push(newTab);
+  if (sessions.activeTabId === null) sessions.activeTabId = newTabId;
+  return newTab;
+}
+
+async function connectTerminalSession(
+  connType: ConnectionConfig["conn_type"],
+  config: ConnectionConfig,
+): Promise<string> {
+  switch (connType) {
+    case "local":
+      return await localConnect(config);
+    case "telnet":
+      return await telnetConnect(config);
+    case "serial":
+      return await serialConnect(config);
+    default:
+      return await sshConnect(config);
+  }
+}
+
+async function disconnectTerminalSession(
+  connType: ConnectionConfig["conn_type"],
+  sessionId: string,
+): Promise<void> {
+  switch (connType) {
+    case "local":
+      await localDisconnect(sessionId);
+      return;
+    case "telnet":
+      await telnetDisconnect(sessionId);
+      return;
+    case "serial":
+      await serialDisconnect(sessionId);
+      return;
+    default:
+      await sshDisconnect(sessionId);
+  }
+}
+
+/** 将一个轻量 MCP 会话标签原地升级为可见终端标签并建立 SSH 连接。
+ *  保持 tab.id / mcpOwner / sidePanelOpen 等会话态不变，避免记录与面板闪断。
+ *  若标签已是已连接终端则幂等返回；若拨号期间标签被关闭则立刻断开新建会话防泄漏。 */
+export async function upgradeMcpTabToTerminal(
+  tabId: string,
+  config: ConnectionConfig,
+): Promise<boolean> {
+  const tab = getTab(tabId);
+  if (!tab) return false;
+  if (tab.type === "terminal" && tab.status === "connected" && tab.sessionId) {
+    return true;
+  }
+  const connType = config.conn_type ?? "ssh";
+  patchTab(tabId, {
+    type: "terminal",
+    connType,
+    config,
+    status: "connecting",
+    errorMessage: undefined,
+    hostKeyMismatch: undefined,
+  });
+  try {
+    const sessionId = await connectTerminalSession(connType, config);
+    if (!getTab(tabId)) {
+      await disconnectTerminalSession(connType, sessionId).catch(() => {});
+      return false;
+    }
+    patchTab(tabId, { sessionId, status: "connected", errorMessage: undefined });
+    return true;
+  } catch (e) {
+    if (!getTab(tabId)) return false;
+    const errorMessage = String(e);
+    patchTab(tabId, {
+      status: "error",
+      errorMessage,
+      hostKeyMismatch: errorMessage.includes("主机密钥已变更"),
+    });
+    return false;
+  }
+}
 
 /** 打开一个连接（terminal / sftp / ftp / local）。语义与旧 handleConnect 一致。 */
 export async function connect(config: ConnectionConfig): Promise<void> {
@@ -513,6 +668,7 @@ export async function closeTab(tabId: string): Promise<void> {
       console.error("Disconnect error:", e);
     }
   }
+  disposeSessionAi(tabId);
   sessions.tabs = sessions.tabs.filter((t) => t.id !== tabId);
   sessions.broadcastIds.delete(tabId);
   if (sessions.activeTabId === tabId) {

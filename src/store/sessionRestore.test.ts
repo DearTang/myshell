@@ -10,9 +10,19 @@ vi.mock("../api", () => ({
   localDisconnect: vi.fn(),
   ftpConnect: vi.fn(),
   ftpDisconnect: vi.fn(),
+  telnetConnect: vi.fn(),
+  telnetDisconnect: vi.fn(),
+  serialConnect: vi.fn(),
+  serialDisconnect: vi.fn(),
   resetKnownHost: vi.fn(),
   getConnections: vi.fn(),
   listFolders: vi.fn(),
+  aiChat: vi.fn(() => Promise.resolve()),
+  aiInspectHealthSsh: vi.fn(() => Promise.resolve()),
+  aiInspectHealthLocal: vi.fn(() => Promise.resolve()),
+  onAiToken: vi.fn(() => Promise.resolve(() => {})),
+  onAiDone: vi.fn(() => Promise.resolve(() => {})),
+  onAiError: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 import { sessions } from "./sessions";
@@ -101,7 +111,7 @@ describe("persistSessionTabs", () => {
     setRestoreEnabled(true);
     sessions.tabs = [
       { id: "t0", name: "root@10.0.0.1 · AI", type: "terminal", connType: "ssh", connectionId: "c1" },
-      { id: "t1", name: "root@10.0.0.1", type: "terminal", connType: "ssh", connectionId: "c1" },
+      { id: "t1", name: "root@10.0.0.1", type: "terminal", connType: "ssh", connectionId: "c1", sidePanelOpen: true },
       {
         id: "t2",
         name: "自定义名",
@@ -109,6 +119,13 @@ describe("persistSessionTabs", () => {
         connType: "ssh",
         connectionId: "c2",
         mcpOwner: { pid: 123, instanceId: "inst-1" },
+      },
+      {
+        id: "t3",
+        name: "后台会话",
+        type: "mcp",
+        connType: "ssh",
+        connectionId: "c2",
       },
     ];
     sessions.activeTabId = "t1";
@@ -121,6 +138,7 @@ describe("persistSessionTabs", () => {
     };
     expect(raw.tabs).toHaveLength(1);
     expect(raw.tabs[0].name).toBe("root@10.0.0.1");
+    expect("sidePanelOpen" in raw.tabs[0]).toBe(false);
     expect(raw.activeIndex).toBe(0);
   });
 

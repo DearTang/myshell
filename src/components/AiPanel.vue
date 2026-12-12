@@ -5,74 +5,43 @@
      - 宽度拖拽 emit width-change，由壳层（ui.aiPanelWidth）持久化。 -->
 <script setup lang="ts">
 import { MyButton, MyIcon, MyIconButton, MyPopover, MyTextArea, isImeKeyEvent } from "myui";
-import { computed, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type { Terminal } from "@xterm/xterm";
-import type { UnlistenFn } from "@tauri-apps/api/event";
 import AiMarkdown from "./AiMarkdown.vue";
-import McpActivityPanel from "./McpActivityPanel.vue";
-import { ui } from "@/store/ui";
 import {
-  aiChat,
-  aiInspectHealthLocal,
-  aiInspectHealthSsh,
   getActiveAiSelection,
   listAiModels,
-  onAiDone,
-  onAiError,
-  onAiToken,
-  setActiveAiModel,
   type AiContext,
   type AiModel,
-  type ChatMessage,
   type ConnType,
   type SupplierModel,
 } from "@/api";
 import { getTerminal } from "@/store/sessions";
+import {
+  cancelSessionAi,
+  clearSessionAiModel,
+  getSessionAi,
+  runSessionAiInspection,
+  sendSessionAiChat,
+  setSessionAiModel,
+  toggleSessionSelExpand,
+} from "@/store/sessionAi";
 
 defineOptions({ name: "AiPanel" });
 
 interface Props {
-  /** Active tab context. connType drives the shell hint; sessionId + getTerminal
+  /** 当前普通会话的稳定标签 ID：对话历史、草稿、流式请求与模型覆盖全部按它隔离。 */
+  tabId: string;
+  /** Active pane context. connType drives the shell hint; sessionId + getTerminal
    * let the panel read terminal output/selection and paste commands. */
   activeConnType?: ConnType;
   activeConnectionName?: string;
-  /** 当前活动连接的稳定 id：对话历史按它分桶，跨连接不混在一起。 */
-  activeConnectionId?: string;
   activeSessionId?: string;
   width: number;
 }
 
 const props = defineProps<Props>();
 const emit = defineEmits<{ close: []; "width-change": [w: number] }>();
-
-/** MCP tab 的运行中计数（只算当前活动连接）。 */
-const runningMcpCount = computed(
-  () =>
-    props.activeConnectionId
-      ? ui.mcpActivityLog.filter(
-          (entry) => entry.status === "running" && entry.connectionId === props.activeConnectionId,
-        ).length
-      : 0,
-);
-
-interface Msg {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  /** Context snapshot attached at send time — shown above the user message
-   * as a muted snippet so the user sees what was sent to the AI. */
-  selection?: string;
-  error?: boolean;
-  streaming?: boolean;
-}
-
-function newId(): string {
-  try {
-    return crypto.randomUUID();
-  } catch {
-    return Math.random().toString(36).slice(2) + Date.now().toString(36);
-  }
-}
 
 function shellHintFor(connType?: ConnType): string {
   return connType === "local" ? "powershell" : "bash";
@@ -113,44 +82,77 @@ function capRecentOutput(s: string): string {
 // 实例与配置在 utils/markdown（html:false 保持防 XSS 语义，动态 chunk 按需加载）；
 // 单条消息由 AiMarkdown 子组件渲染，父面板流式 token 重渲染时不会重跑历史消息。
 
-// ── 多模型状态（选择器只展示已启用的供应商） ──
+// ── 多模型状态（全局默认 + 单会话覆盖） ──
 const aiModels = ref<AiModel[]>([]);
-const aiActiveId = ref<number | null>(null);
-// The specific model string chosen within the active supplier (null = the
-// supplier's primary). Mirrors ai_settings.active_model_string so the label
-// and dropdown highlight match what the backend actually uses.
-const aiActiveModelString = ref<string | null>(null);
+const modelsLoaded = ref(false);
+const globalActiveId = ref<number | null>(null);
+const globalActiveModelString = ref<string | null>(null);
 const modelPickerOpen = ref(false);
 
 function refreshAiModels(): void {
   listAiModels()
     .then((v) => {
       aiModels.value = v;
+      modelsLoaded.value = true;
     })
     .catch(() => {});
   getActiveAiSelection()
     .then((sel) => {
-      aiActiveId.value = sel.id ?? null;
-      aiActiveModelString.value = sel.modelString ?? null;
+      globalActiveId.value = sel.id ?? null;
+      globalActiveModelString.value = sel.modelString ?? null;
     })
     .catch(() => {});
 }
 refreshAiModels();
-// Re-fetch every time the picker opens — models added/removed in 设置 must
-// be selectable immediately, without restarting the app.
 watch(modelPickerOpen, (open) => {
   if (open) refreshAiModels();
 });
 
-const enabledModels = computed(() => aiModels.value.filter((m) => m.isEnabled && !m.isPreset));
-const activeModel = computed(
-  () => enabledModels.value.find((m) => m.id === aiActiveId.value) ?? enabledModels.value[0],
+/** 当前会话的独立 AI 状态（按 tabId 彻底隔离，卸载面板或切标签不中断后台生成）。 */
+const session = computed(() => getSessionAi(props.tabId));
+const messages = computed(() => session.value.messages);
+const input = computed({
+  get: () => session.value.input,
+  set: (v: string) => {
+    session.value.input = v;
+  },
+});
+const attachedSelection = computed({
+  get: () => session.value.attachedSelection,
+  set: (v: string | null) => {
+    session.value.attachedSelection = v;
+  },
+});
+const streaming = computed(() => session.value.streaming);
+const expandedSels = computed(() => session.value.expandedSels);
+
+const effectiveSupplierId = computed(() => session.value.supplierId ?? globalActiveId.value);
+const effectiveModelString = computed(() =>
+  session.value.supplierId !== null ? session.value.modelString : globalActiveModelString.value,
 );
-// Label the exact model in use: the chosen string when it belongs to the
-// active supplier, otherwise the supplier's primary modelId.
+
+const enabledModels = computed(() => aiModels.value.filter((m) => m.isEnabled && !m.isPreset));
+
+// 若该会话此前选择的供应商已被禁用或删除，自动清除失效覆盖并回落全局默认，
+// 保证界面显示的模型名称与实际发往后端的 supplierId 始终一致。
+watch(
+  () => [props.tabId, modelsLoaded.value, enabledModels.value] as const,
+  ([tabId, loaded, list]) => {
+    if (!loaded) return;
+    const sid = getSessionAi(tabId).supplierId;
+    if (sid !== null && !list.some((m) => m.id === sid)) {
+      clearSessionAiModel(tabId);
+    }
+  },
+  { immediate: true },
+);
+
+const activeModel = computed(
+  () => enabledModels.value.find((m) => m.id === effectiveSupplierId.value) ?? enabledModels.value[0],
+);
 const activeModelIdLabel = computed(() =>
-  activeModel.value && activeModel.value.id === aiActiveId.value
-    ? aiActiveModelString.value ?? activeModel.value.modelId
+  activeModel.value && activeModel.value.id === effectiveSupplierId.value
+    ? effectiveModelString.value ?? activeModel.value.modelId
     : activeModel.value?.modelId,
 );
 const pickerLabel = computed(() =>
@@ -159,38 +161,17 @@ const pickerLabel = computed(() =>
     : "选择模型",
 );
 
-/** 对话历史按连接隔离：同一副屏在 A 机/B 机之间切换时不混在一起，
- *  与 MCP 记录同一原则。键用稳定的 connectionId；无活动连接时用连接名兜底。 */
-const messagesByConn = reactive<Record<string, Msg[]>>({});
-const connKey = computed(
-  () => props.activeConnectionId || props.activeConnectionName || "__none__",
-);
-const EMPTY_MESSAGES: Msg[] = [];
-const messages = computed<Msg[]>(() => messagesByConn[connKey.value] ?? EMPTY_MESSAGES);
-// Vue 的 ref 读取是实时的：异步回调里读 messages.value 即最新会话历史
-// （对应旧版用 messagesRef 镜像规避 React setState 异步的写法）。
-const input = ref("");
-const streaming = ref(false);
-const attachedSelection = ref<string | null>(null);
 const scrollRef = ref<HTMLDivElement | null>(null);
-// 当前进行中的流式请求：reqId + 事件退订列表（非响应式，同旧版 useRef）。
-let activeReq: { reqId: string; unlistens: UnlistenFn[] } | null = null;
 
-function cancelSubscriptions(): void {
-  activeReq?.unlistens.forEach((u) => u());
-  activeReq = null;
-}
-
-// Cancel any in-flight subscription on unmount.
-onUnmounted(() => {
-  cancelSubscriptions();
-});
-
-// Auto-scroll to bottom as tokens arrive.
-watch(messages, () => {
-  const el = scrollRef.value;
-  if (el) el.scrollTop = el.scrollHeight;
-}, { flush: "post" });
+// 新消息到达、流式内容增长或切换回该会话时滚到底部。
+watch(
+  () => [props.tabId, messages.value.length, messages.value[messages.value.length - 1]?.content],
+  () => {
+    const el = scrollRef.value;
+    if (el) el.scrollTop = el.scrollHeight;
+  },
+  { flush: "post" },
+);
 
 const activeTerm = computed(() =>
   props.activeSessionId ? getTerminal(props.activeSessionId) : undefined,
@@ -239,140 +220,34 @@ function pasteToTerminal(text: string): void {
   activeTerm.value?.paste(text);
 }
 
-/** 把新消息追加到指定连接的桶（而不是"当前"桶——用户可能在等回复时切走）。 */
-function appendMessages(key: string, ...msgs: Msg[]): void {
-  messagesByConn[key] = [...(messagesByConn[key] ?? []), ...msgs];
-}
-
-function patchConnMessages(key: string, mapper: (m: Msg) => Msg): void {
-  messagesByConn[key] = (messagesByConn[key] ?? []).map(mapper);
-}
-
-/** 订阅某个 reqId 的 token/done/error 三事件，返回退订列表。 */
-async function subscribeStream(
-  reqId: string,
-  key: string,
-  finish: () => void,
-): Promise<UnlistenFn[]> {
-  return Promise.all([
-    onAiToken(reqId, (tok) => {
-      // 就地追加：不重建数组，避免每个 token 让整个消息列表换引用。
-      const msg = (messagesByConn[key] ?? []).find((m) => m.id === reqId);
-      if (msg) msg.content += tok;
-    }),
-    onAiDone(reqId, finish),
-    onAiError(reqId, (err) => {
-      const msg = (messagesByConn[key] ?? []).find((m) => m.id === reqId);
-      if (msg) {
-        msg.content = err;
-        msg.error = true;
-        msg.streaming = false;
-      }
-      finish();
-    }),
-  ]);
-}
-
 function cancelActive(): void {
-  cancelSubscriptions();
-  streaming.value = false;
-  for (const key of Object.keys(messagesByConn)) {
-    patchConnMessages(key, (m) => (m.streaming ? { ...m, streaming: false } : m));
-  }
+  cancelSessionAi(props.tabId);
 }
 
 function send(): void {
-  const text = input.value.trim();
-  if (!text || streaming.value) return;
-  const key = connKey.value;
-  const reqId = newId();
-  const sel = snapshotSelection();
-  const userMsg: Msg = { id: `${reqId}-u`, role: "user", content: text, selection: sel };
-  const aiMsg: Msg = { id: reqId, role: "assistant", content: "", streaming: true };
-  appendMessages(key, userMsg, aiMsg);
-  input.value = "";
-  attachedSelection.value = null;
-  streaming.value = true;
-
-  cancelSubscriptions();
-
-  const finish = (): void => {
-    streaming.value = false;
-    cancelSubscriptions();
-    patchConnMessages(key, (m) => (m.id === reqId ? { ...m, streaming: false } : m));
-  };
-
-  void subscribeStream(reqId, key, finish).then((subs) => {
-    activeReq = { reqId, unlistens: subs };
-
-    const context = collectContext();
-    // Build the FULL conversation history to send to the backend. Previously
-    // this only sent `[payload]` (the latest user turn), so the AI had zero
-    // memory of earlier turns — the reported "no context continuity" bug.
-    // We read the live messages (not a stale copy) and filter out
-    // failed/incomplete turns: an errored assistant reply or a still-streaming
-    // bubble carries no usable answer to build on. 与 React 版逐字一致：本轮
-    // user 消息已在上方追加进列表，因此历史末尾会再补一条相同输入（重复一次），
-    // 这是旧版既有线上行为，移植时不做"修复"。
-    const history: ChatMessage[] = (messagesByConn[key] ?? [])
-      .filter((m) => !m.error && !m.streaming && m.content.trim().length > 0)
-      .map((m) => ({ role: m.role, content: m.content }));
-    history.push({ role: "user", content: text });
-    aiChat(reqId, history, null, context).catch((e) => {
-      patchConnMessages(key, (m) =>
-        m.id === reqId ? { ...m, content: `请求失败: ${e}`, error: true, streaming: false } : m,
-      );
-      finish();
-    });
+  sendSessionAiChat(props.tabId, {
+    context: collectContext(),
+    selectionSnapshot: snapshotSelection(),
   });
 }
 
-// Health inspection: the backend runs a preset read-only script (SSH over
-// exec_once, local via the OS shell) and streams an AI health report over
-// the same ai_token/ai_done/ai_error events as a normal chat. SSH needs a
-// sessionId; local inspects the user's own machine. sftp/ftp tabs have no
-// shell, so the button only shows for ssh/local.
 function runInspection(): void {
-  if (streaming.value) return;
-  const key = connKey.value;
-  const reqId = newId();
-  const isSsh = props.activeConnType === "ssh" && !!props.activeSessionId;
-  const userMsg: Msg = {
-    id: `${reqId}-u`,
-    role: "user",
-    content: isSsh ? "正在采集服务器指标并生成健康报告…" : "正在采集本机指标并生成健康报告…",
-  };
-  const aiMsg: Msg = { id: reqId, role: "assistant", content: "", streaming: true };
-  appendMessages(key, userMsg, aiMsg);
-  attachedSelection.value = null;
-  streaming.value = true;
-
-  cancelSubscriptions();
-  const finish = (): void => {
-    streaming.value = false;
-    cancelSubscriptions();
-    patchConnMessages(key, (m) => (m.id === reqId ? { ...m, streaming: false } : m));
-  };
-  void subscribeStream(reqId, key, finish).then((subs) => {
-    activeReq = { reqId, unlistens: subs };
-
-    const kickoff = isSsh
-      ? aiInspectHealthSsh(props.activeSessionId!, reqId)
-      : aiInspectHealthLocal(reqId);
-    kickoff.catch((e) => {
-      patchConnMessages(key, (m) =>
-        m.id === reqId ? { ...m, content: `巡检失败: ${e}`, error: true, streaming: false } : m,
-      );
-      finish();
-    });
+  runSessionAiInspection(props.tabId, {
+    connType: props.activeConnType,
+    sessionId: props.activeSessionId,
   });
 }
 
-// 切换连接时丢弃旧连接的"附带选区"：那是上一台机器的终端文本，带进新的
-// 对话会把两台机器的上下文混在一起（与消息分桶同一原则）。
-watch(connKey, () => {
-  attachedSelection.value = null;
-});
+// 仅在「同一标签内切换分屏窗格」时丢弃旧窗格的附带选区；
+// 跨标签切换时各自保留自己会话桶里的 attachedSelection。
+watch(
+  () => [props.tabId, props.activeSessionId] as const,
+  ([nextTab, nextSid], [prevTab, prevSid]) => {
+    if (nextTab === prevTab && prevSid && nextSid && nextSid !== prevSid) {
+      attachedSelection.value = null;
+    }
+  },
+);
 
 function attachSelection(): void {
   const term = activeTerm.value;
@@ -391,6 +266,8 @@ function onKeyDown(e: KeyboardEvent): void {
   }
 }
 
+let stopResize: (() => void) | null = null;
+
 function onResizeStart(e: MouseEvent): void {
   e.preventDefault();
   const startX = e.clientX;
@@ -402,10 +279,16 @@ function onResizeStart(e: MouseEvent): void {
   const onUp = (): void => {
     document.removeEventListener("mousemove", onMove);
     document.removeEventListener("mouseup", onUp);
+    stopResize = null;
   };
+  stopResize = onUp;
   document.addEventListener("mousemove", onMove);
   document.addEventListener("mouseup", onUp);
 }
+
+onBeforeUnmount(() => {
+  stopResize?.();
+});
 
 function copy(text: string): void {
   navigator.clipboard?.writeText(text).catch(() => {});
@@ -429,71 +312,39 @@ function onMdActionClick(e: MouseEvent): void {
   else copy(text);
 }
 
-// 用户气泡附带的上下文快照：双击展开/收起（按 msg.id 记录，初始收起，同旧版局部 state）。
-const expandedSels = ref(new Set<string>());
+// 用户气泡附带的上下文快照：双击展开/收起（保存在当前会话状态桶中）。
 function toggleSelExpand(id: string): void {
-  const next = new Set(expandedSels.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
-  expandedSels.value = next;
+  toggleSessionSelExpand(props.tabId, id);
 }
 
-// ── 模型选择器（两步：供应商 → 模型） ──
+// ── 模型选择器（两步：供应商 → 模型；单会话覆盖，不改动全局默认） ──
 const selectedSupplierIdx = ref(0);
-// Clamp index when the list changes.
 const safeIdx = computed(() => Math.min(selectedSupplierIdx.value, Math.max(0, enabledModels.value.length - 1)));
 const pickerSupplier = computed(() => enabledModels.value[safeIdx.value]);
 const pickerModelList = computed(() =>
   pickerSupplier.value?.models?.length ? pickerSupplier.value.models : null,
 );
-// Highlight the exact chosen model; without a chosen string the
-// supplier's primary is the active one.
 function modelRowActive(sm: SupplierModel): boolean {
   const supplier = pickerSupplier.value;
   if (!supplier) return false;
-  return supplier.id === aiActiveId.value && sm.modelId === (aiActiveModelString.value || supplier.modelId);
+  return (
+    supplier.id === effectiveSupplierId.value &&
+    sm.modelId === (effectiveModelString.value || supplier.modelId)
+  );
 }
 
 function onSelectModel(supplierId: number, modelString: string): void {
-  setActiveAiModel(supplierId, modelString)
-    .then(() => {
-      aiActiveId.value = supplierId;
-      aiActiveModelString.value = modelString;
-    })
-    .catch(() => {});
+  setSessionAiModel(props.tabId, supplierId, modelString);
   modelPickerOpen.value = false;
 }
 </script>
 
 <template>
-  <div class="ai-panel" :style="{ width: `${width}px` }">
+  <div class="ai-panel" :style="{ width: `${width}px` }" role="complementary" aria-label="AI 助手">
     <div class="resize-handle" @mousedown="onResizeStart" />
 
-    <!-- 副屏 tab：AI 助手 / MCP 调用记录共用同一栏位；× 关闭整栏。
-         这一栏是 grid 的独立列（挤压工作区），不是覆盖浮层，不会遮挡终端输入。 -->
-    <div class="panel-tabs" role="tablist" aria-label="右侧副屏">
-      <button
-        type="button"
-        role="tab"
-        class="panel-tab"
-        :class="{ 'is-active': ui.rightPanelTab === 'ai' }"
-        :aria-selected="ui.rightPanelTab === 'ai'"
-        @click="ui.rightPanelTab = 'ai'"
-      >AI 助手</button>
-      <button
-        type="button"
-        role="tab"
-        class="panel-tab"
-        :class="{ 'is-active': ui.rightPanelTab === 'mcp' }"
-        :aria-selected="ui.rightPanelTab === 'mcp'"
-        @click="ui.rightPanelTab = 'mcp'"
-      >MCP 记录<span v-if="runningMcpCount" class="tab-count">{{ runningMcpCount }}</span></button>
-      <MyIconButton
-        title="关闭右侧副屏" class="panel-close" label="关闭右侧副屏" size="14" name="Close" @click="emit('close')" />
-    </div>
-
-    <!-- Header -->
-    <header v-if="ui.rightPanelTab === 'ai'" class="panel-header">
+    <!-- Header（纯 AI 助手副屏：只属于当前普通会话，与 MCP 记录完全隔离） -->
+    <header class="panel-header">
       <div class="header-titles">
         <span class="panel-title">
           <MyIcon class="title-icon" :size="14" name="MagicStick" />
@@ -501,22 +352,31 @@ function onSelectModel(supplierId: number, modelString: string): void {
         </span>
         <span class="ctx-label" :title="ctxLabel">上下文：{{ ctxLabel }}</span>
       </div>
-      <MyButton
-        v-if="activeConnType === 'ssh' || activeConnType === 'local'"
-        class="inspect-btn"
-        variant="secondary"
-        size="small"
-        :disabled="streaming"
-        title="采集服务器/本机指标，让 AI 出健康报告"
-        @click="runInspection"
-      >
-        <MyIcon :size="12" name="Search" />
-        巡检
-      </MyButton>
+      <div class="header-actions">
+        <MyButton
+          v-if="activeConnType === 'ssh' || activeConnType === 'local'"
+          class="inspect-btn"
+          variant="secondary"
+          size="small"
+          :disabled="streaming"
+          title="采集服务器/本机指标，让 AI 出健康报告"
+          @click="runInspection"
+        >
+          <MyIcon :size="12" name="Search" />
+          巡检
+        </MyButton>
+        <MyIconButton
+          title="关闭 AI 助手"
+          class="close-btn"
+          label="关闭 AI 助手"
+          size="14"
+          name="Close"
+          @click="emit('close')"
+        />
+      </div>
     </header>
 
     <!-- Messages -->
-    <template v-if="ui.rightPanelTab === 'ai'">
     <div ref="scrollRef" class="messages" @click="onMdActionClick">
       <div v-if="messages.length === 0" class="empty-hint">
         向 AI 描述你想做的事，比如：<br />· “生成一个查找最大文件的命令”<br />· “解释 awk -F: {print $1} /etc/passwd”<br />· 选中终端里的报错，点下方“附带选区”让 AI 排查
@@ -531,10 +391,10 @@ function onSelectModel(supplierId: number, modelString: string): void {
           <div
             v-if="m.role === 'user' && m.selection"
             class="sel-snap"
-            :class="{ expanded: expandedSels.has(m.id) }"
-            :title="expandedSels.has(m.id) ? '双击收起为单行' : '双击展开完整内容'"
+            :class="{ expanded: !!expandedSels[m.id] }"
+            :title="expandedSels[m.id] ? '双击收起为单行' : '双击展开完整内容'"
             @dblclick="toggleSelExpand(m.id)"
-          >{{ expandedSels.has(m.id) ? m.selection : m.selection.replace(/\s+/g, " ").trim() }}</div>
+          >{{ expandedSels[m.id] ? m.selection : m.selection.replace(/\s+/g, " ").trim() }}</div>
           <div v-if="m.role === 'user'" class="bubble-text">{{ m.content }}</div>
           <span v-else-if="m.content === '' && m.streaming" class="thinking">思考中…</span>
           <!-- markdown-it html:false：模型输出的原始 HTML 一律转义，防 XSS（保留旧版安全语义） -->
@@ -637,7 +497,7 @@ Enter 发送 ● Shift+Enter 换行"
                   :key="m.id"
                   type="button"
                   class="supplier-row"
-                  :class="{ chosen: idx === safeIdx, active: m.id === aiActiveId }"
+                  :class="{ chosen: idx === safeIdx, active: m.id === effectiveSupplierId }"
                   :aria-pressed="idx === safeIdx"
                   @click="selectedSupplierIdx = idx"
                 >
@@ -671,17 +531,6 @@ Enter 发送 ● Shift+Enter 换行"
         </MyPopover>
       </div>
     </div>
-    </template>
-
-    <!-- MCP 调用记录（同一副屏的另一个 tab）：embedded 模式去掉它自带的
-         header，标题与关闭统一由上方 tab 条承担。 -->
-    <McpActivityPanel
-      v-else
-      embedded
-      :connection-id="activeConnectionId"
-      :connection-name="activeConnectionName"
-      @hide="emit('close')"
-    />
   </div>
 </template>
 
@@ -720,68 +569,21 @@ Enter 发送 ● Shift+Enter 换行"
   z-index: 5;
 }
 
-/* ── 副屏 tab 条 ── */
-.panel-tabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 6px 8px 0;
-  border-bottom: 1px solid var(--border-default);
-  flex-shrink: 0;
-}
-
-.panel-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 10px;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  border-bottom: 2px solid transparent;
-}
-
-.panel-tab:hover {
-  color: var(--text-primary);
-  background: var(--surface-translucent-hover);
-}
-
-.panel-tab.is-active {
-  color: var(--text-primary);
-  border-bottom-color: var(--accent-primary);
-}
-
-.tab-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: var(--radius-full);
-  background: var(--accent-primary);
-  color: var(--text-inverse);
-  font-size: var(--fs-2xs);
-  line-height: 1;
-}
-
-.panel-close {
-  margin-left: auto;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: var(--radius-sm);
-}
-
 /* ── Header ── */
 .panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
 }
 

@@ -19,8 +19,10 @@ export interface McpActivityEntry {
   channel: string;
   /** timed_out / cancelled / unknown 来自任务终态，比笼统的 failed 更好分支。 */
   status: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "unknown";
-  /** MCP 服务器进程 id：不同 AI 会话各自独立，每行用徽标标注；0 = 旧版未上报。 */
+  /** MCP 服务器进程 id：不同 AI 会话各自独立，0 = 旧版未上报。 */
   clientPid: number;
+  /** MCP 服务器实例唯一 id：同一连接下多 MCP 进程精确隔离的主键。 */
+  clientInstanceId?: string;
   /** 输入摘要（命令解 base64 并脱敏后的预览）。 */
   detail?: string;
   /** 结果摘要（stdout 开头或错误文本）。 */
@@ -109,6 +111,35 @@ export function formatActivityClock(ts?: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/** 判定一条 MCP 调用记录是否归属于指定 MCP 专属会话（连接 + 实例精确隔离）。 */
+export function matchesMcpSession(
+  entry: Pick<McpActivityEntry, "connectionId" | "connectionName" | "clientPid" | "clientInstanceId">,
+  target: {
+    connectionId?: string;
+    connectionName?: string;
+    clientInstanceId?: string;
+    clientPid?: number;
+  },
+): boolean {
+  const connMatch = target.connectionId
+    ? entry.connectionId === target.connectionId
+    : !!target.connectionName && entry.connectionName === target.connectionName;
+  if (!connMatch) return false;
+
+  if (target.clientInstanceId) {
+    if (entry.clientInstanceId) return entry.clientInstanceId === target.clientInstanceId;
+    if (target.clientPid && target.clientPid > 0 && entry.clientPid > 0) {
+      return entry.clientPid === target.clientPid;
+    }
+    return false;
+  }
+  if (target.clientPid && target.clientPid > 0) {
+    return entry.clientPid === target.clientPid;
+  }
+  // 旧版无实例/无 PID 的孤儿 MCP 标签：回退展示该连接的全部旧版/无主记录。
+  return true;
+}
+
 /** 归属解析用到的连接字段（结构化参数，纯逻辑层不依赖 store）。 */
 export type ActivityConnection = Pick<
   ConnectionConfig,
@@ -132,11 +163,11 @@ const SFTP_FIRST_TOOLS = new Set([
  * 否则按 IP 或分组路径调用的记录归不到任何连接，在所有连接的记录面板里都看不到。
  * 恰好一条才归属；有歧义时不猜。
  */
-export function resolveActivityConnection(
-  connections: readonly ActivityConnection[],
+export function resolveActivityConnection<T extends ActivityConnection>(
+  connections: readonly T[],
   query: string,
   tool = "",
-): ActivityConnection | undefined {
+): T | undefined {
   const q = query.trim();
   if (!q) return undefined;
   const pathOf = (c: ActivityConnection): string =>

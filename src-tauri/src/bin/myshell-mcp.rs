@@ -5938,6 +5938,8 @@ fn send_gui_task_progress(connection_id: &str, label: Option<&str>) {
             "connection_id": connection_id,
             // null = clear the badge; a short phase string otherwise.
             "label": label,
+            "client_pid": std::process::id(),
+            "client_instance_id": &*CLIENT_INSTANCE_ID,
         }),
     );
     if writeln!(stream, "{}", cmd).is_ok() {

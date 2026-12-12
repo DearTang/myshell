@@ -87,6 +87,10 @@ pub struct AiChatParams {
     pub messages: Vec<ChatMessage>,
     pub system: Option<String>,
     pub context: Option<AiContext>,
+    /// 单会话级供应商覆盖；None 时沿用数据库里的全局当前供应商。
+    pub supplier_id: Option<i64>,
+    /// 单会话级模型名覆盖；None 或空串时使用对应供应商的默认模型。
+    pub model_string: Option<String>,
 }
 
 struct LoadedSettings {
@@ -487,6 +491,7 @@ fn load_settings_for_supplier(
     state: &AppState,
     supplier_id: i64,
     override_key: Option<&str>,
+    require_enabled: bool,
 ) -> Result<LoadedSettings, String> {
     // DEK first, released immediately. Taking it AFTER the db lock (as this
     // used to) while `load_settings` did the reverse was a lock-order
@@ -498,9 +503,9 @@ fn load_settings_for_supplier(
 
     let db = state.db.lock().map_err(|e| e.to_string())?;
 
-    let (provider_id, primary_model, base_url, api_key_enc, proxy_url, temperature) = db
+    let (provider_id, primary_model, base_url, api_key_enc, proxy_url, temperature, is_enabled) = db
         .query_row(
-            "SELECT provider, model_id, base_url, api_key_enc, proxy_url, temperature \
+            "SELECT provider, model_id, base_url, api_key_enc, proxy_url, temperature, is_enabled \
              FROM ai_models WHERE id = ?1",
             [supplier_id],
             |r| {
@@ -511,10 +516,15 @@ fn load_settings_for_supplier(
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, f64>(5)?,
+                    r.get::<_, i32>(6)? != 0,
                 ))
             },
         )
         .map_err(|e| format!("供应商不存在: {e}"))?;
+
+    if require_enabled && !is_enabled {
+        return Err("当前会话所选 AI 供应商已禁用，请重新选择模型".to_string());
+    }
 
     let provider = Provider::parse(&provider_id)?;
 
@@ -691,12 +701,27 @@ pub async fn chat_stream(
     Ok(())
 }
 
+fn resolve_chat_settings(
+    state: &AppState,
+    supplier_id: Option<i64>,
+    model_string: Option<&str>,
+) -> Result<LoadedSettings, String> {
+    let mut s = match supplier_id {
+        Some(sid) => load_settings_for_supplier(state, sid, None, true)?,
+        None => load_settings(state)?,
+    };
+    if let Some(m) = model_string.map(str::trim).filter(|m| !m.is_empty()) {
+        s.model = m.to_string();
+    }
+    Ok(s)
+}
+
 async fn run_chat_stream(
     state: &AppState,
     sink: &dyn EventSink,
     params: AiChatParams,
 ) -> Result<(), String> {
-    let s = load_settings(state)?;
+    let s = resolve_chat_settings(state, params.supplier_id, params.model_string.as_deref())?;
     let system = build_system(params.system, &params.context);
 
     let body = s
@@ -827,7 +852,7 @@ pub async fn test_settings(state: &AppState, overrides: AiTestOverrides) -> Resu
     // Then overlay non-empty overrides — including an explicit API key, which
     // lets the user test a key before saving it to the vault.
     let mut s = if let Some(sid) = overrides.supplier_id {
-        load_settings_for_supplier(state, sid, overrides.api_key.as_deref())?
+        load_settings_for_supplier(state, sid, overrides.api_key.as_deref(), false)?
     } else if overrides
         .api_key
         .as_deref()
@@ -1012,6 +1037,8 @@ pub async fn inspect_health_ssh(
     sink: &dyn EventSink,
     session_id: &str,
     request_id: &str,
+    supplier_id: Option<i64>,
+    model_string: Option<String>,
 ) -> Result<(), String> {
     let raw = match tokio::time::timeout(
         std::time::Duration::from_secs(20),
@@ -1063,6 +1090,8 @@ pub async fn inspect_health_ssh(
             messages,
             system: Some(INSPECT_SYSTEM.to_string()),
             context: None,
+            supplier_id,
+            model_string,
         },
     )
     .await
@@ -1075,6 +1104,8 @@ pub async fn inspect_health_local(
     state: &AppState,
     sink: &dyn EventSink,
     request_id: &str,
+    supplier_id: Option<i64>,
+    model_string: Option<String>,
 ) -> Result<(), String> {
     // Match inspect_health_ssh's 20s cap. Without it, a hung PowerShell
     // (WMI/CIM provider stuck) blocks spawn_blocking forever and the UI
@@ -1110,6 +1141,8 @@ pub async fn inspect_health_local(
             messages,
             system: Some(INSPECT_SYSTEM.to_string()),
             context: None,
+            supplier_id,
+            model_string,
         },
     )
     .await
@@ -1751,7 +1784,7 @@ pub async fn fetch_models_for_supplier(
     supplier_id: i64,
     override_key: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let s = load_settings_for_supplier(state, supplier_id, override_key.as_deref())?;
+    let s = load_settings_for_supplier(state, supplier_id, override_key.as_deref(), false)?;
     fetch_provider_models(
         s.provider.id_str(),
         &s.base_url.unwrap_or_default(),
@@ -1858,5 +1891,54 @@ mod endpoint_tests {
         assert_eq!(o.base_url.as_deref(), Some("https://api.minimaxi.com/v1"));
         assert_eq!(o.proxy_url.as_deref(), Some("http://172.19.109.247:3128"));
         assert!(!o.allow_vault_key_to_new_host);
+    }
+
+    /// 单会话指定模型覆盖：启用供应商允许覆写 model_string；已禁用供应商必须被拒绝，
+    /// 避免前端回落显示默认模型而后端悄悄仍向已禁用供应商发请求。
+    #[test]
+    fn resolve_chat_settings_rejects_disabled_supplier_and_applies_model_override() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE ai_models (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                base_url TEXT,
+                api_key_enc TEXT,
+                proxy_url TEXT,
+                temperature REAL NOT NULL DEFAULT 0.7,
+                is_enabled INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO ai_models (id, provider, model_id, is_enabled) VALUES (1, 'ollama', 'llama3.1', 1);
+            INSERT INTO ai_models (id, provider, model_id, is_enabled) VALUES (2, 'ollama', 'qwen2.5', 0);",
+        )
+        .expect("seed ai_models");
+
+        let state = AppState {
+            db: Arc::new(Mutex::new(conn)),
+            ssh_sessions: Arc::new(Mutex::new(HashMap::new())),
+            ftp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            local_sessions: Arc::new(Mutex::new(HashMap::new())),
+            zmodem_files: Arc::new(Mutex::new(HashMap::new())),
+            dek: Arc::new(Mutex::new(Some(Zeroizing::new([3u8; 32])))),
+            transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
+            port_forwards: Arc::new(crate::forward::ForwardManager::new()),
+            upload_caps: Arc::new(Mutex::new(HashMap::new())),
+            telnet_sessions: Arc::new(Mutex::new(HashMap::new())),
+            serial_sessions: Arc::new(Mutex::new(HashMap::new())),
+            audit: None,
+        };
+
+        let enabled = resolve_chat_settings(&state, Some(1), Some("  deepseek-r1  "))
+            .expect("enabled supplier with override model must resolve");
+        assert_eq!(enabled.model, "deepseek-r1");
+
+        let err = resolve_chat_settings(&state, Some(2), None)
+            .err()
+            .expect("disabled supplier must be rejected for chat");
+        assert!(err.contains("已禁用"), "unexpected error: {err}");
     }
 }

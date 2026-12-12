@@ -3594,6 +3594,8 @@ async fn ai_chat(
     messages: Vec<ai::ChatMessage>,
     system: Option<String>,
     context: Option<ai::AiContext>,
+    supplier_id: Option<i64>,
+    model_string: Option<String>,
 ) -> Result<(), String> {
     let sink = WindowSink(window);
     ai::chat_stream(
@@ -3604,6 +3606,8 @@ async fn ai_chat(
             messages,
             system,
             context,
+            supplier_id,
+            model_string,
         },
     )
     .await
@@ -3618,9 +3622,19 @@ async fn ai_inspect_health_ssh(
     window: tauri::WebviewWindow,
     session_id: String,
     request_id: String,
+    supplier_id: Option<i64>,
+    model_string: Option<String>,
 ) -> Result<(), String> {
     let sink = WindowSink(window);
-    ai::inspect_health_ssh(&state, &sink, &session_id, &request_id).await
+    ai::inspect_health_ssh(
+        &state,
+        &sink,
+        &session_id,
+        &request_id,
+        supplier_id,
+        model_string,
+    )
+    .await
 }
 
 /// Run the read-only diagnostic script on the local machine, then stream an
@@ -3630,9 +3644,11 @@ async fn ai_inspect_health_local(
     state: State<'_, AppState>,
     window: tauri::WebviewWindow,
     request_id: String,
+    supplier_id: Option<i64>,
+    model_string: Option<String>,
 ) -> Result<(), String> {
     let sink = WindowSink(window);
-    ai::inspect_health_local(&state, &sink, &request_id).await
+    ai::inspect_health_local(&state, &sink, &request_id, supplier_id, model_string).await
 }
 
 /// Read the AI provider config. The API key is NOT returned — only `has_key`.
@@ -7878,6 +7894,8 @@ fn handle_ipc_connection(
                                     // null = clear the badge; a short phase
                                     // string otherwise.
                                     "label": cmd["label"].clone(),
+                                    "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
+                                    "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
                                 });
                                 match ipc_handle.emit("mcp-gui-command", payload) {
                                     Ok(_) => {

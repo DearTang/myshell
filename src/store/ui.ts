@@ -15,8 +15,8 @@ interface UiState {
    *  （壳层第一列归零 + display:none），入口只有顶栏最左一枚 ☰。 */
   sidebarCollapsed: boolean;
   sidebarWidth: number;
-  /** AI 面板 */
-  showAiPanel: boolean;
+  /** 右侧副屏宽度（普通会话 AI 助手与 MCP 会话记录栏共用的布局偏好；
+   *  面板开合状态已下沉到每个会话标签的 tab.sidePanelOpen）。 */
   aiPanelWidth: number;
   /** 多窗口模式 */
   multiWindowMode: boolean;
@@ -44,12 +44,10 @@ interface UiState {
   } | null;
   /** 会话授权按 MCP 客户端实例与连接 ID 隔离，空闲 30 分钟失效。 */
   mcpSessionAllowedScopes: Record<string, number>;
-  /** MCP 调用时是否自动展开右侧记录栏（设置 → MCP 支持）。关闭后不再
-   *  自动展开；记录仍留在前端内存里，重新开启时可见。 */
+  /** MCP 调用时是否自动展开被调用的 MCP 专属会话自己的右侧记录栏（设置 → MCP 支持）。
+   *  关闭后不再自动展开；且绝不打扰用户当前正在看的其他会话。 */
   showMcpActivity: boolean;
-  /** 右侧副屏当前 tab：AI 助手 / MCP 调用记录（运行期状态）。 */
-  rightPanelTab: "ai" | "mcp";
-  /** MCP 最近一次活动，仅作状态提示（标签角标）。 */
+  /** MCP 最近一次活动（SFTP 面板据此在 MCP 文件操作成功后自动刷新目录）。 */
   mcpActivity: {
     operationId: string;
     connectionId: string;
@@ -115,7 +113,6 @@ const persisted = readPersisted();
 const PERSISTED_KEYS = [
   "themeChoice",
   "sidebarCollapsed",
-  "showAiPanel",
   "showMcpActivity",
 ] as const;
 
@@ -142,7 +139,6 @@ export const ui = reactive<UiState>({
   isDark: true,
   sidebarCollapsed: false,
   sidebarWidth: 240,
-  showAiPanel: false,
   aiPanelWidth: 380,
   multiWindowMode: false,
   multiWindowIds: [],
@@ -159,7 +155,6 @@ export const ui = reactive<UiState>({
   mwOverflowPrompt: null,
   mcpConfirm: null,
   showMcpActivity: true,
-  rightPanelTab: "ai",
   mcpSessionAllowedScopes: {},
   mcpActivity: null,
   mcpActivityLog: [],
@@ -208,7 +203,6 @@ export function persistUi(): void {
   const snapshot = {
     themeChoice: ui.themeChoice,
     sidebarCollapsed: ui.sidebarCollapsed,
-    showAiPanel: ui.showAiPanel,
     showMcpActivity: ui.showMcpActivity,
   };
   localStorage.setItem(PERSIST_KEY, JSON.stringify(snapshot));

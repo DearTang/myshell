@@ -31,18 +31,24 @@ import {
   getTerminal,
   setActiveTab,
   closeTab,
+  isMcpTab,
+  mcpTaskBadgeKey,
+  openMcpSessionTab,
+  setTabSidePanel,
+  upgradeMcpTabToTerminal,
 } from "../store/sessions";
 import { showMcpConfirm, setMcpSessionAllowed, mcpSessionAllowed, ui } from "../store/ui";
 import { captureTerminalToDataUrl } from "../utils/screenshot";
 import { stripFromAnsiPosition } from "../utils/ansi";
 import { execHardTimeoutOutcome, execWatchdogOutcome } from "./mcpExecTimeout";
 import {
+  matchesMcpSession,
   resolveActivityConnection,
   upsertMcpActivity,
   type McpActivityEntry,
 } from "./mcpActivity";
 import { findMarkerResult, promptReturned, visibleTerminalText } from "./terminalMarker";
-import type { Tab } from "../api";
+import type { ConnectionConfig, Tab } from "../api";
 
 interface McpGuiCommand {
   action: string;
@@ -306,17 +312,75 @@ interface McpClientState {
 }
 
 const mcpClients = new Map<string, McpClientState>();
-/** 本次运行是否已经为当前 MCP 实例自动展开过记录栏（用户关闭后不再弹）。 */
-let mcpRailAutoOpened = false;
 /** 2.5 个心跳周期没新心跳 = 进程已死。 */
 const MCP_CLIENT_STALE_MS = 75_000;
 /** 进程存活但长时间无任何工具调用：关掉它打开的标签，释放 SSH 会话。 */
 const MCP_CLIENT_IDLE_CLOSE_MS = 15 * 60_000;
 
-/** 该标签是否仍被 MCP 工作占用（运行中的调用 / 未过期的执行锁）。 */
+/** 按 (connectionId, owner) 查找当前已存活的归属本 MCP 实例的专属标签（含轻量 mcp 与 terminal）。 */
+function findExistingMcpTab(
+  connectionId: string,
+  owner: { pid: number; instanceId: string },
+): Tab | undefined {
+  const processKey = `${connectionId}:${owner.pid}`;
+  const registeredId = mcpProcessTabs.get(processKey);
+  const byRegistry = registeredId
+    ? sessions.tabs.find(
+        (t) =>
+          t.id === registeredId &&
+          t.connectionId === connectionId &&
+          (t.type === "terminal" || t.type === "mcp"),
+      )
+    : undefined;
+  if (byRegistry) return byRegistry;
+
+  return sessions.tabs.find((t) => {
+    if (t.connectionId !== connectionId || !isMcpTab(t)) return false;
+    if (t.type !== "terminal" && t.type !== "mcp") return false;
+    if (owner.instanceId && t.mcpOwner?.instanceId) {
+      return t.mcpOwner.instanceId === owner.instanceId;
+    }
+    if (owner.pid > 0 && t.mcpOwner?.pid) {
+      return t.mcpOwner.pid === owner.pid;
+    }
+    return !owner.instanceId && owner.pid === 0 && !t.mcpOwner;
+  });
+}
+
+/** 查找或创建归属指定 MCP 实例的专属会话标签（不抢占用户当前活动标签）。
+ *  若设置了「调用时展开记录栏」且用户尚未手动切换过该会话侧栏，仅把该标签
+ *  自身的 sidePanelOpen 置为 true，绝不影响其他会话。 */
+function findOrCreateMcpTab(
+  config: ConnectionConfig,
+  owner: { pid: number; instanceId: string },
+): Tab {
+  const processKey = `${config.id}:${owner.pid}`;
+  let tab = findExistingMcpTab(config.id, owner);
+
+  if (!tab) {
+    tab = openMcpSessionTab(config, owner, { openPanel: ui.showMcpActivity });
+  } else {
+    if (owner.pid > 0 && owner.instanceId && !tab.mcpOwner) {
+      markMcpTab(tab.id, owner);
+    }
+    if (!tab.sidePanelUserToggled && ui.showMcpActivity && !tab.sidePanelOpen) {
+      setTabSidePanel(tab.id, true, false);
+    }
+  }
+  mcpProcessTabs.set(processKey, tab.id);
+  return tab;
+}
+
+/** 该标签是否仍被 MCP 工作占用（按实例精确判定运行中的调用与执行锁）。 */
 function tabBusy(tab: Tab): boolean {
   const running = ui.mcpActivityLog.some(
-    (entry) => entry.status === "running" && entry.connectionId === tab.connectionId,
+    (entry) =>
+      entry.status === "running" &&
+      matchesMcpSession(entry, {
+        connectionId: tab.connectionId,
+        clientInstanceId: tab.mcpOwner?.instanceId,
+        clientPid: tab.mcpOwner?.pid,
+      }),
   );
   if (running) return true;
   const pid = tab.mcpOwner?.pid ?? 0;
@@ -338,11 +402,20 @@ function closeMcpOwnedTabs(instanceId: string, force: boolean): void {
   }
 }
 
-/** 忘记一个 MCP 实例：存活表 + 它持有的会话授权（进程已死，授权无意义）。 */
+/** 忘记一个 MCP 实例：存活表 + 会话授权 + 该实例残留的后台任务角标。 */
 function forgetMcpClient(instanceId: string): void {
+  const state = mcpClients.get(instanceId);
   mcpClients.delete(instanceId);
   for (const key of Object.keys(ui.mcpSessionAllowedScopes)) {
     if (key.startsWith(`${instanceId}:`)) delete ui.mcpSessionAllowedScopes[key];
+  }
+  for (const key of Object.keys(sessions.taskBadges)) {
+    if (
+      key.endsWith(`:inst:${instanceId}`) ||
+      (state?.pid && key.endsWith(`:pid:${state.pid}`))
+    ) {
+      delete sessions.taskBadges[key];
+    }
   }
   syncAlivePids();
 }
@@ -373,6 +446,37 @@ function sanitizeTerminalText(text: string): string {
  * 绝不写入用户手工标签；没有专属标签时不新开（右栏仍有完整记录）。
  * gui 通道跳过 —— 终端里已有真实回显。
  */
+/** 挑选接收某 MCP 实例后台调用终端回显的目标终端标签（纯函数，便于单测）。
+ *  严格按 MCP 实例隔离：绝不接管或篡改已归属其他 MCP 实例的终端标签；
+ *  仅当存在唯一无 owner 的历史孤儿 `· AI` 终端标签时允许回退复用。 */
+export function selectMcpTerminalTab(
+  tabs: readonly Tab[],
+  connectionId: string,
+  clientPid: number,
+  instanceId: string,
+): Tab | undefined {
+  const candidates = tabs.filter(
+    (t) =>
+      t.type === "terminal" &&
+      t.connectionId === connectionId &&
+      t.status === "connected" &&
+      !!t.sessionId &&
+      isMcpTab(t),
+  );
+  if (instanceId) {
+    const byInstance = candidates.find((t) => t.mcpOwner?.instanceId === instanceId);
+    if (byInstance) return byInstance;
+  }
+  if (clientPid > 0) {
+    const byPid = candidates.find(
+      (t) => !t.mcpOwner?.instanceId && t.mcpOwner?.pid === clientPid,
+    );
+    if (byPid) return byPid;
+  }
+  const orphans = candidates.filter((t) => !t.mcpOwner);
+  return orphans.length === 1 ? orphans[0] : undefined;
+}
+
 function writeMcpTerminalRecord(
   entry: McpActivityEntry,
   connectionId: string,
@@ -381,24 +485,11 @@ function writeMcpTerminalRecord(
   if (entry.channel === "gui" || entry.clientPid <= 0) return;
   // 该标签正被 gui 通道命令占用时不插写，避免与真实输出交错。
   if (mcpExecLocks.has(`${connectionId}:${entry.clientPid}`)) return;
-  // 本连接上的 MCP 标签（名字带 `· AI` 且 owner 不再是别的活跃进程时可用）。
-  const candidates = sessions.tabs.filter(
-    (t) =>
-      t.type === "terminal" &&
-      t.connectionId === connectionId &&
-      t.status === "connected" &&
-      !!t.sessionId &&
-      (t.mcpOwner?.pid !== undefined || t.name.endsWith(" · AI")),
-  );
-  // 精确归属优先；只有一个候选时允许接管 —— MCP 进程重启换了 pid 后，
-  // 旧标签会变成孤儿（GUI 重启过就没有 presence 表可回收），此时同连接
-  // 唯一的 AI 标签就是用户期望看到输出的那个会话窗口。
-  let tab = candidates.find((t) => t.mcpOwner?.pid === entry.clientPid);
-  if (!tab && candidates.length === 1) {
-    tab = candidates[0];
+  const tab = selectMcpTerminalTab(sessions.tabs, connectionId, entry.clientPid, instanceId);
+  if (!tab?.sessionId) return;
+  if (!tab.mcpOwner && instanceId) {
     tab.mcpOwner = { pid: entry.clientPid, instanceId };
   }
-  if (!tab?.sessionId) return;
   const term = getTerminal(tab.sessionId);
   if (!term) return;
   // 命令可能多行（脚本）：首行带提示符，其余原样缩进。
@@ -426,14 +517,27 @@ function writeMcpTerminalRecord(
  * 只有确认路径调用 —— 普通 MCP 执行（exec / ssh_run / 截图 / 后台任务更新）
  * 一律不聚焦、不切标签。一个用户看不见的确认框会把 AI 卡到超时并按拒绝处理。
  */
-function revealForConfirmation(connectionId?: string, connectionName?: string): void {
+function revealForConfirmation(
+  connectionId?: string,
+  connectionName?: string,
+  clientInstanceId?: string,
+  clientPid?: number,
+): void {
   void focusMainWindow().catch(() => {});
   const id =
     connectionId ||
     connectionsStore.connections.find((c) => c.name === connectionName)?.id;
-  const tab = id
-    ? sessions.tabs.find((t) => t.connectionId === id && t.type === "terminal")
-    : undefined;
+  if (!id) return;
+  const mcpTab = sessions.tabs.find(
+    (t) =>
+      t.connectionId === id &&
+      isMcpTab(t) &&
+      ((clientInstanceId && t.mcpOwner?.instanceId === clientInstanceId) ||
+        (clientPid && clientPid > 0 && t.mcpOwner?.pid === clientPid)),
+  );
+  const tab =
+    mcpTab ??
+    sessions.tabs.find((t) => t.connectionId === id && (isMcpTab(t) || t.type === "terminal"));
   if (tab) sessions.activeTabId = tab.id;
 }
 
@@ -459,8 +563,13 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       // resolver until the user clicks, and the decision goes back over IPC.
       // dialog 的 command 字段渲染全文并做危险片段高亮；detail 一并传入，
       // 用户能看到完整对象与目标路径。
-      // 不可逆文件操作的确认必须可见：聚焦窗口并切到对应连接。
-      revealForConfirmation(connection_id, connection_name);
+      // 不可逆文件操作的确认必须可见：聚焦窗口并切到对应 MCP 会话标签。
+      revealForConfirmation(
+        connection_id,
+        connection_name,
+        event.payload.client_instance_id,
+        event.payload.client_pid,
+      );
       void showMcpConfirm(
         `${operation}\n\n${detail}`,
         connection_name || "MyShell",
@@ -507,8 +616,6 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         lastActivityAt: prev?.lastActivityAt ?? Date.now(),
       });
       syncAlivePids();
-      // 新的 MCP 客户端实例 = 新会话：允许再自动展开一次记录栏。
-      if (!prev) mcpRailAutoOpened = false;
       return;
     }
     if (action === "mcp_client_exit") {
@@ -521,16 +628,23 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     }
 
     if (action === "mcp_activity") {
-      const connection = event.payload.connection || connection_id || "";
+      const connection = (event.payload.connection || connection_id || "").trim();
+      const instanceId = event.payload.client_instance_id || "";
+      const client = instanceId ? mcpClients.get(instanceId) : undefined;
+      if (client) client.lastActivityAt = Date.now();
+      // 不绑定具体服务器的元工具（list_connections / mcp_health / vault_status /
+      // ssh_status 等）不属于任何会话，直接忽略：不建空白标签，也不写入任何会话。
+      if (!connection) return;
+
       const tool = event.payload.tool || "MCP";
       const status = event.payload.status || "running";
       const channel = event.payload.channel || "headless";
       const operationId = event.payload.operation_id || `${tool}-${Date.now()}`;
       // MCP 上报的是调用方传入的原文（连接名 / 分组路径 / IP）：按工具实际执行时
-      // 的同一套规则解析，记录才会落到对应连接的面板下。
+      // 的同一套规则解析，记录才会落到对应 MCP 会话下。
       const config = resolveActivityConnection(connectionsStore.connections, connection, tool);
       const connectionId = config?.id || connection;
-      const connectionName = config?.name || connection || "—";
+      const connectionName = config?.name || connection;
       ui.mcpActivity = {
         operationId,
         connectionId,
@@ -549,6 +663,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         channel,
         status,
         clientPid: event.payload.client_pid ?? 0,
+        clientInstanceId: instanceId || undefined,
         detail: event.payload.detail,
         result: event.payload.result,
         stdout: event.payload.stdout,
@@ -563,21 +678,13 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         updatedAt: Date.now(),
       };
       ui.mcpActivityLog = upsertMcpActivity(ui.mcpActivityLog, entry);
-      // 心跳空闲计时的活动来源：任何工具调用都算「这个实例还在干活」。
-      const instanceId = event.payload.client_instance_id || "";
-      const client = instanceId ? mcpClients.get(instanceId) : undefined;
-      if (client) client.lastActivityAt = Date.now();
-      // 后台通道的调用回显到该实例自己的 AI 终端标签（终端风格：$ 命令 + 输出）；
-      // 用户手工标签永不写入，没有 AI 标签时右栏仍然可见。
-      if (status !== "running" && config) {
-        writeMcpTerminalRecord(entry, config.id, instanceId);
-      }
-      // 右侧副屏：本次运行首次收到 MCP 活动时自动展开并切到「MCP 记录」tab
-      // （设置可关；用户手动关闭后不再弹，直到新的 MCP 客户端实例登记）。
-      if (!mcpRailAutoOpened && ui.showMcpActivity) {
-        ui.showAiPanel = true;
-        ui.rightPanelTab = "mcp";
-        mcpRailAutoOpened = true;
+      // 归属到该 MCP 进程的专属标签页（无标签时创建轻量 mcp 会话页，不拨号、
+      // 不抢焦点；首次调用且设置开启时仅展开该 MCP 会话自己的右侧记录栏）。
+      if (config) {
+        findOrCreateMcpTab(config, { pid: entry.clientPid, instanceId });
+        if (status !== "running") {
+          writeMcpTerminalRecord(entry, config.id, instanceId);
+        }
       }
       // 降级是唯一「命令执行了但终端里什么都没有」的路径：用户以为没执行，
       // 实际已在后台跑完。只在完成事件提示一次，不反复打扰。
@@ -594,20 +701,20 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
     // ── exec_task_progress：MCP 后台任务（ssh_run）的阶段角标 ──
     //
-    // 为什么值得做：ssh_run 的存在理由就是「客户端单次调用预算 ~30s，而任务本身
-    // 要跑几分钟」。AI 侧轮询 ssh_status 能看到进度，用户侧却只看到一台安静的
-    // MyShell —— 完全看不出有个 5 分钟的安装在跑。角标把阶段写到该连接的标签
-    // 标题上，是成本最低的诚实答案（不伪造终端流，也不抢焦点）。
-    //
-    // label 为 null 表示清除（任务跑完 / 失败 / 被 ssh_cancel）。空串等同 null：
-    // 一个空角标在标题上只是噪音。
+    // 按 (connection_id, client_instance_id / client_pid) 隔离，只显示在对应
+    // MCP 专属标签页上，绝不出现在用户手工打开的普通标签。
     if (action === "exec_task_progress") {
       const label = event.payload.label;
       const text = typeof label === "string" ? label.trim() : "";
+      const key = mcpTaskBadgeKey(
+        connection_id,
+        event.payload.client_instance_id,
+        event.payload.client_pid,
+      );
       if (text) {
-        sessions.taskBadges[connection_id] = text;
+        sessions.taskBadges[key] = text;
       } else {
-        delete sessions.taskBadges[connection_id];
+        delete sessions.taskBadges[key];
       }
       return;
     }
@@ -998,16 +1105,15 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         });
       }, timeoutMs + 9_000);
 
-      // 进程级标签解析：只复用注册表里本进程自己的标签（且仍存活）。
-      // 旧版 MCP（无 client_pid）曾
-      // 回落到「任一同连接终端标签」——那会把 AI 的输出写进用户手工打开的
-      // 会话，违反进程隔离。现在宁可多开一条 AI 专用标签。
-      const registeredId = mcpProcessTabs.get(processKey);
-      const existingTab = registeredId
-        ? sessions.tabs.find((t) => t.id === registeredId && t.connectionId === connection_id && t.type === "terminal")
-        : undefined;
+      // 进程级标签解析：只复用本进程自己的专属标签（含轻量 mcp 标签与已升级的
+      // terminal 标签，包括 open_in_gui 先打开的同实例终端），绝不落入用户手工会话。
+      const owner = { pid: event.payload.client_pid ?? 0, instanceId: clientInstanceId };
+      const existingTab = findExistingMcpTab(connection_id, owner);
       if (existingTab) mcpProcessTabs.set(processKey, existingTab.id);
-      if (existingTab?.status === "disconnected" || existingTab?.status === "error") {
+      if (
+        existingTab?.type === "terminal" &&
+        (existingTab.status === "disconnected" || existingTab.status === "error")
+      ) {
         updateTask({
           status: cancelRequested ? "cancelled" : "running",
           phase: cancelRequested ? "cancelling" : "reconnecting",
@@ -1367,22 +1473,32 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
       };
 
-      if (existingTab && existingTab.status === "connected" && existingTab.sessionId) {
-        // 快路径：tab 已连接，直接执行
+      if (
+        existingTab &&
+        existingTab.type === "terminal" &&
+        existingTab.status === "connected" &&
+        existingTab.sessionId
+      ) {
+        // 快路径：终端标签已连接，直接执行
         taskTabId = existingTab.id;
         updateTask({ tab_id: taskTabId });
         focusTabIfIdle(existingTab.id);
         runExec(existingTab.sessionId, existingTab.id).catch((e) => {
           finishExec({ ok: false, error: `执行失败: ${e}` });
         });
-      } else if (existingTab && (existingTab.status === "disconnected" || existingTab.status === "error")) {
+      } else if (
+        existingTab &&
+        existingTab.type === "terminal" &&
+        (existingTab.status === "disconnected" || existingTab.status === "error")
+      ) {
         // 重连路径：原地重连（保留 scrollback）后执行
         focusTabIfIdle(existingTab.id);
         reconnectOne(existingTab.id).then(async (ok) => {
           if (!ok) {
+            const latest = getTab(existingTab.id);
             finishExec({
               ok: false,
-              error: `会话已断开且重连失败：${existingTab.errorMessage || "请检查网络和保险库是否解锁"}`,
+              error: `会话已断开且重连失败：${latest?.errorMessage || existingTab.errorMessage || "请检查网络和保险库是否解锁"}`,
             });
             return;
           }
@@ -1401,57 +1517,40 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           finishExec({ ok: false, error: `重连失败: ${e}` });
         });
       } else {
-        // 新 tab 路径：开 tab + 连接，轮询等**本次新建**的标签连上后执行。
-        // 不能再按 connectionId 找“任一已连接终端标签”——本进程的新标签还在
-        // 握手时，其它进程的旧标签可能已连接，那样会登错标签、隔离失效。
-        // 用「调用前已有标签 id 快照」识别新增的那一个。
-        //
-        // 不抢前台：connect() 会把新标签设为活动，这里立即恢复用户原来的
-        // 选择。MCP 输出写在后台标签里，用户想看时会自己点过去。
-        const activeBefore = sessions.activeTabId;
-        const idsBefore = new Set(sessions.tabs.map((t) => t.id));
+        // 原地升级或新建 MCP 专属标签：已有轻量 mcp 标签（先由 mcp_activity 建立）
+        // 时直接原地升级为 terminal 并建连，保留 tab.id、记录与侧栏状态；全程不抢
+        // 占用户当前活动标签焦点。
+        const targetTab = existingTab ?? findOrCreateMcpTab(config, owner);
+        taskTabId = targetTab.id;
         updateTask({
           status: cancelRequested ? "cancelled" : "running",
           phase: cancelRequested ? "cancelling" : "connecting",
+          tab_id: taskTabId,
         });
-        connect(config);
-        sessions.activeTabId = activeBefore;
-        let attempts = 0;
-        const maxAttempts = Math.min(Math.floor(timeoutMs / 500), 60);
-        const checkInterval = setInterval(() => {
-          attempts++;
-          const tab = sessions.tabs.find(
-            (t) => !idsBefore.has(t.id) && t.connectionId === connection_id && t.type === "terminal",
-          );
-          if (tab && tab.status === "error") {
-            clearInterval(checkInterval);
-            finishExec({
-              ok: false,
-              error: `连接失败：${tab.errorMessage || "请检查保险库是否已解锁"}`,
-            });
-            return;
-          }
-          if (tab && tab.sessionId && tab.status === "connected") {
-            clearInterval(checkInterval);
-            mcpProcessTabs.set(processKey, tab.id);
-            markMcpTab(tab.id, {
-              pid: event.payload.client_pid ?? 0,
-              instanceId: event.payload.client_instance_id ?? "",
-            });
-            taskSessionId = tab.sessionId;
-            taskTabId = tab.id;
+        upgradeMcpTabToTerminal(targetTab.id, config)
+          .then((ok) => {
+            if (settled) return;
+            const latest = getTab(targetTab.id);
+            if (!ok || !latest?.sessionId || latest.status !== "connected") {
+              finishExec({
+                ok: false,
+                error: `连接失败：${latest?.errorMessage || "请检查保险库是否已解锁"}`,
+              });
+              return;
+            }
+            markMcpTab(latest.id, owner);
+            mcpProcessTabs.set(processKey, latest.id);
+            taskSessionId = latest.sessionId;
+            taskTabId = latest.id;
             updateTask({ session_id: taskSessionId, tab_id: taskTabId });
-            // 只有用户原本没有打开任何标签时才让 AI 标签占位；有活动标签时
-            // 绝不切换。
-            focusTabIfIdle(tab.id);
-            runExec(tab.sessionId, tab.id).catch((e) => {
+            focusTabIfIdle(latest.id);
+            runExec(latest.sessionId, latest.id).catch((e) => {
               finishExec({ ok: false, error: `执行失败: ${e}` });
             });
-          } else if (attempts >= maxAttempts) {
-            clearInterval(checkInterval);
-            finishExec({ ok: false, error: "连接超时，无法建立终端会话" });
-          }
-        }, 500);
+          })
+          .catch((e) => {
+            finishExec({ ok: false, error: `连接失败: ${e}` });
+          });
       }
       return;
     }
@@ -1466,7 +1565,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
     if (focus_existing) {
       const existing = sessions.tabs.find((t) => {
-        if (t.connectionId !== connection_id) return false;
+        if (t.connectionId !== connection_id || t.type === "mcp") return false;
         if (wantType === "sftp") return t.type === "sftp";
         if (wantType === "terminal") return t.type === "terminal";
         return true;
@@ -1506,10 +1605,14 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         window.clearInterval(timer);
         // 新建的标签归发起 open_in_gui 的 MCP 实例所有：进程退出/空闲时自动
         // 关闭并断开（已存在的标签不打标 —— 那可能是用户自己打开的）。
+        const pid = event.payload.client_pid ?? 0;
         markMcpTab(tab.id, {
-          pid: event.payload.client_pid ?? 0,
+          pid,
           instanceId: event.payload.client_instance_id ?? "",
         });
+        if (tab.type === "terminal") {
+          mcpProcessTabs.set(`${connection_id}:${pid}`, tab.id);
+        }
         void mcpExecResult(requestId, { ok: true, connection_id, tab_id: tab.id, status: tab.status });
       } else if (attempts >= 60) {
         window.clearInterval(timer);

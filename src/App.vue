@@ -38,7 +38,11 @@ import {
   markSplitDisconnected,
   reconnectSplit,
   clearSplitReconnectSnapshot,
+  isMcpTab,
+  setTabSidePanel,
+  toggleTabSidePanel,
 } from "@/store/sessions";
+import { clientProcessLabel, matchesMcpSession } from "@/composables/mcpActivity";
 import { installSessionPersistence, restoreSessionTabs } from "@/store/sessionRestore";
 import { refreshVaultStatus, vault, useVault } from "@/composables/useVault";
 import { startMcpBridge } from "@/composables/useMcpBridge";
@@ -114,6 +118,11 @@ const AiPanel = defineAsyncComponent({
   delay: 200,
   timeout: 30_000,
 });
+const McpActivityPanel = defineAsyncComponent({
+  loader: () => import("@/components/McpActivityPanel.vue"),
+  delay: 200,
+  timeout: 30_000,
+});
 const ConnectionDialog = defineAsyncComponent(() => import("@/components/ConnectionDialog.vue"));
 const SettingsDrawer = defineAsyncComponent({
   loader: () => import("@/components/SettingsDrawer.vue"),
@@ -147,6 +156,72 @@ interface PaletteCommand {
 const activeTab = computed<Tab | undefined>(() => sessions.tabs.find((t) => t.id === sessions.activeTabId));
 const hasTabs = computed(() => sessions.tabs.length > 0);
 
+/** 当前右侧副屏渲染模式：完全由当前活动会话决定。
+ *  欢迎页（无会话）与多窗口网格模式下强制隐藏；普通手工会话只展示 AI 助手，
+ *  MCP 专属会话只展示 MCP 记录。 */
+const sidePanelMode = computed<"none" | "ai" | "mcp">(() => {
+  if (ui.multiWindowMode) return "none";
+  const t = activeTab.value;
+  if (!t || !t.sidePanelOpen) return "none";
+  return isMcpTab(t) ? "mcp" : "ai";
+});
+
+function toggleActiveSidePanel(): void {
+  if (ui.multiWindowMode || !activeTab.value) return;
+  toggleTabSidePanel(activeTab.value.id);
+}
+
+interface McpTabStats {
+  total: number;
+  running: number;
+  ownerLabel: string;
+}
+
+const EMPTY_MCP_STATS: McpTabStats = { total: 0, running: 0, ownerLabel: "MCP 会话" };
+
+function formatMcpOwnerLabel(pid: number): string {
+  if (pid <= 0) return "MCP 会话";
+  const base = clientProcessLabel(pid);
+  return ui.mcpAlivePids.includes(pid) ? base : `${base} · 已退出`;
+}
+
+function activeSidePanelCommandLabel(tab: Tab): string {
+  if (isMcpTab(tab)) {
+    return tab.sidePanelOpen ? "隐藏 MCP 记录" : "显示 MCP 记录";
+  }
+  return tab.sidePanelOpen ? "隐藏 AI 助手" : "显示 AI 助手";
+}
+
+/** 轻量 MCP 会话页的调用统计缓存（按 tab.id 汇总，避免模板单帧重复过滤日志）。 */
+const mcpStatsByTabId = computed<Record<string, McpTabStats>>(() => {
+  const out: Record<string, McpTabStats> = {};
+  for (const tab of sessions.tabs) {
+    if (tab.type !== "mcp") continue;
+    let total = 0;
+    let running = 0;
+    for (const entry of ui.mcpActivityLog) {
+      if (
+        !matchesMcpSession(entry, {
+          connectionId: tab.connectionId,
+          connectionName: tab.config?.name ?? tab.name,
+          clientInstanceId: tab.mcpOwner?.instanceId,
+          clientPid: tab.mcpOwner?.pid,
+        })
+      ) {
+        continue;
+      }
+      total += 1;
+      if (entry.status === "running") running += 1;
+    }
+    out[tab.id] = {
+      total,
+      running,
+      ownerLabel: formatMcpOwnerLabel(tab.mcpOwner?.pid ?? 0),
+    };
+  }
+  return out;
+});
+
 /** 监控面板开关。顶栏一枚按钮切换，打开时面板吸附右缘（AI 栏下方）。
     面板自身在 open=false 时不渲染内容也不轮询。 */
 const monitorOpen = ref(false);
@@ -170,20 +245,16 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
   return [
     { id: "new-connection", label: "新建连接", hint: hint("new-connection"), run: () => openConnectionDialog() },
     { id: "settings", label: "打开设置", hint: hint("settings"), run: () => { ui.showSettings = true; } },
-    {
-      id: "toggle-ai",
-      label: ui.showAiPanel ? "隐藏 AI 助手" : "显示 AI 助手",
-      hint: hint("toggle-ai"),
-      run: () => {
-        if (ui.showAiPanel) {
-          ui.showAiPanel = false;
-        } else {
-          ui.showAiPanel = true;
-          ui.rightPanelTab = "ai";
-        }
-        persistUi();
-      },
-    },
+    ...(activeTab.value && !ui.multiWindowMode
+      ? [
+          {
+            id: "toggle-ai",
+            label: activeSidePanelCommandLabel(activeTab.value),
+            hint: hint("toggle-ai"),
+            run: () => toggleActiveSidePanel(),
+          },
+        ]
+      : []),
     {
       id: "toggle-monitor",
       label: monitorOpen.value ? "隐藏监控面板" : "显示监控面板",
@@ -261,15 +332,7 @@ onMounted(async () => {
     "command-palette": () => { paletteOpen.value = true; },
     "new-connection": () => openConnectionDialog(),
     settings: () => { ui.showSettings = true; },
-    "toggle-ai": () => {
-      if (ui.showAiPanel) {
-        ui.showAiPanel = false;
-      } else {
-        ui.showAiPanel = true;
-        ui.rightPanelTab = "ai";
-      }
-      persistUi();
-    },
+    "toggle-ai": () => toggleActiveSidePanel(),
     "toggle-monitor": () => toggleMonitor(),
     "toggle-sidebar": () => { ui.sidebarCollapsed = !ui.sidebarCollapsed; persistUi(); },
     "next-tab": () => activateRelativeTab(1),
@@ -620,7 +683,7 @@ function onOpenQuickCommandsManage(cid?: string): void {
     :inert="ui.showSettings"
     :class="{
       'sidebar-collapsed': ui.sidebarCollapsed,
-      'no-ai': !ui.showAiPanel,
+      'no-ai': sidePanelMode === 'none',
       'settings-open': ui.showSettings,
     }"
   >
@@ -711,6 +774,26 @@ function onOpenQuickCommandsManage(cid?: string): void {
               <div class="error-actions">
                 <MyButton variant="secondary" @click="closeTabAction(tab.id)">关闭</MyButton>
                 <MyButton variant="primary" @click="reconnectTab(tab.id)">重新连接</MyButton>
+              </div>
+            </div>
+
+            <!-- 轻量 MCP 专属会话：纯后台 / 文件类 MCP 调用承载页，不额外拨号占 SSH PTY；
+                 后续若该实例发起 gui 通道终端命令，将原地升级为 terminal。 -->
+            <div v-else-if="tab.type === 'mcp'" class="error-state">
+              <div class="restored-icon" aria-hidden="true">
+                <MyIcon :size="28" name="Tools" />
+              </div>
+              <div class="error-title">{{ tab.config?.name || tab.name }} · MCP 后台会话</div>
+              <div class="error-message">
+                {{ (mcpStatsByTabId[tab.id] ?? EMPTY_MCP_STATS).ownerLabel }} · 共 {{ (mcpStatsByTabId[tab.id] ?? EMPTY_MCP_STATS).total }} 条调用<template v-if="(mcpStatsByTabId[tab.id] ?? EMPTY_MCP_STATS).running">（{{ (mcpStatsByTabId[tab.id] ?? EMPTY_MCP_STATS).running }} 条执行中）</template>
+                <br />
+                当前会话仅处理后台与文件类 MCP 调用，未额外占用 SSH 终端连接；若后续执行交互式终端命令，将在此原地挂载终端。
+              </div>
+              <div class="error-actions">
+                <MyButton variant="secondary" @click="closeTabAction(tab.id)">关闭会话</MyButton>
+                <MyButton variant="primary" @click="toggleTabSidePanel(tab.id)">
+                  {{ tab.sidePanelOpen ? "隐藏 MCP 记录" : "查看 MCP 记录" }}
+                </MyButton>
               </div>
             </div>
 
@@ -879,17 +962,28 @@ function onOpenQuickCommandsManage(cid?: string): void {
       @close="monitorOpen = false"
     />
 
-    <!-- 右侧副屏：AI 助手 / MCP 调用记录两个 tab 共用同一栏位（grid 列，
-         挤压工作区而非覆盖，不会遮挡终端输入）。 -->
+    <!-- 右侧副屏：普通会话专职 AI 助手，MCP 专属会话专职 MCP 记录；
+         两者按当前活动标签严格隔离，欢迎页与多窗口模式不渲染。 -->
     <AiPanel
-      v-if="ui.showAiPanel"
+      v-if="sidePanelMode === 'ai' && activeTab"
       class="shell-ai"
-      :active-conn-type="aiPanelTarget?.connType ?? activeTab?.connType"
-      :active-connection-name="aiPanelTarget?.connectionName ?? activeTab?.connectionId"
-      :active-connection-id="aiPanelTarget?.connectionId ?? activeTab?.connectionId"
-      :active-session-id="aiPanelTarget?.sessionId ?? activeTab?.sessionId"
+      :tab-id="activeTab.id"
+      :active-conn-type="aiPanelTarget?.connType ?? activeTab.connType"
+      :active-connection-name="aiPanelTarget?.connectionName ?? activeTab.name"
+      :active-session-id="aiPanelTarget?.sessionId ?? activeTab.sessionId"
       :width="ui.aiPanelWidth"
-      @close="ui.showAiPanel = false"
+      @close="setTabSidePanel(activeTab.id, false)"
+      @width-change="onAiWidthChange"
+    />
+    <McpActivityPanel
+      v-else-if="sidePanelMode === 'mcp' && activeTab"
+      class="shell-ai"
+      :connection-id="aiPanelTarget?.connectionId ?? activeTab.connectionId"
+      :connection-name="aiPanelTarget?.connectionName ?? activeTab.config?.name ?? activeTab.name"
+      :client-pid="activeTab.mcpOwner?.pid"
+      :client-instance-id="activeTab.mcpOwner?.instanceId"
+      :width="ui.aiPanelWidth"
+      @close="setTabSidePanel(activeTab.id, false)"
       @width-change="onAiWidthChange"
     />
 

@@ -12116,3 +12116,49 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | 仅改动源码不会更新已安装的 `v2.26.2` 桌面程序，需重新打包安装后本地应用才生效。 |
 | 下一步最小可验证动作？ | 运行 `npx vitest run src/store/sessionRestore.test.ts` 与 `npm run test:ts` 确认全绿。 |
 | 目标是什么？ | 消除启动时莫名出现断开标签与红色类报错页的问题。 |
+
+---
+
+## 阶段 301：修复 Rust CI 安全审计失败（run 48944623494）
+
+- **根因**：GitHub Actions run `48944623494`（commit `f52be8c`）中前端 job 全绿，Rust job 在 `cargo audit --deny warnings` 失败（后续 `cargo test --lib` 与吞吐基准被跳过）。审计报 1 项安全漏洞和 5 项 yanked 警告：`p521 0.14.0` 存在 `RUSTSEC-2026-0662`（digest/prehash 签名路径潜在私钥泄漏，且已 yanked），`ecdsa 0.17.0`、`serde 1.0.229`、`serde_core 1.0.229`、`serde_derive 1.0.229` 均已被 crates.io yanked。
+- **修复**：在 `src-tauri/` 下精准升级 5 个补丁版本（仅修改 `src-tauri/Cargo.lock`，不改动 `Cargo.toml` 或业务代码，也不放宽 `audit.toml` 策略）：
+  - `p521 0.14.0 → 0.14.1`
+  - `ecdsa 0.17.0 → 0.17.1`
+  - `serde / serde_core / serde_derive 1.0.229 → 1.0.230`
+- **验证**：在 `src-tauri/` 依次执行 `cargo check --lib --bins`（通过，仅既有编译警告）、`cargo audit --deny warnings`（0 漏洞、0 警告）、`cargo test --lib`（233 通过）、`cargo test --lib throughput -- --nocapture`（2 通过）。本机 `sccache` 服务偶发断开（`os error 10054`），验证编译与测试时通过 `RUSTC_WRAPPER=""` 绕过。
+
+**五问重启检查（阶段 301）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 精准升级 `Cargo.lock` 中 5 个受漏洞或撤回影响的补丁版本，消除了 Rust CI 安全审计失败并跑通全套 Rust 检查与测试。 |
+| 我想去哪里？ | 提交并推送后，让远端 GitHub Actions 的前端与 Rust 两个 job 均重新变绿。 |
+| 我要去哪里？ | 待用户确认后提交推送，并查看新触发的 Actions run 结果。 |
+| 什么可能导致偏离？ | 仅升级了 Rust 锁文件，未重新执行前端步骤（该 run 中前端已全绿）；推送前如 RustSec 公告库新增公告需再次核对。 |
+| 下一步最小可验证动作？ | 提交推送变更并确认远端 CI 中 `Cargo 安全审计`、`单元测试`、`SSH 输出吞吐基准`全部通过。 |
+| 目标是什么？ | 保持严格安全审计门槛不变，以最小锁文件改动修复 CI 失败。 |
+
+---
+
+## 阶段 302：AI 助手与 MCP 展示界面按会话标签页彻底隔离
+
+- **背景与目标**：此前右侧副屏的开关（`ui.showAiPanel`）与子页签（`ui.rightPanelTab`）为全局单一状态，AI 流式槽位与草稿全局共享，MCP 活动记录与标签页角标按 `connectionId` 混排且首次调用会撑开用户正在看的任意会话侧栏。改造后，AI 助手与 MCP 调用记录全部下沉到单个会话标签页（`tab.id`），实现功能、状态、运行时与展示彻底隔离。
+- **核心改动**：
+  - **后端最小扩展**（`src-tauri/src/ai.rs`、`src-tauri/src/main.rs`、`src-tauri/src/bin/myshell-mcp.rs`）：为 `ai_chat` / `ai_inspect_health_ssh` / `ai_inspect_health_local` 新增可选 `supplier_id` / `model_string`（复用 `load_settings_for_supplier`，支持单会话独立切换模型而不改写全局默认）；为 `exec_task_progress` 补发 `client_pid` / `client_instance_id`，使后台任务角标可精确隔离到对应 MCP 实例。
+  - **前端状态与会话 AI 运行时**（`src/api.ts`、`src/store/ui.ts`、`src/store/sessionAi.ts`、`src/store/sessions.ts`、`src/store/sessionRestore.ts`）：移除全局 `ui.showAiPanel` 与 `ui.rightPanelTab`（保留 `aiPanelWidth` 全局偏好与 `ui.mcpActivity` 供 SFTP 刷新目录）；扩展 `Tab` 支持 `type: "mcp"`、`sidePanelOpen`、`sidePanelUserToggled`；新增 `sessionAi.ts` 按 `tabId` 管理独立对话、草稿、附带选区、并发流式请求与单会话模型覆盖，`closeTab` 时自动中止订阅并释放内存；`sessionRestore.ts` 过滤 `type === "mcp"` 与运行期侧栏态。
+  - **MCP 桥接与实例隔离**（`src/composables/mcpActivity.ts`、`src/composables/useMcpBridge.ts`）：新增 `matchesMcpSession` 按连接与 MCP 实例（`clientInstanceId` / `clientPid`）精确隔离记录、占用检测与角标；无连接元工具直接忽略；纯后台调用自动创建或复用轻量 `type: "mcp"` 会话标签（不额外建 SSH PTY，不抢焦点，后续若走 `gui` 通道则原地升级为 `terminal` 并保留 `tab.id` 与侧栏态）；「调用时自动展开记录栏」改为仅置位被调用的 MCP 标签自身 `sidePanelOpen`；删除跨会话复用普通终端的 `mcpConsoleExec.ts` 及测试死代码。
+  - **界面与入口拆分**（`src/components/AiPanel.vue`、`src/components/McpActivityPanel.vue`、`src/App.vue`、`src/components/AppTopBar.vue`、`src/components/settings/McpSection.vue`）：`AiPanel` 精简为纯 AI 助手副屏（只服务普通手工会话）；`McpActivityPanel` 独立为 MCP 专属会话副屏（移除跨进程筛选与底部直接执行控制台）；`App.vue` 在欢迎页与多窗口网格模式隐藏右侧副屏，为轻量 `mcp` 标签提供简洁后台会话主视图；顶栏按钮与快捷键 `toggle-ai` 自适应当前活动会话，普通手工标签不再显示任何 MCP 角标。
+- **审查加固（OCR delegate 本地审查）**：按 `ocr delegate rule` 分组规则集逐文件审查并修复 6 项真问题（`writeMcpTerminalRecord` 跨实例劫持终端、`upgradeMcpTabToTerminal` 拨号中途关标签泄漏会话与嵌套三元、`open_in_gui` 后紧跟 `ssh_exec` 重复拨号、`sessionAi.startStream` 订阅部分失败监听泄漏及改写为 `async/await`、禁用/删除供应商后单会话覆盖与 UI 不一致、`App.vue` 模板重复过滤日志与嵌套三元），复审确认同一规则集下问题清零。
+- **验证**：`npm run test:ts` 通过，`npm run build` 通过，9 个 Vitest 测试文件共 63 项测试全部通过（含新增 `sessionAi.test.ts`、`AiPanel.test.ts`、`AppTopBar.test.ts`、`useMcpBridge.test.ts` 及更新后的 `McpActivityPanel.test.ts`、`mcpActivity.test.ts`、`sessions.test.ts`、`sessionRestore.test.ts`、`ui.test.ts`），`cargo test --manifest-path src-tauri/Cargo.toml --lib` 234 项全通，`cargo check --manifest-path src-tauri/Cargo.toml --bins` 通过。未启动 Tauri 桌面窗体做真机截图视觉确认，界面分支与交互以 jsdom DOM 行为测试和生产构建结果作为替代验证。
+
+**五问重启检查（阶段 302）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 完成 AI 助手与 MCP 调用记录按单个会话标签页的前后端彻底隔离，新增单会话并发流式 AI 与模型覆盖、轻量 MCP 会话页与原地升级、移除底部跨会话控制台并补全测试与文档。 |
+| 我想去哪里？ | 任意切换普通会话与 MCP 会话时，面板开合、对话历史、流式任务、模型与 MCP 记录角标完全独立互不干扰。 |
+| 我要去哪里？ | 如需在本地已安装桌面端体验，需重新运行 `cargo tauri dev` 或打新版安装包（GUI 与 `myshell-mcp.exe` 同步替换）。 |
+| 什么可能导致偏离？ | 仅升级前端或仅升级 `myshell-mcp.exe` 会导致 `exec_task_progress` 旧版回退（但已做向后兼容，不会报错也不会污染普通手工标签）。 |
+| 下一步最小可验证动作？ | 启动桌面端打开两个普通会话和一个 MCP 会话，在会话 A 开 AI 并发问，切到会话 B 确认右侧无 AI 面板且顶栏按钮未激活。 |
+| 目标是什么？ | AI 与 MCP 界面与运行状态彻底归属单个会话范畴，切换会话零串台。 |

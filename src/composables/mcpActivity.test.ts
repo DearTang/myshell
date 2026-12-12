@@ -6,6 +6,7 @@ import {
   MCP_ACTIVITY_LIMIT,
   channelLabel,
   clientProcessLabel,
+  matchesMcpSession,
   sortMcpActivity,
   upsertMcpActivity,
   type McpActivityEntry,
@@ -79,5 +80,24 @@ describe("channel labels", () => {
     expect(channelLabel("gui")).toBe("终端可见");
     expect(channelLabel("pipe")).toBe("后台执行");
     expect(channelLabel("headless_fallback")).toBe("降级后台");
+  });
+});
+
+describe("matchesMcpSession", () => {
+  it("同一连接下按 clientInstanceId 严格区分不同 MCP 客户端会话", () => {
+    const a = entry({ operationId: "a", connectionId: "c1", clientPid: 11, clientInstanceId: "inst-a" });
+    const b = entry({ operationId: "b", connectionId: "c1", clientPid: 22, clientInstanceId: "inst-b" });
+    const otherConn = entry({ operationId: "c", connectionId: "c2", clientPid: 11, clientInstanceId: "inst-a" });
+
+    expect(matchesMcpSession(a, { connectionId: "c1", clientInstanceId: "inst-a", clientPid: 11 })).toBe(true);
+    expect(matchesMcpSession(b, { connectionId: "c1", clientInstanceId: "inst-a", clientPid: 11 })).toBe(false);
+    expect(matchesMcpSession(otherConn, { connectionId: "c1", clientInstanceId: "inst-a", clientPid: 11 })).toBe(false);
+  });
+
+  it("旧版条目缺少 clientInstanceId 时按 clientPid 兜底，孤儿标签回退同连接", () => {
+    const legacyPid = entry({ operationId: "p", connectionId: "c1", clientPid: 33 });
+    expect(matchesMcpSession(legacyPid, { connectionId: "c1", clientInstanceId: "inst-x", clientPid: 33 })).toBe(true);
+    expect(matchesMcpSession(legacyPid, { connectionId: "c1", clientInstanceId: "inst-x", clientPid: 44 })).toBe(false);
+    expect(matchesMcpSession(legacyPid, { connectionId: "c1" })).toBe(true);
   });
 });

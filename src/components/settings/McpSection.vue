@@ -200,7 +200,7 @@ function toolIcon(id: string): string {
           aria-label="调用时展开记录栏"
           @update:model-value="onShowMcpActivityChange"
         />
-        <span class="field-hint">MCP 调用发生时自动展开右侧「MCP 调用记录」栏；关闭栏后本次运行不再自动弹出</span>
+        <span class="field-hint">MCP 调用发生时自动展开该 MCP 会话自己的右侧「MCP 调用记录」栏，不打扰其他会话；手动关闭该会话记录栏后不再自动弹出</span>
       </div>
     </div>
   </section>
