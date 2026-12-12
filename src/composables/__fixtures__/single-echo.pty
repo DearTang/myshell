@@ -1,0 +1,23 @@
+systemctl is-active omnido; echo '--- deploy script ---'; ls -la /tmp/o 2>&1 | head -3; echo '--- disk ---'; df -h /home | tail -1; echo '--- current pkg ---'; ls -la /home/alice/omnido-src.tar.gz 2>&1; echo '--- plugins on disk ---'; ls /home/alice/omnido/plugins 2>&1; echo '--- migrations applied ---'; grep -c '^' /home/alice/omnido/server/migrations/*.sql 2>/dev/null | tail -6
+[?2004l]3008;start=2487949b-074d-4a30-b25e-c72c1c279c98;type=command;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2243889;cwd=/home/alice\]133;C;]1337;SetUserVar=AAAAAAAA_PROG=c3lzdGVtY3RsIGlzLWFjdGl2ZSBvbW5pZG87IGVjaG8gJy0tLSBkZXBsb3kgc2NyaXB0IC0tLSc7]1337;SetUserVar=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA]1337;SetUserVar=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA]1337;SetUserVar=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAactive
+--- deploy script ---
+ls: 无法访问 '/tmp/o': 没有那个文件或目录
+--- disk ---
+/dev/nvme0n1p2  937G  238G  652G   27% /
+--- current pkg ---
+-rw-r--r-- 1 alice alice 4374013 12月 12 10:43 [0m[01;31m/home/alice/omnido-src.tar.gz[0m
+--- plugins on disk ---
+[0m[01;34manalytics[0m      [01;34mdeployer[0m  [01;34mminimax.bak-20261007-1223[0m  [01;34mtraework[0m
+[01;34mautowrite-otc[0m  [01;34mdumate[0m    [01;34mnotifier[0m                   [01;34mtraework.bak-20261007-1606[0m
+[01;34mcheckin[0m        [01;34mlobster[0m   [01;34mqoder[0m                      [01;34mworkbuddy[0m
+[01;34mcleaner[0m        [01;34mminimax[0m   [01;34mtemplate[0m                   [01;34myutto[0m
+--- migrations applied ---
+/home/alice/omnido/server/migrations/0015_plugin_config.sql:21
+/home/alice/omnido/server/migrations/0016_system_logs.sql:38
+/home/alice/omnido/server/migrations/0017_schedule_tz.sql:11
+/home/alice/omnido/server/migrations/0018_menu_layout.sql:23
+/home/alice/omnido/server/migrations/0019_plugin_guide_menu.sql:23
+/home/alice/omnido/server/migrations/0020_ai_models.sql:51
+]133;D;0;aid=2243889]133;A;cl=m;aid=2243889]1337;SetUserVar=AAAAAAAA_PROG=]1337;SetUserVar=AAAAAAAA_USER=YXJndXM=]1337;SetUserVar=AAAAAAAA_IN_TMUX=MA==]1337;SetUserVar=AAAAAAAA_HOST=YXJndXMtU0VSOQ==]7;file://alice-ser9/home/alice/\]3008;end=2487949b-074d-4a30-b25e-c72c1c279c98;exit=success\]3008;start=84366b10-8be5-43de-b142-1620c501028c;type=shell;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2243889;cwd=/home/alice\[?2004h]133;P;k=i]0;alice@alice-SER9: ~[01;32malice@alice-SER9[00m:[01;34m~[00m$ ]133;Becho __MCP_DONE_1bg1ta4g3zu__:$?
+[?2004l]3008;start=de2c450b-5d91-490b-b172-b3b3542e5417;type=command;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2243889;cwd=/home/alice\]133;C;]1337;SetUserVar=AAAAAAAA_PROG=ZWNobyBfX01DUF9ET05FXzFiZzF0YTRnM3p1X186JD8=__MCP_DONE_1bg1ta4g3zu__:0
+]133;D;0;aid=2243889]133;A;cl=m;aid=2243889]1337;SetUserVar=AAAAAAAA_PROG=]1337;SetUserVar=AAAAAAAA_USER=YXJndXM=]1337;SetUserVar=AAAAAAAA_IN_TMUX=MA==]1337;SetUserVar=AAAAAAAA_HOST=YXJndXMtU0VSOQ==]7;file://alice-ser9/home/alice/\

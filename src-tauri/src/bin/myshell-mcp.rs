@@ -2068,8 +2068,9 @@ const PRE_SEND_PHASES: &[&str] = &[
 /// 给任务载荷补上三个直接回答「命令还在跑吗」的字段：
 /// - `delivered`：命令是否已写入远端。GUI 上报过 `command_sent`、记录里带
 ///   `delivered` 时以它为准，否则按阶段推断。
-/// - `completed`：只有 `succeeded` 才算跑完；`timed_out` / `unknown` 的
-///   `exit_code: null` 是未知，不是 0。
+/// - `completed`：确认跑完。`succeeded` 是跑完；带真实退出码的 `failed`（远端命令
+///   返回非零）同样是跑完 —— 它不是「结果未知」。`timed_out` / `unknown` /
+///   `cancelled` 的 `exit_code: null` 是未知，不是 0。
 /// - `hint`：非终态或超时时的下一步（已结束且成功时不加）。
 fn explain_task_payload(payload: &mut Value) {
     let status = payload["status"].as_str().unwrap_or("").to_string();
@@ -2083,7 +2084,9 @@ fn explain_task_payload(payload: &mut Value) {
         payload["delivered"] = json!(delivered);
     }
     if payload.get("completed").is_none() {
-        payload["completed"] = json!(status == "succeeded");
+        let ran_to_end =
+            status == "succeeded" || (status == "failed" && !payload["exit_code"].is_null());
+        payload["completed"] = json!(ran_to_end);
     }
     let terminal = !matches!(status.as_str(), "" | "running" | "confirming");
     let subject = if payload["kind"]
@@ -2433,7 +2436,13 @@ fn classify_error(msg: &str) -> &'static str {
     {
         return error_kind::BAD_REQUEST;
     }
-    if m.contains("No such file") || m.contains("not found") || m.contains("不存在") {
+    // 连接名写错是调用方的输入错误，不是服务故障：归到 internal 会让按类别
+    // 分支的调用方去翻错误日志、当成故障重试。
+    if m.contains("No such file")
+        || m.contains("not found")
+        || m.contains("不存在")
+        || m.contains("未找到连接")
+    {
         return error_kind::NOT_FOUND;
     }
     error_kind::INTERNAL
@@ -2467,7 +2476,9 @@ fn hint_for_kind(kind: &str) -> &'static str {
         error_kind::BAD_REQUEST => {
             "检查参数名与取值；命令若含大量引号/反斜杠，改用 `command_b64`（base64，免转义）。"
         }
-        error_kind::NOT_FOUND => "确认远端路径拼写；可用 `sftp_list` 查看目录实际内容。",
+        error_kind::NOT_FOUND => {
+            "确认名称或路径拼写：连接用 `list_connections` 核对，远端路径用 `sftp_list` 查看目录实际内容。"
+        }
         error_kind::VERSION_MISMATCH => {
             "用同一版本的安装包重装（GUI 与 myshell-mcp.exe 一起更新）后重启 AI 客户端；在此之前可改用 `exec_channel: \"pipe\"`，或用 `open_in_gui` 直接操作。"
         }
@@ -3861,12 +3872,21 @@ async fn call_tool(
                 })
                 .await
                 .map_err(|e| e.to_string())??;
-                if record.status.is_terminal() {
+                // timed_out 不是终点：GUI 在硬超时后仍挂监听，该命令的 sentinel
+                // 结果行迟到时任务会收敛成 succeeded / failed 并回填真实退出码。
+                // 远端仍可能在跑的 timed_out 因此要继续等，否则 ssh_wait 对一个
+                // 还没结束的命令立刻返回，调用方拿到的是「等完了」的假象。
+                let settling = record.status == mcp_tasks::TaskStatus::TimedOut
+                    && record.possible_remote_still_running;
+                if record.status.is_terminal() && !settling {
                     break record;
                 }
             };
             let mut payload = task_status_payload(state, task_id, None)?;
-            payload["wait_timed_out"] = json!(!record.status.is_terminal());
+            let settled = record.status.is_terminal()
+                && !(record.status == mcp_tasks::TaskStatus::TimedOut
+                    && record.possible_remote_still_running);
+            payload["wait_timed_out"] = json!(!settled);
             state
                 .local_wait_cancels
                 .lock()
@@ -3889,12 +3909,46 @@ async fn call_tool(
                         &ep,
                         json!({"action": "mcp_task_cancel", "task_id": record.task_id}),
                     );
-                    use std::io::Write;
+                    use std::io::{BufRead, BufReader, Write};
                     writeln!(stream, "{cmd}").map_err(|e| e.to_string())?;
                     stream.flush().map_err(|e| e.to_string())?;
-                    return Ok(
-                        json!({"task_id": record.task_id, "status": "cancelling", "termination_requested": true, "remote_exit_confirmed": false}),
-                    );
+                    // 读回执。旧实现写完立刻返回罐头 JSON：GUI 侧 patch 失败、
+                    // 任务表里已没有这条任务、emit 根本没发出去，调用方全看不到，
+                    // 只拿到一个恒为 true 的 termination_requested。
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut ack = String::new();
+                    let mut reader = BufReader::new(stream);
+                    let delivered = reader.read_line(&mut ack).is_ok()
+                        && serde_json::from_str::<Value>(ack.trim())
+                            .map(|v| v["ok"].as_bool() == Some(true))
+                            .unwrap_or(false);
+                    // 取消是「请求」不是「确认」。等一小会儿看任务是否真的收尾；
+                    // 等不到就如实回 false，由调用方继续 ssh_status，不假装成功。
+                    let mut confirmed = false;
+                    for _ in 0..4 {
+                        if state
+                            .task_store
+                            .get(&record.task_id)
+                            .map(|r| r.status.is_terminal())
+                            .unwrap_or(false)
+                        {
+                            confirmed = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    let mut out = json!({
+                        "task_id": record.task_id,
+                        "status": if confirmed { "cancelled" } else { "cancelling" },
+                        "termination_requested": delivered,
+                        "remote_exit_confirmed": confirmed,
+                    });
+                    if !delivered {
+                        out["hint"] = json!("GUI 未确认收到取消请求：请确认 MyShell 窗口仍在运行，然后用 ssh_status 查询该任务。");
+                    } else if !confirmed {
+                        out["hint"] = json!("已请求取消，但远端进程尚未确认退出：继续用 ssh_status 轮询，不要重试非幂等命令。");
+                    }
+                    return Ok(out);
                 }
             }
             if let Ok(record) = state.task_store.get(args["task_id"].as_str().unwrap_or("")) {
@@ -7335,11 +7389,13 @@ mod tests {
             classify_error("会话已断开且重连失败：..."),
             error_kind::CONNECTION_LOST
         );
-        assert_eq!(
-            classify_error("缺少 connection 参数"),
-            error_kind::BAD_REQUEST
-        );
+        assert_eq!(classify_error("缺少 connection 参数"), error_kind::BAD_REQUEST);
         assert_eq!(classify_error("无法提取文件名"), error_kind::INTERNAL);
+        // 连接名写错是调用方的输入错误，不是服务故障。
+        assert_eq!(
+            classify_error("未找到连接: /自自用/192.168.3.30。注意：按 IP 查找需要先打开 GUI 并解锁保险库。"),
+            error_kind::NOT_FOUND
+        );
         // 顺序敏感：权限拒绝消息里若也含「超时」二字，必须仍判成权限类别
         assert_eq!(
             classify_error("Permission denied（读取超时）"),
@@ -8638,6 +8694,16 @@ mod tests {
         explain_task_payload(&mut timed_out);
         assert_eq!(timed_out["completed"], false);
         assert!(timed_out["hint"].as_str().unwrap().contains("ssh_cancel"));
+
+        // 远端命令返回非零：跑完了，只是没成功 —— completed 不能说成「没跑完」。
+        let mut nonzero = serde_json::json!({"status": "failed", "phase": "completed", "exit_code": 1});
+        explain_task_payload(&mut nonzero);
+        assert_eq!(nonzero["completed"], true);
+        // 失败但没拿到退出码（取消、发送失败）：确实不算跑完。
+        let mut failed_unknown =
+            serde_json::json!({"status": "failed", "phase": "failed", "exit_code": null});
+        explain_task_payload(&mut failed_unknown);
+        assert_eq!(failed_unknown["completed"], false);
 
         // GUI 明确上报过 command_sent 时以它为准，不靠阶段推断
         let mut reported = serde_json::json!({

@@ -1,0 +1,2 @@
+cd /home/alice && bash deploy-bundle.sh 2>&1 | tail -60
+[?2004l]3008;start=40769c3f-1c42-4187-ab35-9a9fd539709a;type=command;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2246885;cwd=/home/alice\]133;C;]1337;SetUserVar=AAAAAAAA_PROG=Y2QgL2hvbWUvYXJndXMgJiYgYmFzaCBkZXBsb3ktYnVuZGxlLnNoIDI+JjEgfCB0YWlsIC02MA==echo __MCP_DONE_l3h4y8s18b__:$?

@@ -145,7 +145,7 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 | `connect_failed` | 连不上主机 | 先 `test_connection` |
 | `vault_locked` | 保险库未解锁 | 提示用户在 MyShell 窗口输入主密码，然后重试**同一**工具 |
 | `bad_request` | 参数错误 | 检查参数名/取值 |
-| `not_found` | 远端路径不存在 | `sftp_list` 看实际内容 |
+| `not_found` | 远端路径不存在，或连接名写错 | 路径用 `sftp_list` 看实际内容；连接用 `list_connections` 核对名称 |
 | `version_mismatch` | MyShell GUI 与 `myshell-mcp.exe` 不是同一版本 | 让用户用同一版本安装包重装（两者一起更新）并重启 AI 客户端；在此之前 gui 通道会被拒绝，可改用 `exec_channel: "pipe"` |
 | `internal` | 其他 | 查 `mcp-error-<日期>.log` |
 
@@ -167,10 +167,10 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 |---|---|---|
 | `running` | 仍在执行 | 继续 `ssh_wait` 或带 cursor 查询 |
 | `confirming` | 等待用户确认 | 提示用户查看 MyShell；不要重复发起 |
-| `succeeded` | 已成功结束 | 检查退出码与完整输出后继续 |
-| `failed` | 已失败结束 | 看 `error` / `error_kind`，非幂等操作先确认 |
+| `succeeded` | 已结束，退出码为 0 | 检查完整输出后继续 |
+| `failed` | 已结束但失败：远端命令返回非零退出码，或命令没能执行 | 看 `exit_code` / `error` / `error_kind`，非幂等操作先确认 |
 | `cancelled` | 已确认取消 | 不自动重试 |
-| `timed_out` | 任务运行/空闲上限已到 | 先查状态与输出；可能仍有远端进程 |
+| `timed_out` | 本次等待结束（硬超时或空闲回退先到），命令可能仍在跑 | 可能仍有远端进程；`gui` 通道会在命令真正结束时把它收敛成 `succeeded` / `failed`，用 `ssh_wait` 等待或 `ssh_status` 跟进 |
 | `unknown` | 状态无法确认 | 不当成功；结合 `possible_remote_still_running` 判断 |
 
 任务结果包含完整输出元数据：
@@ -181,10 +181,14 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 - `timed_out`：是否因运行/空闲上限结束。
 - `possible_remote_still_running`：是否仍可能存在远端进程；为 `true` 时重试或重发非幂等命令前必须确认。
 - `delivered`：命令是否已写入远端。`false` 表示什么都没发生，可以安全重试；`true` 且没有结果时先确认，非幂等命令不要盲目重发。
-- `completed`：只有确认跑完才是 `true`；`false` 时 `exit_code: null` 是未知，不是 0。
+- `completed`：确认跑完才是 `true`（`succeeded`，或带真实退出码的 `failed`）；`false` 时 `exit_code: null` 是未知，不是 0。
 - `hint`：非终态或超时时给出下一步（继续 `ssh_wait`、先 `ssh_status`、或 `ssh_cancel`）。
 
 `ssh_exec` 的 `timeout` 只结束本地等待，远端进程不会被杀。超时后先看 `delivered`：停在确认或建连阶段的命令尚未发送，GUI 侧会报 `failed` 并提示可安全重试；已发送的命令报 `timed_out`，带 `task_id`，用 `ssh_status` / `ssh_wait` 跟进。
+
+**`timed_out` 不是终点。** `gui` 通道有一条空闲回退：命令连续 12 秒没有任何输出就先返回 `timed_out`，而默认硬超时比它晚，所以长命令几乎总是先走这一条。返回之后 MyShell 继续接收该命令的输出，命令真正结束（拿到它的完成标记与退出码）时任务自动收敛成 `succeeded` 或 `failed`，并回填完整的 `stdout` 与 `exit_code`。`ssh_wait` 对这种远端仍在跑的 `timed_out` 任务会继续等，直到收敛或等待超时；收敛后的结果带 `late_settled: true`。收敛之前读到的 `stdout` 是尚未裁剪的终端原文，带 `next_cursor`，可以增量读取。
+
+**没有输出的命令，`stdout` 就是空串。** `mkdir -p`、`cd`、`systemctl restart` 这类命令正常结束时 `stdout` 为 `""`、`streams_merged: true`，不会夹带命令回显或终端控制序列。
 
 ### 终止请求：`ssh_cancel`
 

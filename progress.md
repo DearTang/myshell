@@ -12162,3 +12162,101 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | 仅升级前端或仅升级 `myshell-mcp.exe` 会导致 `exec_task_progress` 旧版回退（但已做向后兼容，不会报错也不会污染普通手工标签）。 |
 | 下一步最小可验证动作？ | 启动桌面端打开两个普通会话和一个 MCP 会话，在会话 A 开 AI 并发问，切到会话 B 确认右侧无 AI 面板且顶栏按钮未激活。 |
 | 目标是什么？ | AI 与 MCP 界面与运行状态彻底归属单个会话范畴，切换会话零串台。 |
+
+---
+
+## 阶段 303：MCP GUI 通道的返回值可信度（helper 回显切割 / 超时收敛 / 取消回执 / CLI 非交互失败，含复测修订）
+
+**需求**：一次真实部署（任务 `gui-36472-1797068386-15` 与 `-16`）暴露四个问题：① `ssh_exec` 返回 `exit=0` 但 stdout 只有 415 字节，真实输出 40 多行全在 `output.log` 里；② 部署命令跑了几分钟，任务停在 `timed_out`、`exit_code=null`，而服务端其实已经构建并重启成功，此后任务状态永不更新；③ 一条命令卡住后，`ssh_cancel` 调两次都回 `remote_exit_confirmed: false`，锁没释放，后续调用一律 `waiting_for_lock`，直到连接自己断开重连；④ `myshell-cli.exe` 在保险库锁定时静默挂死，卡满外层 45 秒工具预算，没有任何提示。
+
+**根因与实现**：
+
+1. **stdout 被吞 —— helper 行回显的位置不固定。** 旧代码 `ansiCleaned.search(/echo __MCP_DONE_/)` 取第一次出现。真实数据里 helper 行回显出现**两次**：内核 tty 在命令还在跑时就立刻回显了注入的第二行（偏移 105），shell 真正执行到它时又回显一次（偏移 2052，前面带 PS1）。切在第一次等于把整段命令输出丢掉。修复把「截 sentinel → 归一化 → 剥命令回显 → 剥 helper 回显」整条链路抽成 `terminalMarker.cleanCommandOutput`。回显其实有两种位置：命令还没跑完时，内核 tty 就把注入的第二行回显了出来（在输出之前）；瞬间完成的命令则是 shell 执行完才轮到它（在输出之后）。所以规则是「先丢掉紧跟命令回显的那一次，再截到剩下文本里第一次出现的回显行首」。第一版写的是「截到最后一次出现的行首」，只对前一种位置成立 —— 复测时 `ssh_cancel` 之后紧接着的那条命令（瞬间命令）返回了 `LOCK_RELEASED\necho __MCP_DONE_…:$?`，已按本规则修正，并用那次失败任务的真实字节固化了夹具 `after-cancel.pty`。顺带修掉一个潜在错位：旧代码用自写正则 `\x1b\[[0-9;]*[a-zA-Z]` 算可见下标，遇到 `\x1b[?2004l`（带 `?`）会把它算成可见字符，与 `stripFromAnsiPosition` 的换算结果对不上；现在统一用 `visibleTerminalText`。
+
+2. **超时任务永不收敛 —— 三条超时路径都保活监听。** 旧代码超时即 `done = true` + `stopOutput()` + `capture_end`，之后远端继续写日志也没人看。现在 `finishExec` 增加 `keepWatching`：命令已发出（`command_sent`）时保留输出订阅与 capture，监听里新增晚到分支，**只认本任务的 sentinel 结果行**（提示符回归不算，它在命令还在跑时也会出现），命中后 `settleLate` 把任务升级为 `succeeded`/`failed`、回填真实 `stdout` 与 `exit_code`、释放执行锁。保活上限为 `max_runtime_secs`，到期只收尾监听，任务保持 `timed_out`、锁继续留给 `ssh_cancel`。保活由 `startLateWatch()` 统一启动，三条超时路径共用：硬超时、12 秒空闲回退（`finalizeOutput` 的未完成分支）、调用方显式的 `idle_timeout_secs`。**第一版只接了硬超时这一条**，而前端默认硬超时是 30 秒、空闲回退是 12 秒 —— 不传 `timeout` 的日常用法下，长命令几乎总是先走空闲回退，任务照样永远停在 `timed_out`（复测用例 `ssh_run 'sleep 25; echo RUN_OK'` 等了 70 秒仍是 `timed_out`）。教训：第一轮验证全部用 `timeout: 4~5` 复现，只覆盖了少数路径，却写成了「超时收敛已修复」。
+
+3. **取消假动作 —— 三处一起改。** ① `main.rs` IPC 的 `mcp_task_cancel` 在 emit 时带上 `client_pid`（= 任务记录的 `owner_pid`，正是 GUI 执行锁的键）；② `useMcpBridge.ts` 的 `cancel_task` 分支在任务表里找不到该任务时不再静默 return，改为 `releaseMcpExecLock(connection_id, client_pid)` 按进程释放残留锁；③ `myshell-mcp.rs` 的 `ssh_cancel` 不再写完 IPC 就返回罐头 JSON，改为读 GUI 回执得到 `termination_requested`，再轮询任务记录最多 2 秒得到 `remote_exit_confirmed`，两者都如实上报并配 `hint`。
+
+4. **CLI 静默挂死 —— 非交互立即失败。** `resolve_passphrase` 在走交互提示前判断 `stdin` 与 `stdout` 是否都不是终端，是则直接报「保险库已锁定，且当前不是交互终端：请用 `--passphrase` 或环境变量 `MYSHELL_PASSPHRASE` 提供主密码」并退出。判据取「两者都不是」而非只看 stdin，避免误伤「stdin 接管道但控制台还在」的半交互用法。
+
+5. **`ssh_wait` 对 `timed_out` 立即返回（测试中发现）。** `is_terminal()` 把 `timed_out` 算作终态，循环第一次就 break。但工具描述本来就写着「等一个超时的 `ssh_exec` 到达终态」——修复前 `timed_out` 是终点所以无感，修复后它能收敛，`ssh_wait` 立刻返回就成了「等完了」的假象。现在 `timed_out` 且 `possible_remote_still_running` 时继续等，直到收敛成真实终态或等待超时。
+
+以下是复测抓到的另外四项，均为既有缺陷。复测还抓到两处与第一版修复直接相关的问题（回显残留、空闲回退未接收敛），已并入上面第 1、2 点。
+
+6. **无输出命令的 stdout 回落成 PTY 原文（既有）。** `mcp_tasks.rs` 的 `json_record` 用 `.filter(|s| !s.is_empty())` 判断「GUI 有没有给裁剪版」。`mkdir -p`、`cd`、`grep` 没匹配到这类命令的裁剪结果本来就是空串，却被当成「没给」，回落成输出文件里的命令回显、sentinel 回显和提示符。现在 `exec_gui` 任务的空串同样算一份裁剪结果；非 GUI 任务保持原规则。单测 `empty_gui_stdout_is_not_replaced_by_the_raw_pty_capture`。
+
+7. **非零退出码被标成成功（既有）。** `finalizeOutput` 只看「跑完了没」，退出码 1 也报 `succeeded` / `ok: true`；而 pipe 通道（`final_status`）对非零退出码给的是 `Failed` + `远端命令退出码 N`，本次新增的 `settleLate` 也是 `failed` —— 同一个退出码在三条路径上出现两种状态。统一到 pipe 的口径：非零即 `failed`。连带修正 `explain_task_payload` 的 `completed`：带真实退出码的 `failed` 是「跑完了，只是失败」，按文档定义应为 `true`，以前被推导成 `false`。
+
+8. **硬超时结果缺 `stdout_raw` 标记（既有，前端漏打）。** `json_record` 的注释与单测都写明「`stdout_raw` 标记的是前端来不及裁剪的超时输出，按原文给」，但前端一处都没打过这个标记，硬超时的原始缓冲一直被当成裁剪版（`streams_merged: true`、`next_cursor: null`），命令后续的进度调用方读不到。现在保活期间（硬超时与空闲回退）都带上 `stdout_raw`，收敛时 `settleLate` 整体替换成裁剪版。任务记录的 `result` 是整体替换而非合并（`mcp_task_update`），标记不会残留。
+
+9. **连接名写错报 `internal`（既有）。** `classify_error` 的 `not_found` 只认「No such file / not found / 不存在」，而这条消息写的是「未找到连接」，于是落到 `internal`，`hint` 让调用方去翻错误日志。归为 `not_found`，`hint` 同时覆盖连接名与远端路径两种情况。
+
+**改动文件**：`src/composables/terminalMarker.ts`（新增 `cleanCommandOutput`）、`src/composables/terminalMarker.test.ts`、`src/composables/__fixtures__/*.pty`（新增，真实 PTY 字节流去标识后固化，含 `after-cancel.pty`）、`src/composables/useMcpBridge.ts`、`src/vite-env.d.ts`（`*.pty?raw` 声明）、`src-tauri/src/main.rs`、`src-tauri/src/mcp_tasks.rs`、`src-tauri/src/bin/myshell-mcp.rs`、`src-tauri/src/bin/myshell-cli.rs`、`docs/mcp-integration-spec.md`、`README.md`、`RELEASE_NOTES_STAGING.md`。
+
+**验证**：
+- **真实数据回归**（`terminalMarker.test.ts` 新增 4 例，夹具取自本次失败任务的 `output/stdout.log`）：`double-echo` 可见字符 **94 → 1844**，尾部为完整的「干跑结束：以上是将要发生的变更，没有写入任何文件。」；`single-echo` 保持 890 不变（回归保护）；`timed-out` 输出为空（那一刻确实还没有任何输出，不伪造）。
+- **自动检查**（复测修订后，最后一次改动之后重跑）：`npm run test:ts` 通过；`npm run test` 27 个文件 **183** 个用例通过；`cargo test --lib mcp_tasks` 13 通过（新增 `empty_gui_stdout_is_not_replaced_by_the_raw_pty_capture`）；`cargo test --bin myshell-mcp` 63 通过；`cargo check --all-targets` 通过（警告均为既有）。
+- **测试包**：`MyShell_2.27.1-test_x64-setup.exe` 构建成功（`G:\Rust\cargo_target\release\bundle\nsis\`）。部署到 `E:\Program Files\MyShell` 的三个二进制取自**安装包解包内容**，逐个核对过校验和（旧版备份为 `*.pre2.27.1-test.<时间戳>.bak`）。
+- **真机端到端，第一轮（只覆盖了硬超时路径）**：连接 `/自用/192.168.3.30`，保险库已解锁。以下四条通过，但全部用 `timeout: 4~5` 复现，没有覆盖默认超时下先触发的空闲回退：
+  - `sleep 5; echo AFTER_SLEEP`：`output/stdout.log` 里 helper 回显出现**两次**（偏移 323 在命令输出之前、979 在提示符之后），正是用户报告的形状；返回 `stdout: "AFTER_SLEEP"`、`exit_code: 0`、`status: succeeded`，无 `echo __MCP_DONE_` 残留。
+  - `sleep 65; echo LATE_DONE` 配 `timeout: 5`：先返回 `timed_out` / `exit_code: null`；65 秒后 `ssh_status` 为 **`succeeded` / `exit_code: 0` / `stdout: "LATE_DONE"` / `late_settled: true`**。
+  - `sleep 120` 超时后 `ssh_cancel`：返回 **`remote_exit_confirmed: true`**（旧版恒为 false）；随后 `ssh_exec 'echo LOCK_RELEASED'` 正常执行，不再 `busy`。
+  - `sleep 20; echo WAIT_OK` 配 `timeout: 4` 后 `ssh_wait(timeout: 40)`：**阻塞到命令真正结束**，返回 `succeeded` / `exit_code: 0` / `stdout: "WAIT_OK"` / `wait_timed_out: false`。
+- **CLI 非交互**：新 `myshell-cli.exe list --json` 在管道环境下 **121ms 退出**并给出明确提示；旧版同一命令打印「MyShell 主密码: 」后**一直挂到被强杀**（8.4s 仍未退出）。
+- **MCP 握手**：`initialize` 回 `2025-06-18`、`tools/list` 26 个工具。
+- **复测，第一遍（第一版产物，15 项里 11 通过）**：抓到四处真问题 —— `ssh_run 'sleep 25; echo RUN_OK'` 等了 70 秒仍是 `timed_out`（空闲回退路径没接收敛）；`ssh_cancel` 之后的下一条命令 stdout 残留 `echo __MCP_DONE_…:$?`（第一版引入的回归）；退出码 1 报 `succeeded` 且 stdout 是 PTY 原文；无输出命令的 stdout 是 PTY 原文。另有两项是复测脚本自身的断言写错（`busy` 的返回本来就带 `task_id`；`ssh_run` 的首个返回本来不含 `kind`），产品行为无误。
+- **复测，第二遍（最终产物，22 项全部通过）**：同一个独立 MCP 客户端进程、同一条连接。与第一遍相比新增或改判的用例：
+  - 默认超时下 `sleep 20; echo IDLE_OK; sleep 6; echo IDLE_TAIL`：第 **12.3 秒**因空闲回退先返回 `timed_out`（`merged=false`，带 `next_cursor`）；第 21 秒用游标增量读到恰好 `"IDLE_OK\r\n"`（命令还在跑）；`ssh_wait` 随后收敛为 `succeeded` / `exit_code: 0` / `stdout: "IDLE_OK\nIDLE_TAIL"` / `late_settled: true` / `merged=true`。
+  - `ssh_run 'sleep 25; echo RUN_OK'`（gui 通道，空闲回退路径）：`ssh_wait` 25.5 秒后收敛为 `succeeded`，stdout 干净。
+  - `ssh_run` 配 `idle_timeout_secs: 3`（第三条超时路径）：同样收敛为 `succeeded`。
+  - `sleep 3; echo A | grep ZZZ_NO_MATCH`：`failed` / `exit_code: 1` / `stdout: ""` / `error: "远端命令退出码 1"` / `result.ok: false`。
+  - `sleep 3; true`：`succeeded` / `stdout: ""` / `streams_merged: true`。
+  - 取消后的 `echo LOCK_RELEASED`：`stdout` 恰为 `"LOCK_RELEASED"`，无回显残留。
+  - 连接名写错：`error_kind: "not_found"`，`hint` 指向 `list_connections`。
+  - 其余（双次回显形状、60 行逐行精确、持锁期间 `busy`、取消回执、连续命令不串台、取消后不被晚到结果覆盖、两万行输出）保持通过。另外用常驻 MCP 通道抽查了 pipe 与 gui 各一条。
+
+**取舍**：
+- 晚到收敛只认 sentinel 结果行，不认提示符回归：后者在命令仍在跑时也会出现，据此放锁会让第二条命令注入同一 PTY。
+- 保活到 `max_runtime_secs` 而非固定值：调用方已经能通过该参数下调，不需要再引入第二个上限。
+- `ssh_cancel` 加最多 2 秒轮询：换来 `remote_exit_confirmed` 有真实含义；等不到就如实回 false 并提示继续 `ssh_status`，不假装成功。
+- **没动 `ssh_run` 的通道**。它在 `show_in_gui` 开启时仍复用 gui 通道（`myshell-mcp.rs:3420`），与 `ssh_exec` 抢同一把锁。改走 pipe 能一并解决锁争用与截断，但会破坏「AI 的命令用户都看得见」这条既有前提，属于设计变更，不混进这次缺陷修复。
+- 夹具扩展名用 `.pty` 而非 `.log`：仓库 `.gitignore` 有 `*.log`，用 `.log` 的夹具根本提交不上去。
+- **非零退出码统一成 `failed`，而不是反过来把 `settleLate` 改成 `succeeded`**：pipe 通道的既定口径就是非零即失败，`missing_exit_code_never_reports_succeeded` 的精神也是「命令类任务不能被误标成功」。只看 `status` 的调用方以前会把 `exit 1` 当成功，这是更危险的一侧。
+- **空串只在 `exec_gui` 任务上算裁剪结果**：pipe 任务的 `result` 里同时有 `stdout` 与 `stderr` 两个键，若不分任务类型一律把空串当裁剪版，pipe 任务没有 stdout 时顶层的 `stderr` 会被清空。
+- **保活期间输出按原文给，而不是继续给裁剪版**：命令还在跑时裁剪版是冻结的，调用方看不到后续进度；原文虽然有终端噪音，但带游标、能增量读，与硬超时原本的设计一致。收敛后整体替换回裁剪版。
+- **取消之后的下一条命令回显位置不稳定**：三次真机复测里只有第一遍那一次出现了「两次回显且都在输出之后」的形状，后两遍都是一次回显。该形状由那次失败任务的真实字节固化为夹具钉住，真机上没有再次复现。
+- **`completed` 的口径跟着改**：带真实退出码的 `failed` 现在是 `completed: true`。这同时改变了 pipe 通道失败任务的 `completed`（以前是 `false`）—— 文档对 `completed` 的定义是「是否确认跑完」，以前那个值是错的。
+
+**五问重启检查（阶段 303）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修掉 MCP GUI 通道九个返回值不可信的缺陷，又补了三条（大输出的落盘开销、完成判定的扫描量、会话断开后任务不收尾）：前两条已在真机上验证（两万行输出 29 秒 → 4 秒），第三条已构建部署但尚未在真机上验证。 |
+| 我想去哪里？ | 把这批改动并入下一次发布；解锁后补验「会话断开收尾」这一条；`ssh_run` 通道改造单独一批做。 |
+| 我要去哪里？ | 若线上仍出现输出截断或夹带回显，先看 `mcp-tasks/<task>/output/stdout.log` 里 helper 回显的出现次数与位置，再判断是解析问题还是捕获问题。 |
+| 什么可能导致偏离？ | ① 句柄缓存只在闲置 5 分钟或 32 个任务上限时关闭，极端情况下任务目录被外部删除而句柄仍在，下次写入会失败并自愈（清缓存后重开）；② `client_pid` 在旧版 MCP 二进制上缺失，`releaseMcpExecLock` 会退化为释放该连接的全部锁；③ 夹具是去标识后的副本，若日后 PTY 形状变化（比如 shell 换成 fish）需要重新采样；④ 会话断开收尾依赖 `ssh_closed` 事件，建会话与事件订阅之间的窗口极窄但没有兜底。 |
+| 下一步最小可验证动作？ | 解锁保险库后重跑 `F:/tmp/mcp-retest-extra.mjs`：客户端退出 8 秒后，旧任务应从 `timed_out` 变成 `unknown`（`possible_remote_still_running: true`），新客户端同连接命令仍正常。 |
+| 目标是什么？ | 调用方拿到的 stdout / exit_code / 取消结果与远端实际发生的事一致，不必再靠翻日志和时间戳二次确认。 |
+
+**复测中未定性的观测（第三次复测后已定性并修复）**：`gui` 通道处理大输出时耗时明显偏长 —— 同一条 `sleep 2; seq 1 20000`，`pipe` 通道 2.8 秒，`gui` 通道四次读数 7.6、17.0、17.0、29.1 秒。定性过程与结论见下面「第三遍复测」。
+
+---
+
+### 阶段 303 补记：第三遍复测（两条性能路径 + 会话断开收尾）
+
+**起因**：第二次复测收尾时把「`gui` 通道大输出慢」列为未定性观测，把「保活期间会话被关闭」列为未检查。第三次复测专门补这两项，结果三项都落了地。
+
+**一、大输出慢的真因是落盘，不是前端扫描。** 先用微基准按「每行一个分片」模拟前端热路径，量出 `findMarkerResult` 每片重扫缓冲尾部 64 KB（两万行 26 秒）、`detectContinuation` 每片对整条缓冲做三次正则替换（7.9 秒），据此把前端改成增量扫描并把各种逐片检测收到最近 8 KB 的尾部缓冲。但只改前端之后真机 T11 仍是 20.4 秒 —— 前端收到的是节流后的事件（16 KB / 16 ms），我在微基准里假设的「每行一片」对前端不成立。真正的瓶颈在 Rust 侧：`ssh.rs` 的读取循环每收到一个分片就同步调用 `capture_session_output`，而 `TaskStore::append_output` 每次都要 `ensure_output_dir`（建目录、两次权限收窄、存在性检查）再打开 `stdout.log` 与 `output.log` 写入关闭。`output.log` 每次追加一条 `[stdout] ` 前缀，数前缀就知道分片数：两万行的命令 1624 次，60 行的循环 90 次。临时基准量出 `append_output` **每次 2.66 毫秒**，1624 次就是四秒多，且这段同步 IO 跑在读取循环里，会反过来拖慢远端输出。
+
+**修法**：按输出目录缓存追加句柄（`OUTPUT_FILES`，键是目录而不是 `TaskStore` 实例，因为 GUI 进程里落盘与前端追加是两个实例、同一批文件），「建目录、收权限」只在首次打开时做；闲置 5 分钟或超过 32 个任务时关闭最久没用的；过期清理与 `capture_end` 之前显式关句柄（Windows 上文件打开期间目录删不掉）。每次落盘从 2.66 毫秒降到约 0.1 毫秒。真机同一条命令：**29.1 秒 → 4.1 秒**，脚本内计时 3.3 秒。
+
+**二、前端那两处仍保留。** 微基准里「每行一片」的到达方式对 Rust 捕获成立、对前端不成立，所以前端优化的真机收益没有数据支持；但把热路径从「与缓冲大小成正比」改成「与新增数据成正比」是结构上更对的实现，等价性由单测逐片对照旧实现钉住（同一片命中、同一组下标与退出码、结果行在任意位置被切断、缓冲截短后重扫），真机 22 项复测通过，因此保留。
+
+**三、会话断开后任务不收尾。** 补充复测用「杀掉 / 正常退出 MCP 客户端」构造出保活期间会话消失的情形：新客户端的同连接命令正常（残留任务不会卡住别人，执行锁本身有 40 秒过期自愈），但旧任务停在 `timed_out` + `possible_remote_still_running: true`，`ssh_wait` 要等满自己的超时，实际远端进程早已随会话断开。现在订阅 `ssh_closed`，会话一断就把任务收成 `unknown` / `possible_remote_still_running: true` 并立即放开执行锁，命令还没发出去时文案另说。运行中（非保活）断开也走同一条路径，不必先等 12 秒空闲回退再进 24 小时保活。
+
+**验证**：
+- 前端：`npm run test:ts` 通过；`npm run test` 27 个文件 **186** 个用例通过（新增 `createMarkerScanner` 三例）。
+- Rust：`cargo test --lib mcp_tasks` **16** 通过（新增三条：每次调用仍是一条带流前缀的记录且两个流分开、输出文件写过之后过期目录仍能删掉、两个实例共享同一批文件一边写一边读得到）；`cargo test --bin myshell-mcp` 63 通过；`cargo check --all-targets` 通过。
+- 微基准（临时，量完删除）：`append_output` 每次 2.66 毫秒 → 0.11 毫秒；增量扫描两万行 0.95 秒、六万行 2.4 秒、二十万行 7.6 秒（旧实现两万行 37 秒），三个规模下命中下标与期望值一致。
+- 真机（部署安装包解包内容后）：主复测 **22 项全部通过**，T11 从 29.1 / 20.4 秒降到 **4.1 秒**（同一常驻通道实测）与 3.3 秒（脚本内）。补充复测 4 项通过：取消之后的下一条命令连测 6 轮全部干净（helper 回显 6 轮都是 1 次，第一遍那次两次回显的形状仍未再复现，靠真实字节夹具钉住）；客户端正常退出与被杀 85 秒后，新客户端同连接命令均正常。
+- **未完成**：会话断开收尾这条改动构建部署后，保险库处于锁定状态且两分钟内无人解锁，因此**没有在真机上验证**；上一轮的验证（客户端退出/被杀后旧任务停在 `timed_out`）是可以复现该缺陷的用例，需要解锁后重跑 `F:/tmp/mcp-retest-extra.mjs` 确认旧任务变成 `unknown`。

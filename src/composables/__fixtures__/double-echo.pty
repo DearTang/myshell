@@ -1,0 +1,45 @@
+cd /home/alice && chmod +x deploy-bundle.sh && DRY_RUN=1 bash deploy-bundle.sh 2>&1 | tail -40
+[?2004l]3008;start=a04d5f1a-6b6a-4cdf-808a-f59c350e9ac3;type=command;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2246885;cwd=/home/alice\]133;C;]1337;SetUserVar=AAAAAAAA_PROG=Y2QgL2hvbWUvYXJndXMgJiYgY2htb2QgK3ggZGVwbG95LWJ1bmRsZS5zaCAmJiBEUllfUlVOPTEg]1337;SetUserVar=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAecho __MCP_DONE_euv2ee4gdzj__:$?
+    删除：web/dist/assets/css-Mp2iy9Pu.js
+    删除：web/dist/assets/css-CsffRkYf.js
+    删除：web/dist/assets/css-CPzFeCNt.js
+    删除：web/dist/assets/css-BSEXQNLO.js
+    删除：web/dist/assets/cron-BcoFRJce.js
+    删除：web/dist/assets/auth-lgEa6Xb8.js
+    删除：web/dist/assets/UploadPlugin-puOwz6pQ.js
+    删除：web/dist/assets/SecretEditor-BIfGk8wh.js
+    删除：web/dist/assets/SchemaParams-DXto9cYS.css
+    删除：web/dist/assets/SchemaParams-BBqpS3Vi.js
+    删除：web/dist/assets/PanelPage-CQbnweP2.js
+    删除：web/dist/assets/PanelPage-Be2lA1cO.css
+    删除：web/dist/assets/MyToggle-DasSb6fG.js
+    删除：web/dist/assets/MySelect-DdxLHBcw.js
+    删除：web/dist/assets/MyInput-DE3-jZkJ.js
+    删除：web/dist/assets/MyDialog-BDk3kYQD.js
+    删除：web/dist/assets/MyDataTable-Ck5dZRDt.js
+    删除：web/dist/assets/MyCheckbox-daHCJuuP.js
+    删除：web/dist/assets/InstallFromRepo-rwFN7TiW.js
+    删除：web/dist/assets/InstallFromRepo-B4sP3cWe.css
+    删除：web/dist/assets/ChangelogView-UI_lgEF1.js
+    删除：web/dist/assets/500-pY_3jK-s.js
+    删除：web/dist/assets/404-CndSndqZ.js
+    删除：web/dist/assets/403-DPgrDBQr.js
+    /home/alice/omnido/：变更 651 项，删除 56 项
+    /home/alice/omnido/plugins/analytics/：变更 19 项，删除 0 项
+    /home/alice/omnido/plugins/autowrite-otc/：变更 16 项，删除 0 项
+    /home/alice/omnido/plugins/checkin/：变更 9 项，删除 0 项
+    /home/alice/omnido/plugins/cleaner/：变更 5 项，删除 0 项
+    /home/alice/omnido/plugins/dumate/：变更 11 项，删除 0 项
+    /home/alice/omnido/plugins/lobster/：变更 10 项，删除 0 项
+    /home/alice/omnido/plugins/minimax/：变更 14 项，删除 0 项
+    /home/alice/omnido/plugins/notifier/：变更 9 项，删除 0 项
+    /home/alice/omnido/plugins/qoder/：变更 10 项，删除 0 项
+    /home/alice/omnido/plugins/template/：变更 11 项，删除 0 项
+    /home/alice/omnido/plugins/traework/：变更 12 项，删除 0 项
+    /home/alice/omnido/plugins/workbuddy/：变更 13 项，删除 0 项
+    /home/alice/omnido/plugins/yutto/：变更 15 项，删除 0 项
+
+干跑结束：以上是将要发生的变更，没有写入任何文件。
+]133;D;0;aid=2246885]133;A;cl=m;aid=2246885]1337;SetUserVar=AAAAAAAA_PROG=]1337;SetUserVar=AAAAAAAA_USER=YXJndXM=]1337;SetUserVar=AAAAAAAA_IN_TMUX=MA==]1337;SetUserVar=AAAAAAAA_HOST=YXJndXMtU0VSOQ==]7;file://alice-ser9/home/alice/\]3008;end=a04d5f1a-6b6a-4cdf-808a-f59c350e9ac3;exit=success\]3008;start=9aa68f2d-d9cc-4708-aecb-c3978a082e67;type=shell;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2246885;cwd=/home/alice\[?2004h]133;P;k=i]0;alice@alice-SER9: ~[01;32malice@alice-SER9[00m:[01;34m~[00m$ ]133;Becho __MCP_DONE_euv2ee4gdzj__:$?
+[?2004l]3008;start=196d1d85-48c2-4209-862c-f7af6a0e2958;type=command;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2246885;cwd=/home/alice\]133;C;]1337;SetUserVar=AAAAAAAA_PROG=ZWNobyBfX01DUF9ET05FX2V1djJlZTRnZHpqX186JD8=__MCP_DONE_euv2ee4gdzj__:0
+]133;D;0;aid=2246885]133;A;cl=m;aid=2246885]1337;SetUserVar=AAAAAAAA_PROG=]1337;SetUserVar=AAAAAAAA_USER=YXJndXM=]1337;SetUserVar=AAAAAAAA_IN_TMUX=MA==]1337;SetUserVar=AAAAAAAA_HOST=YXJndXMtU0VSOQ==]7;file://alice-ser9/home/alice/\]3008;end=196d1d85-48c2-4209-862c-f7af6a0e2958;exit=success\]3008;start=9aa68f2d-d9cc-4708-aecb-c3978a082e67;type=shell;machineid=00000000000000000000000000000000;user=alice;hostname=alice-SER9;bootid=000000000000000000000000000000000000;pid=2246885;cwd=/home/alice\[?2004h]133;P;k=i]0;alice@alice-SER9: ~[01;32malice@alice-SER9[00m:[01;34m~[00m$ ]133;B

@@ -7210,7 +7210,10 @@ fn handle_ipc_connection(
                                 match store.patch(&task_id, |r| r.cancel_requested = true) {
                                     Ok(record) => {
                                         if let Some(conn_id) = record.connection_id {
-                                            let _ = ipc_handle.emit("mcp-gui-command", serde_json::json!({"action": "cancel_task", "task_id": task_id, "connection_id": conn_id}));
+                                            // owner_pid = 创建该记录的 MCP 客户端进程，正是 GUI 侧
+                                            // 执行锁的键（`连接:pid`）。带上它，GUI 才能在任务表
+                                            // 已经没有这条任务时仍按进程释放残留锁。
+                                            let _ = ipc_handle.emit("mcp-gui-command", serde_json::json!({"action": "cancel_task", "task_id": task_id, "connection_id": conn_id, "client_pid": record.owner_pid}));
                                         }
                                         let _ = writeln!(reader.get_mut(), "{{\"ok\":true,\"termination_requested\":true}}");
                                     }

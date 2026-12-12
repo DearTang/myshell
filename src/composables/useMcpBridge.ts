@@ -16,6 +16,7 @@ import {
   mcpCheckSessionAllowed,
   mcpSetSessionAllowed,
   mcpTaskUpdate,
+  onSshClosed,
   onSshOutput,
   readFileBase64,
   saveScreenshot,
@@ -39,7 +40,6 @@ import {
 } from "../store/sessions";
 import { showMcpConfirm, setMcpSessionAllowed, mcpSessionAllowed, ui } from "../store/ui";
 import { captureTerminalToDataUrl } from "../utils/screenshot";
-import { stripFromAnsiPosition } from "../utils/ansi";
 import { execHardTimeoutOutcome, execWatchdogOutcome } from "./mcpExecTimeout";
 import {
   matchesMcpSession,
@@ -47,7 +47,12 @@ import {
   upsertMcpActivity,
   type McpActivityEntry,
 } from "./mcpActivity";
-import { findMarkerResult, promptReturned, visibleTerminalText } from "./terminalMarker";
+import {
+  cleanCommandOutput,
+  createMarkerScanner,
+  promptReturned,
+  visibleTerminalText,
+} from "./terminalMarker";
 import type { ConnectionConfig, Tab } from "../api";
 
 interface McpGuiCommand {
@@ -594,7 +599,15 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     // ── cancel_task：只中断该 task_id 本次 exec 绑定的会话 ──
     if (action === "cancel_task" && event.payload.task_id) {
       const task = mcpExecTasks.get(event.payload.task_id);
-      if (task && task.connectionId === connection_id) task.cancel();
+      if (task && task.connectionId === connection_id) {
+        task.cancel();
+        return;
+      }
+      // 任务表里已经没有它（超时后标签被关、GUI 重启过、或已正常收尾），但锁
+      // 可能还在。旧实现在这里静默 return，MCP 那头却已经回「取消已请求」——
+      // 锁永远不释放，后续调用一直 busy，直到连接自己断开重连。
+      // 按连接 + MCP 客户端进程释放，不误伤同连接上其他客户端的锁。
+      releaseMcpExecLock(connection_id, event.payload.client_pid);
       return;
     }
 
@@ -948,6 +961,11 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       let settled = false;
       let cancelRequested = false;
       let cancelSent = false;
+      // 超时后的晚到收敛开关：命令确实发出去了（command_sent）才保活。
+      // 声明在外层，因为 finishExec 的取消闭包要能把它关掉。
+      let lateWatch = false;
+      let stopLateWatch: (() => void) | null = null;
+      let commandSentAt = 0;
       // 兜底看门狗句柄：在 finishExec 之前声明，任何完成路径都能取消它。
       let watchdog: number | undefined;
       // 输出订阅的解绑钩子，由 runExec 在挂好监听后装入。finishExec 统一调用它，
@@ -956,23 +974,30 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       let stopCommandTimer: (() => void) | undefined;
       // exit_code 允许 null：空闲回退时命令「是否跑完」未确认，如实上报 null
       // 而不是默认 0。completed 缺省视为 true（快命令的正常路径不带该字段）。
-      const finishExec = (result: {
-        ok: boolean;
-        stdout?: string;
-        exit_code?: number | null;
-        completed?: boolean;
-        error?: string;
-        status?: "succeeded" | "failed" | "cancelled" | "timed_out" | "unknown";
-        phase?: string;
-        possible_remote_still_running?: boolean;
-        output_truncated?: boolean;
-      }) => {
+      const finishExec = (
+        result: {
+          ok: boolean;
+          stdout?: string;
+          exit_code?: number | null;
+          completed?: boolean;
+          error?: string;
+          status?: "succeeded" | "failed" | "cancelled" | "timed_out" | "unknown";
+          phase?: string;
+          possible_remote_still_running?: boolean;
+          output_truncated?: boolean;
+          stdout_raw?: boolean;
+        },
+        opts?: { keepWatching?: boolean },
+      ) => {
         if (settled) return;
         clearTimeout(watchdog);
         stopCommandTimer?.();
         settled = true;
-        stopOutput?.();
-        if (taskSessionId && taskId) {
+        // keepWatching：硬超时后继续收输出，等本任务的 sentinel 结果行迟到。
+        // 输出订阅与 capture 都不结束，否则晚到的结果行永远读不到。
+        const keep = opts?.keepWatching === true;
+        if (!keep) stopOutput?.();
+        if (!keep && taskSessionId && taskId) {
           void mcpTaskUpdate({ task_id: taskId, session_id: taskSessionId, capture_end: true });
         }
         // 超时不是结束：命令可能仍占着这个终端。锁和取消句柄都留着，下一条
@@ -994,6 +1019,10 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
               const sessionId = taskSessionId;
               mcpExecTasks.delete(taskId);
               mcpExecLocks.delete(processKey);
+              // 用户明确取消：同时停掉硬超时后的晚到收敛，否则迟到的 sentinel
+              // 结果行会把刚写入的 cancelled 覆盖成 succeeded / failed。
+              lateWatch = false;
+              stopLateWatch?.();
               if (!sessionId) return;
               void sshSend(sessionId, "\x03")
                 .then(() => {
@@ -1212,13 +1241,15 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // 前缀且永不执行。正常执行时该行前缀是 PS1（`user@host:~$ `），`>`
         // 不在行首 —— 这就是判别式。命中即补 Ctrl+C 清场并快速失败，而不是
         // 让后续每条命令都静默失效（反馈 P0-2）。
+        // 先截尾部再剥转义：只关心最后 4KB，却对整个缓冲做三次替换的话，远端
+        // 每行触发一次回调时两万行输出要多花 8 秒。
         const detectContinuation = (buf: string): boolean =>
           /(?:^|\n)>\s*echo __MCP_DONE_/.test(
             buf
+              .slice(-4096)
               .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, "")
               .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
-              .replace(/\r/g, "")
-              .slice(-4096),
+              .replace(/\r/g, ""),
           );
 
         // 「提示符是否已回归」的判定在 terminalMarker.promptReturned：zsh +
@@ -1232,96 +1263,177 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // 此时升级为 completed=true（exit_code 仍是 null，不假装是 0）。
         const finalizeOutput = (exitCode: number | null, completed: boolean) => {
           done = true;
-          let stdout = outputBuf;
-          const sentinelRe = new RegExp(sentinel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ":(\\d+)");
-          const sentinelMatch = stdout.match(sentinelRe);
-          if (sentinelMatch && sentinelMatch.index !== undefined) {
-            stdout = stdout.slice(0, sentinelMatch.index);
-          }
-
-          stdout = stdout.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-          stdout = stdout.replace(/\n+$/, "");
-          const lastNl = stdout.lastIndexOf("\n");
-          const lastLine = stdout.slice(lastNl + 1);
-          if (lastLine && /[#$]\s*$/.test(lastLine)) {
-            stdout = stdout.slice(0, lastNl);
-          }
-
-          // 剥命令回显：定位命令文本本身，取其后整行之后的内容
-          let start = stdout.indexOf(command);
-          if (start >= 0) {
-            start += command.length;
-            const lineEnd = stdout.indexOf("\n", start);
-            stdout = lineEnd >= 0 ? stdout.slice(lineEnd + 1) : "";
-          } else {
-            const lines = stdout.split("\n");
-            if (lines.length > 0 && command.startsWith(lines[0].trim())) {
-              lines.shift();
-            }
-            stdout = lines.join("\n");
-          }
-
-          // 剥 sentinel helper 行回显：用去 ANSI 副本定位，再按可见位置回原串切割
-          const ansiCleaned = stdout.replace(/\x1b\]\d+;.*?(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
-          const helperIdx = ansiCleaned.search(/echo __MCP_DONE_/);
-          if (helperIdx >= 0) {
-            const lineStart = ansiCleaned.lastIndexOf("\n", helperIdx);
-            const cutVisible = lineStart >= 0 ? lineStart : helperIdx;
-            stdout = stripFromAnsiPosition(stdout, cutVisible);
-          }
-          // 刻意不清 ANSI：AI 看到的颜色与终端一致
-          stdout = stdout.replace(/^\n+/, "").replace(/\n+$/, "");
+          // 截 sentinel、剥命令回显与 helper 行回显统一在 terminalMarker：
+          // helper 行必须取最后一次出现，取第一次会把整段输出切掉（阶段 303）。
+          // 刻意不清 ANSI：AI 看到的颜色与终端一致。
+          const stdout = cleanCommandOutput(outputBuf, command, sentinel);
 
           // 兜底走到这里（sentinel 未采到）时再给一次诚实判定：提示符已回归
           // 就说明命令跑完了。exit_code 仍按 null 上报（未知，不是 0）。
           if (!completed && commandSent && promptReturned(outputBuf)) completed = true;
 
+          // 非零退出码就是失败，与 pipe 通道、与下面的 settleLate 同一个口径。
+          // 以前只看「跑完了没」，exit 1 也报 succeeded / ok: true，只看 status 的
+          // 调用方会把失败当成功。
+          const failed = completed && exitCode !== null && exitCode !== 0;
           // 提示符回归能确认命令已结束，但拿不到退出码：源头上报 unknown 而非
           // succeeded，与 Rust 侧 mcp_tasks 的任务状态口径保持一致。
-          let resolvedStatus: "succeeded" | "timed_out" | "unknown" = "succeeded";
+          let resolvedStatus: "succeeded" | "failed" | "timed_out" | "unknown" = "succeeded";
           if (!completed) resolvedStatus = "timed_out";
           else if (exitCode === null) resolvedStatus = "unknown";
-          finishExec({
-            ok: completed,
-            status: resolvedStatus,
-            phase: completed ? "completed" : "timed_out",
-            possible_remote_still_running: !completed,
-            stdout,
-            // 退出码永远是「已知就上报，未知就 null」：未确认完成 → null；
-            // 确认完成但 sentinel 没采到退出码（提示符回归兜底）→ 仍是 null。
-            // 默认成 0 会把「没等到结果」伪装成干净成功。
-            exit_code: completed ? exitCode : null,
-            completed,
-            ...(!completed ? { error: "未能确认命令完成，远端进程可能仍在运行" } : {}),
-          });
+          else if (failed) resolvedStatus = "failed";
+          // 没确认完成、命令又发出去了：它多半还在跑，保留监听等它的 sentinel
+          // 结果行迟到（规则见 startLateWatch）。默认超时 30s、空闲回退 12s，
+          // 长命令几乎总是先走到这里，而不是硬超时。
+          const keep = !completed && commandSent;
+          if (keep) startLateWatch();
+          finishExec(
+            {
+              ok: completed && !failed,
+              status: resolvedStatus,
+              phase: completed ? "completed" : "timed_out",
+              possible_remote_still_running: !completed,
+              stdout,
+              // 退出码永远是「已知就上报，未知就 null」：未确认完成 → null；
+              // 确认完成但 sentinel 没采到退出码（提示符回归兜底）→ 仍是 null。
+              // 默认成 0 会把「没等到结果」伪装成干净成功。
+              exit_code: completed ? exitCode : null,
+              completed,
+              ...(failed ? { error: `远端命令退出码 ${exitCode}` } : {}),
+              ...(!completed ? { error: "未能确认命令完成，远端进程可能仍在运行" } : {}),
+              // 保活期间按输出文件原文给（带 cursor 可增量读命令后续的进度），
+              // 与硬超时同一种呈现；收敛时 settleLate 会整体替换成裁剪版。
+              ...(keep ? { stdout_raw: true } : {}),
+            },
+            keep ? { keepWatching: true } : undefined,
+          );
         };
 
+        // 硬超时后的晚到收敛：只认「本任务的 sentinel 结果行」，提示符回归不算。
+        // 提示符在命令还在跑时也可能出现（PS2、慢插件重绘），据此放锁会让下一条
+        // 命令插进同一个 PTY —— 那正是这次要修的锁死问题的反面。
+        const stopLateCapture = () => {
+          if (taskSessionId && taskId) {
+            void mcpTaskUpdate({ task_id: taskId, session_id: taskSessionId, capture_end: true });
+          }
+        };
+        const settleLate = (exitCode: number) => {
+          if (!lateWatch) return;
+          lateWatch = false;
+          stopLateWatch?.();
+          stopOutput?.();
+          stopLateCapture();
+          mcpExecLocks.delete(processKey);
+          if (taskId) mcpExecTasks.delete(taskId);
+          const ok = exitCode === 0;
+          const stdout = cleanCommandOutput(outputBuf, command, sentinel);
+          updateTask({
+            status: ok ? "succeeded" : "failed",
+            phase: "completed",
+            possible_remote_still_running: false,
+            result: {
+              ok,
+              status: ok ? "succeeded" : "failed",
+              phase: "completed",
+              completed: true,
+              exit_code: exitCode,
+              stdout,
+              command_sent: true,
+              executed_in: "gui",
+              late_settled: true,
+              ...(ok ? {} : { error: `命令在超时后才结束，退出码 ${exitCode}` }),
+            },
+          });
+        };
+        // 保活到期：只收尾监听与 capture，任务状态保持 timed_out（远端确实没在
+        // 这段时间内给出结果行），锁继续留给 ssh_cancel。
+        const endLateWatch = () => {
+          if (!lateWatch) return;
+          lateWatch = false;
+          stopOutput?.();
+          stopLateCapture();
+        };
+        // 开始晚到收敛：保留输出订阅，最多等到命令跑满 max_runtime_secs。硬超时、
+        // 12 秒空闲回退、调用方的 idle_timeout 三条超时路径共用 —— 漏掉任何一条，
+        // 那条路径上的任务就会永远停在 timed_out（阶段 303 第一版只接了硬超时）。
+        const startLateWatch = () => {
+          lateWatch = true;
+          const lateTimer = window.setTimeout(
+            () => endLateWatch(),
+            Math.max(1000, maxRuntimeMs - (Date.now() - commandSentAt)),
+          );
+          stopLateWatch = () => clearTimeout(lateTimer);
+        };
+        // 会话断了（标签被关、网络断开、MCP 客户端退出）：远端命令的结果再也采
+        // 不到。不收尾的话，运行中的任务会走空闲回退再进 24 小时保活，一直停在
+        // 「可能在跑」，调用方只能等自己的超时。收成 unknown：跑没跑完不知道，
+        // 远端进程可能还在，不能让调用方按「已结束」处理。
+        const settleDisconnected = () => {
+          if (settled) return;
+          done = true;
+          lateWatch = false;
+          stopLateWatch?.();
+          const stdout = cleanCommandOutput(outputBuf, command, sentinel);
+          finishExec({
+            ok: false,
+            status: "unknown",
+            phase: "unknown",
+            possible_remote_still_running: commandSent,
+            completed: false,
+            exit_code: null,
+            stdout,
+            // 命令没跑完就断了，原文比裁剪版更完整。
+            stdout_raw: true,
+            error: commandSent
+              ? "连接已断开，无法确认命令结果（远端进程可能仍在运行）"
+              : "连接在命令发送前就断开了，命令未执行",
+          });
+          // 会话已经没了，锁没有意义：不放掉的话同连接的下一条命令要等它过期。
+          mcpExecLocks.delete(processKey);
+          if (taskId) mcpExecTasks.delete(taskId);
+        };
+
+        const scanForMarker = createMarkerScanner(sentinel);
+        // 逐片检测只看最近 8KB，不碰 outputBuf：索引一条不断追加的长字符串，每片
+        // 都会触发一次整串拷贝，远端每行触发一次回调时输出越长越卡（实测六万行
+        // 光拷贝就要 10 秒）。outputBuf 只在收尾时整体读一次。
+        let tailText = "";
+        const unlistenClosed = await onSshClosed(sessionId, () => settleDisconnected());
         const unlistenOutput = await onSshOutput(sessionId, (data) => {
-          if (done) return;
+          if (done && !lateWatch) return;
           lastDataAt = Date.now();
           if (idleTimeoutMs > 0) idleDeadline = Date.now() + idleTimeoutMs;
           const chunk = decoder.decode(data, { stream: true });
           outputBuf += chunk;
+          tailText = (tailText + chunk).slice(-8192);
 
           const MAX_OUTPUT = 4 * 1024 * 1024;
           if (outputBuf.length > MAX_OUTPUT) {
             outputBuf = outputBuf.slice(-MAX_OUTPUT);
+            scanForMarker.reset(outputBuf.length);
+          }
+          const found = scanForMarker.scan(chunk);
+
+          // 晚到收敛：只认本任务的 sentinel 结果行。
+          if (done) {
+            if (found) settleLate(found[1]);
+            return;
           }
 
-          if (!sawSentinelEcho && outputBuf.includes(`echo ${sentinel}`)) {
+          if (!sawSentinelEcho && tailText.includes(`echo ${sentinel}`)) {
             sawSentinelEcho = true;
           }
           if (!sawCommandEcho) {
-            // 只扫尾部 8KB：回显一旦出现就停，避免大输出命令每帧全量归一化。
+            // 回显一旦出现就停。
             const probe = command.split(/\r?\n/)[0].trim().slice(0, 120);
-            const visible = visibleTerminalText(outputBuf.slice(-8192));
+            const visible = visibleTerminalText(tailText);
             if (probe && visible.includes(probe)) sawCommandEcho = true;
           }
 
           // 续行自愈：一旦看到 sentinel 回显带 `> ` 前缀，说明 shell 仍停在
           // PS2（上一条命令引号未闭合）。此时发 Ctrl+C 清场并直接失败——
           // 继续等只会让每条命令都静默失效（反馈 P0-2：连续 7 次全部进 `>`）。
-          if (!done && detectContinuation(outputBuf)) {
+          if (!done && detectContinuation(tailText)) {
             // This is the pre-existing PS2 recovery path, not timeout handling.
             sshSend(sessionId, "\x03").catch(() => {});
             finishExec({
@@ -1337,18 +1449,16 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
           // 折行容错匹配：回显被 readline 折行时会插入光标移动转义，
           // 直接在原始串上匹配结果行会脱靶（terminalMarker 负责剥离）。
-          const found = findMarkerResult(
-            outputBuf,
-            Math.max(0, outputBuf.length - 64 * 1024),
-            sentinel,
-          );
           if (!found) return;
           const [matchIndex, exitCode] = found;
           outputBuf = outputBuf.slice(0, matchIndex);
           finalizeOutput(exitCode, true);
         });
         // 监听已挂好 —— 交给 finishExec 统一解绑（看门狗/硬超时/正常收尾都走它）。
-        stopOutput = unlistenOutput;
+        stopOutput = () => {
+          unlistenOutput();
+          unlistenClosed();
+        };
 
         // 硬超时计时器必须先于「发命令」注册：sshSend 自身失败时旧代码会直接
         // 抛出，两条 setInterval 与硬超时全都还没挂上——前端从此对这条请求永久
@@ -1377,13 +1487,26 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             done = true;
             // Timeout is not termination: leave the remote process alone so a
             // later cancel_task can target it without racing an automatic Ctrl-C.
-            finishExec({
-              ok: false,
-              ...execHardTimeoutOutcome(Math.round(timeoutMs / 1000), commandSent),
-              completed: false,
-              exit_code: null,
-              stdout: outputBuf,
-            });
+            //
+            // 但超时也不是终点：命令还在跑，它的 sentinel 结果行可能几分钟后才
+            // 到。此时保留输出订阅（keepWatching），晚到收敛由 settleLate 把任务
+            // 从 timed_out 升级成真实终态并释放锁 —— 否则任务永远停在 timed_out，
+            // 调用方只能靠翻日志和时间戳自己判断（阶段 303 的第二个缺陷）。
+            const keep = commandSent;
+            if (keep) startLateWatch();
+            finishExec(
+              {
+                ok: false,
+                ...execHardTimeoutOutcome(Math.round(timeoutMs / 1000), commandSent),
+                completed: false,
+                exit_code: null,
+                // 这是原始缓冲，不是裁剪版：带上 stdout_raw，Rust 侧才按输出文件
+                // 原文给，调用方也能用 ssh_status 的 cursor 增量读后续输出。
+                stdout: outputBuf,
+                stdout_raw: true,
+              },
+              keep ? { keepWatching: true } : undefined,
+            );
           }
         }, timeoutMs);
         stopCommandTimer = () => { clearTimeout(hardTimeout); clearTimeout(runtimeTimeout); };
@@ -1415,6 +1538,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           // 从这一刻起命令已经在远端跑了——后续任何失败（硬超时、sentinel 丢失、
           // IPC 断开）都必须在结果里如实标记，MCP 才知道不能无头重跑。
           commandSent = true;
+          commandSentAt = Date.now();
           void addCommandHistory(connection_id, command).catch(() => {});
           // 发 sentinel 前等到首字节（命令回显或任何输出），而不是固定 80ms：
           // 带 shell integration 钩子的 shell 在 preexec/precmd 重绘期间收到第二行，
@@ -1458,7 +1582,13 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             clearInterval(idleCheck);
             timedOut = true;
             done = true;
-            finishExec({ ok: false, status: "timed_out", phase: "timed_out", possible_remote_still_running: true, completed: false, exit_code: null, error: `任务空闲超过 ${event.payload.idle_timeout_secs} 秒，未自动终止远端进程` });
+            // 提示符没回来就还在跑：同样保留监听等 sentinel 结果行（见 startLateWatch）。
+            const keep = commandSent && !promptReturned(outputBuf);
+            if (keep) startLateWatch();
+            finishExec(
+              { ok: false, status: "timed_out", phase: "timed_out", possible_remote_still_running: true, completed: false, exit_code: null, error: `任务空闲超过 ${event.payload.idle_timeout_secs} 秒，未自动终止远端进程` },
+              keep ? { keepWatching: true } : undefined,
+            );
             return;
           }
           // 只要命令回显出现过就允许按空闲收场：shell 已接收命令，长时间

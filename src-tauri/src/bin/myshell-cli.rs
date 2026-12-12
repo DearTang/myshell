@@ -210,6 +210,18 @@ fn resolve_passphrase(cli_passphrase: Option<&str>) -> Result<Zeroizing<String>,
             return Ok(Zeroizing::new(p));
         }
     }
+    // 非交互环境必须立刻失败。rpassword 在没有终端时不会报错，而是一直等到
+    // 对端关闭 stdin：AI 代理调用 CLI 时表现为静默挂死，直到外层超时才失败，
+    // 期间没有任何提示（阶段 303 实测卡满 45 秒的工具预算）。
+    // 判据取「stdin 与 stdout 都不是终端」：只看 stdin 会误伤「stdin 接管道、
+    // 但控制台还在」的半交互用法。
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal() {
+        return Err(
+            "保险库已锁定，且当前不是交互终端：请用 --passphrase 或环境变量 MYSHELL_PASSPHRASE 提供主密码"
+                .to_string(),
+        );
+    }
     // Interactive prompt (no echo)
     eprint!("MyShell 主密码: ");
     rpassword::read_password()

@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TASK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -19,6 +19,30 @@ pub const DEFAULT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 static GUI_CAPTURES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 static CAPTURE_STORE: std::sync::LazyLock<TaskStore> = std::sync::LazyLock::new(TaskStore::default);
+
+/// 任务输出文件的追加句柄，按输出目录缓存。
+///
+/// SSH reader 每收到一个分片就落一次盘。以前每次都重新走「确保目录、收权限、
+/// 打开、写入、关闭」，实测每次 2.7 毫秒；一条两万行的输出落 1624 次盘，光这里
+/// 就四秒多，而这段同步 IO 直接跑在读取循环里，会反过来拖慢远端输出。句柄按
+/// 目录缓存后每次只剩写入本身，输出仍然是写完即可读。
+///
+/// 按目录而不是按 `TaskStore` 实例做键：GUI 进程里落盘与前端追加用的是两个
+/// 实例，指向的是同一批文件。
+struct OutputFiles {
+    /// 下标 0 是 stdout.log，1 是 stderr.log，用到时才打开。
+    streams: [Option<fs::File>; 2],
+    /// 带流前缀的合流文件。
+    combined: fs::File,
+    last_used: Instant,
+}
+
+/// 最多同时持有多少个任务的句柄，以及闲置多久后关闭。
+const OUTPUT_FILES_LIMIT: usize = 32;
+const OUTPUT_FILES_IDLE: Duration = Duration::from_secs(300);
+
+static OUTPUT_FILES: std::sync::LazyLock<Mutex<HashMap<PathBuf, OutputFiles>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 在 MCP 命令发送前登记会话；SSH reader 随后直接追加 PTY 原始字节。
 pub fn register_session_capture(session_id: &str, task_id: &str) {
@@ -28,8 +52,13 @@ pub fn register_session_capture(session_id: &str, task_id: &str) {
 }
 
 pub fn unregister_session_capture(session_id: &str) {
-    if let Ok(mut captures) = GUI_CAPTURES.lock() {
-        captures.remove(session_id);
+    let task_id = GUI_CAPTURES
+        .lock()
+        .ok()
+        .and_then(|mut c| c.remove(session_id));
+    // 任务收尾：关掉它的输出句柄，目录之后才可能被过期清理删掉。
+    if let Some(task_id) = task_id {
+        evict_output_files(&CAPTURE_STORE, &task_id);
     }
 }
 
@@ -156,6 +185,82 @@ pub struct OutputPage {
     pub total_bytes: u64,
 }
 
+/// 建输出目录、建合流文件并收权限。只在第一次打开某任务的句柄时做。
+fn prepare_output_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建任务输出目录失败: {e}"))?;
+    restrict_dir(dir)?;
+    let combined = dir.join("output.log");
+    if !combined.exists() {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&combined)
+            .map_err(|e| format!("创建完整输出失败: {e}"))?;
+    }
+    restrict_file(&combined)
+}
+
+/// 关掉某个任务的输出句柄。过期清理与任务收尾之前必须做：Windows 上文件被
+/// 打开期间目录删不掉。
+fn evict_output_files(store: &TaskStore, task_id: &str) {
+    let Ok(dir) = store.output_dir(task_id) else {
+        return;
+    };
+    if let Ok(mut files) = OUTPUT_FILES.lock() {
+        files.remove(&dir);
+    }
+}
+
+/// 新开句柄之前调用：关掉闲置太久的，并保证总数不超过上限（关最久没写的）。
+fn evict_stale_output_files(files: &mut HashMap<PathBuf, OutputFiles>) {
+    files.retain(|_, f| f.last_used.elapsed() < OUTPUT_FILES_IDLE);
+    while files.len() >= OUTPUT_FILES_LIMIT {
+        let Some(oldest) = files
+            .iter()
+            .min_by_key(|(_, f)| f.last_used)
+            .map(|(dir, _)| dir.clone())
+        else {
+            break;
+        };
+        files.remove(&oldest);
+    }
+}
+
+fn append_with(
+    files: &mut OutputFiles,
+    dir: &Path,
+    stderr: bool,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let slot = usize::from(stderr);
+    if files.streams[slot].is_none() {
+        let path = dir.join(if stderr { "stderr.log" } else { "stdout.log" });
+        files.streams[slot] = Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("打开任务输出失败: {e}"))?,
+        );
+        restrict_file(&path)?;
+    }
+    let stream = files.streams[slot]
+        .as_mut()
+        .expect("上一行已打开");
+    stream
+        .write_all(bytes)
+        .map_err(|e| format!("写入任务输出失败: {e}"))?;
+    let combined = &mut files.combined;
+    combined
+        .write_all(if stderr { b"[stderr] " } else { b"[stdout] " })
+        .map_err(|e| e.to_string())?;
+    combined.write_all(bytes).map_err(|e| e.to_string())?;
+    if bytes.last() != Some(&b'\n') {
+        combined.write_all(b"\n").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn unix_time() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -215,17 +320,7 @@ impl TaskStore {
 
     pub fn ensure_output_dir(&self, task_id: &str) -> Result<PathBuf, String> {
         let dir = self.output_dir(task_id)?;
-        fs::create_dir_all(&dir).map_err(|e| format!("创建任务输出目录失败: {e}"))?;
-        restrict_dir(&dir)?;
-        let combined = dir.join("output.log");
-        if !combined.exists() {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .open(&combined)
-                .map_err(|e| format!("创建完整输出失败: {e}"))?;
-        }
-        restrict_file(&combined)?;
+        prepare_output_dir(&dir)?;
         Ok(dir)
     }
 
@@ -233,32 +328,34 @@ impl TaskStore {
         if bytes.is_empty() {
             return Ok(());
         }
-        let dir = self.ensure_output_dir(task_id)?;
-        let path = dir.join(if stderr { "stderr.log" } else { "stdout.log" });
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("打开任务输出失败: {e}"))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("写入任务输出失败: {e}"))?;
-        file.flush().map_err(|e| format!("冲刷任务输出失败: {e}"))?;
-        restrict_file(&path)?;
-        let mut combined = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("output.log"))
-            .map_err(|e| format!("打开完整输出失败: {e}"))?;
-        combined
-            .write_all(if stderr { b"[stderr] " } else { b"[stdout] " })
-            .map_err(|e| e.to_string())?;
-        combined.write_all(bytes).map_err(|e| e.to_string())?;
-        if bytes.last() != Some(&b'\n') {
-            combined.write_all(b"\n").map_err(|e| e.to_string())?;
+        let dir = self.output_dir(task_id)?;
+        let mut files = OUTPUT_FILES.lock().map_err(|e| e.to_string())?;
+        if !files.contains_key(&dir) {
+            evict_stale_output_files(&mut files);
+            prepare_output_dir(&dir)?;
+            files.insert(
+                dir.clone(),
+                OutputFiles {
+                    streams: [None, None],
+                    combined: OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("output.log"))
+                        .map_err(|e| format!("打开完整输出失败: {e}"))?,
+                    last_used: Instant::now(),
+                },
+            );
         }
-        combined.flush().map_err(|e| e.to_string())?;
-        restrict_file(&dir.join("output.log"))?;
-        Ok(())
+        let Some(entry) = files.get_mut(&dir) else {
+            unreachable!("上一步刚插入");
+        };
+        entry.last_used = Instant::now();
+        let written = append_with(entry, &dir, stderr, bytes);
+        // 句柄可能已经失效（文件被外部删掉或替换）：清掉缓存，下次调用重新打开。
+        if written.is_err() {
+            files.remove(&dir);
+        }
+        written
     }
 
     pub fn put(&self, record: TaskRecord) -> Result<(), String> {
@@ -451,6 +548,7 @@ impl TaskStore {
                         .map(|d| now.saturating_sub(d.as_secs()) >= TASK_TTL.as_secs())
                         .unwrap_or(false)
                     {
+                        evict_output_files(self, id);
                         let _ = fs::remove_dir_all(&path);
                     }
                     continue;
@@ -462,6 +560,7 @@ impl TaskStore {
                 .unwrap_or(false)
             {
                 self.tasks.0.lock().map_err(|e| e.to_string())?.remove(id);
+                evict_output_files(self, id);
                 fs::remove_dir_all(&path).map_err(|e| format!("清理过期任务失败: {e}"))?;
             }
         }
@@ -513,12 +612,16 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
     // 调用方该看的命令输出；输出文件里是 PTY 原文。以前原文无条件覆盖裁剪版，
     // 默认通道下 AI 拿到的全是终端噪音。PTY 合流，裁剪版没有独立的 stderr；
     // `stdout_raw` 标记的是前端来不及裁剪的超时输出，仍按原文处理。
+    //
+    // 空串对 GUI 任务同样是一份裁剪结果（`mkdir -p`、`cd` 这类命令本来就没有
+    // 输出）：以前空串被当成「GUI 没给裁剪版」而回落成输出文件原文，调用方拿到的
+    // stdout 全是命令回显、sentinel 回显和提示符。非 GUI 任务保持原规则。
     let trimmed_stdout = record
         .result
         .get("stdout")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
         .filter(|_| record.result.get("stdout_raw").is_none())
+        .filter(|s| !s.is_empty() || record.kind == "exec_gui")
         .map(str::to_string);
     let merged = trimmed_stdout.is_some();
     let trimmed_len = trimmed_stdout.as_ref().map_or_else(
@@ -699,6 +802,13 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         (TaskStore::new(&path), path)
     }
+    /// 关掉落在该目录下的输出句柄再删目录：Windows 上文件被打开期间目录删不掉。
+    fn cleanup(path: &Path) {
+        if let Ok(mut files) = OUTPUT_FILES.lock() {
+            files.retain(|dir, _| !dir.starts_with(path));
+        }
+        let _ = fs::remove_dir_all(path);
+    }
     #[test]
     fn output_cursor_returns_only_new_bytes() {
         let (s, path) = store();
@@ -716,7 +826,7 @@ mod tests {
         assert_eq!(second.stderr, "r");
         let third = s.read_output(id, Some(&second.next_cursor), 10).unwrap();
         assert!(third.stdout.is_empty() && third.stderr.is_empty());
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
     #[test]
     fn records_survive_store_restart_and_ttl_uses_finish_time() {
@@ -734,7 +844,7 @@ mod tests {
             })
             .unwrap();
         assert!(done.status.is_terminal());
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
     #[test]
     fn wait_timeout_preserves_running_task() {
@@ -749,7 +859,7 @@ mod tests {
         let record = s.wait("ssh-wait", Duration::from_millis(5)).unwrap();
         assert_eq!(record.status, TaskStatus::Running);
         assert_eq!(s.get("ssh-wait").unwrap().status, TaskStatus::Running);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -774,7 +884,7 @@ mod tests {
         assert_eq!(s.get("gui-live").unwrap().status, TaskStatus::Running);
         s.reconcile_kind("exec_gui", "GUI restarted").unwrap();
         assert_eq!(s.get("gui-live").unwrap().status, TaskStatus::Unknown);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -799,7 +909,7 @@ mod tests {
         let observed = reader.get("shared").unwrap();
         assert_eq!(observed.status, TaskStatus::Succeeded);
         assert_eq!(observed.result["exit_code"], 0);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -834,7 +944,7 @@ mod tests {
             .unwrap();
         assert_eq!(late.status, TaskStatus::Cancelled);
         assert!(late.cancel_requested);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -849,7 +959,7 @@ mod tests {
         assert_eq!(json["status"], "unknown");
         assert_eq!(json["exit_code"], Value::Null);
         assert_eq!(json["output_file"], Value::Null);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -862,7 +972,7 @@ mod tests {
         assert_eq!(json["output_file"], Value::Null);
         assert_eq!(json["output_complete"], false);
         assert_eq!(json["output_truncated"], false);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -878,7 +988,7 @@ mod tests {
         capture_session_output_with(&s, &sid, b"ignored");
         let out = s.read_output(tid, None, 4096).unwrap();
         assert_eq!(out.stdout, "hello");
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
     /// 传输类任务的结果本来就没有 exit_code：成功就是成功，不能被「没有退出码
     /// 一律降级」误伤 —— 那条规则只该管命令执行类任务。
@@ -893,7 +1003,7 @@ mod tests {
         let out = s.read_output("zm-ok", None, 4096).unwrap();
         let json = json_record(&record, out, s.output_file("zm-ok"));
         assert_eq!(json["status"], "succeeded");
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     #[test]
@@ -907,7 +1017,7 @@ mod tests {
         ))
         .unwrap();
         assert!(s.read_output("ssh-3", Some("bad"), 10).is_err());
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
     }
 
     /// GUI 通道的终态带一份前端裁好的 stdout（没有命令回显、sentinel 回显和
@@ -938,6 +1048,98 @@ mod tests {
         let json = json_record(&record, out, "f".into());
         assert!(json["stdout"].as_str().unwrap().contains("hello"));
         assert_eq!(json["streams_merged"], false);
-        let _ = fs::remove_dir_all(path);
+        cleanup(&path);
+    }
+
+    /// 每次调用仍是独立的一条带流前缀的记录，两个流各写各的文件：调用方与用户
+    /// 依赖这三个文件的样子，复用句柄只能让写入变快，不能改格式。
+    #[test]
+    fn appending_keeps_one_prefixed_record_per_call_and_splits_streams() {
+        let (s, path) = store();
+        let id = "fmt-1";
+        s.append_output(id, false, b"one\r\n").unwrap();
+        s.append_output(id, true, b"warn").unwrap();
+        s.append_output(id, false, b"two").unwrap();
+        let dir = s.output_dir(id).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("stdout.log")).unwrap(), "one\r\ntwo");
+        assert_eq!(fs::read_to_string(dir.join("stderr.log")).unwrap(), "warn");
+        assert_eq!(
+            fs::read_to_string(dir.join("output.log")).unwrap(),
+            "[stdout] one\r\n[stderr] warn\n[stdout] two\n"
+        );
+        cleanup(&path);
+    }
+
+    /// 输出文件被打开期间，Windows 上任务目录删不掉：过期清理必须先关句柄。
+    #[test]
+    fn prune_removes_an_expired_task_whose_output_files_were_written() {
+        let (s, path) = store();
+        let id = "prune-open";
+        let mut record = TaskRecord::new(id.into(), "exec_gui", "prod".into(), "completed");
+        record.finished_at = Some(unix_time().saturating_sub(TASK_TTL.as_secs() + 60));
+        s.put(record).unwrap();
+        s.append_output(id, false, b"tail").unwrap();
+        s.prune().unwrap();
+        assert!(!s.task_dir(id).unwrap().exists());
+        cleanup(&path);
+    }
+
+    /// 同一进程里两个实例指向同一批文件（GUI 里落盘与前端追加就是这样）：
+    /// 一边写，另一边读得到。
+    #[test]
+    fn a_second_store_instance_reads_what_the_first_appended() {
+        let (s, path) = store();
+        let id = "two-stores";
+        s.put(TaskRecord::new(id.into(), "exec_gui", "prod".into(), "running"))
+            .unwrap();
+        s.append_output(id, false, b"from-a\n").unwrap();
+        let other = TaskStore::new(&path);
+        other.append_output(id, false, b"from-b\n").unwrap();
+        let page = other.read_output(id, None, 4096).unwrap();
+        assert_eq!(page.stdout, "from-a\nfrom-b\n");
+        cleanup(&path);
+    }
+
+    /// 命令跑完了但没有任何输出（`mkdir -p`、`cd`、`grep` 没匹配到）时，裁剪版是
+    /// 空串。空串必须原样给 —— 以前它被当成「没有裁剪版」，回落成输出文件里的
+    /// 命令回显、sentinel 回显和提示符，调用方会把终端噪音读成命令输出。
+    #[test]
+    fn empty_gui_stdout_is_not_replaced_by_the_raw_pty_capture() {
+        let (s, path) = store();
+        let mut record =
+            TaskRecord::new("gui-quiet".into(), "exec_gui", "prod".into(), "completed");
+        record.status = TaskStatus::Failed;
+        record.result = serde_json::json!({
+            "stdout": "",
+            "exit_code": 1,
+            "executed_in": "gui",
+            "ok": false,
+        });
+        s.put(record.clone()).unwrap();
+        s.append_output(
+            "gui-quiet",
+            false,
+            b"$ true\r\necho __MCP_DONE_x:$?\r\n$ echo __MCP_DONE_x:$?\r\n$ __MCP_DONE_x:0",
+        )
+        .unwrap();
+        let out = s.read_output("gui-quiet", None, 4096).unwrap();
+        let json = json_record(&record, out, "f".into());
+        assert_eq!(json["stdout"], "");
+        assert_eq!(json["result"]["stdout"], "");
+        assert_eq!(json["streams_merged"], true);
+        assert!(json["next_cursor"].is_null());
+        assert_eq!(json["status"], "failed");
+        assert_eq!(json["exit_code"], 1);
+
+        // 非 GUI 任务不变：空串仍视为「没有裁剪版」，回落到输出文件原文。
+        record.task_id = "ssh-quiet".into();
+        record.kind = "exec".into();
+        s.put(record.clone()).unwrap();
+        s.append_output("ssh-quiet", false, b"$ true\r\n").unwrap();
+        let out = s.read_output("ssh-quiet", None, 4096).unwrap();
+        let json = json_record(&record, out, "f".into());
+        assert_eq!(json["stdout"], "$ true\r\n");
+        assert_eq!(json["streams_merged"], false);
+        cleanup(&path);
     }
 }
