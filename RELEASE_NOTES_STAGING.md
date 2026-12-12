@@ -14,17 +14,4 @@
 
 ## 待发布条目
 
-baseline: v2.27.1
-
-- 🐛修复 MCP GUI 通道 `ssh_exec` 的 stdout 被截断或夹带终端回显：sentinel helper 行的回显无论落在命令输出之前（慢命令）还是之后（瞬间命令、`ssh_cancel` 之后的下一条）都能剥干净，整段命令输出完整返回（真实任务实测 94 → 1844 个可见字符）
-- 🐛修复 超时任务永不收敛：硬超时、12 秒空闲回退、调用方的 `idle_timeout_secs` 三条超时路径之后都保留输出监听，sentinel 结果行迟到时把任务从 `timed_out` 升级为真实终态、回填 stdout 与 exit_code 并释放执行锁。默认超时下长命令几乎总是先走空闲回退，此前这一条路径上的任务永远停在 `timed_out`
-- 🐛修复 `ssh_wait` 对 `timed_out` 任务立即返回：远端仍可能在跑的超时任务现在会继续等待，直到收敛成真实终态或等待超时
-- 🐛修复 `ssh_cancel` 假成功：读取 GUI 回执后如实上报 `termination_requested` / `remote_exit_confirmed`，任务表已清空时仍按连接 + 客户端进程释放残留锁
-- 🐛修复 命令没有输出时 stdout 回落成 PTY 原文：`mkdir -p`、`cd`、`systemctl restart` 这类命令返回的 stdout 是一串命令回显、sentinel 回显和提示符，现在如实返回空串
-- 🐛修复 GUI 通道把非零退出码标成成功：退出码非 0 的命令此前报 `succeeded` / `ok: true`，与 pipe 通道、与超时后收敛的口径都不一致；现在统一报 `failed` 并带 `远端命令退出码 N`，`completed` 对「跑完了但失败」如实为 `true`
-- 🛠️优化 超时尚未收敛期间的输出按原文给出并带 `next_cursor`：命令还在跑时就能用 `ssh_status` 的 cursor 增量读它后续的输出，收敛后再换回裁剪版
-- 🐛修复 连接名写错时 `error_kind` 误报 `internal` 并提示去翻错误日志：现在归为 `not_found`，提示用 `list_connections` 核对名称
-- 🛠️优化 `gui` 通道大输出的落盘开销：每条命令的输出不再对每个 SSH 分片重新「建目录、收权限、打开两次文件、关闭」，改为按任务复用文件句柄，单次落盘从 2.7 毫秒降到约 0.1 毫秒（两万行输出实测从 29 秒降到 4 秒）
-- 🛠️优化 `gui` 通道完成判定的扫描量：不再每收到一个分片就对缓冲尾部 64KB 逐字符重扫、对整条缓冲做正则替换，改为只扫新到的内容与最近 8KB
-- 🐛修复 会话断开后任务状态不收敛：`gui` 通道的命令在标签被关、网络断开或 MCP 客户端退出后，此前会一直停在 `timed_out` + 「远端进程可能仍在运行」直到 24 小时上限；现在立即收成 `unknown` 并放开执行锁
-- 🐛修复 `myshell-cli` 在保险库锁定且非交互终端下静默挂死（卡满外层超时），改为立即报错并提示用 `--passphrase` 或 `MYSHELL_PASSPHRASE`
+baseline: v2.27.2
