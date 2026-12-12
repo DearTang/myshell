@@ -560,6 +560,7 @@ Every failure carries `error_kind` plus a `hint` naming the next action. Branch 
 | `vault_locked` | Vault locked or not initialised | Unlock in MyShell, retry the SAME tool |\n\
 | `bad_request` | Bad arguments | Check names and values; use `command_b64` for heavy quoting |\n\
 | `not_found` | Remote path missing | `sftp_list` to see what exists |\n\
+| `version_mismatch` | GUI and myshell-mcp.exe differ | Reinstall so both match; meanwhile use `exec_channel: \"pipe\"` |\n\
 | `internal` | Anything else | Check `mcp-error-<date>.log` (path from `mcp_health`) |\n\
 \n\
 ## Results\n\n\
@@ -2304,6 +2305,14 @@ fn executed_in_label(channel: ExecChannel, gui_fell_back: bool) -> &'static str 
     }
 }
 
+/// EOF/CLOSE 之后再等 exit-status 的宽限。
+///
+/// RFC 4254 要求服务端先发 exit-status 再发 EOF，但实测（russh + 某些 sshd）
+/// 两者可能落在同一批帧里、EOF 先被投递 —— 旧循环在 Eof 上直接 break，退出码
+/// 就永久丢失，所有命令被标成「结果未知」。宽限期内继续等，拿到就用真退出码；
+/// 拿不到再走未知分支（诚实性不变，只是不再误判）。
+const EXIT_STATUS_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Whether an exit code means "terminated by a signal" rather than "ran to
 /// completion". POSIX shells report `128 + signum`; Ctrl-C is 128+SIGINT(2)=130.
 ///
@@ -2363,6 +2372,9 @@ mod error_kind {
     pub const BAD_REQUEST: &str = "bad_request";
     /// Remote path/file missing.
     pub const NOT_FOUND: &str = "not_found";
+    /// GUI and myshell-mcp.exe are different builds: the GUI-side exec protocol
+    /// may have changed, so gui-channel results cannot be trusted.
+    pub const VERSION_MISMATCH: &str = "version_mismatch";
     /// Anything else.
     pub const INTERNAL: &str = "internal";
 }
@@ -2376,6 +2388,9 @@ mod error_kind {
 /// more specific patterns are tested first.
 fn classify_error(msg: &str) -> &'static str {
     let m = msg;
+    if m.contains("版本不匹配") {
+        return error_kind::VERSION_MISMATCH;
+    }
     if m.contains("用户已拒绝") || m.contains("用户取消") || m.contains("用户通过 ssh_cancel")
     {
         return error_kind::USER_DENIED;
@@ -2392,7 +2407,9 @@ fn classify_error(msg: &str) -> &'static str {
     {
         return error_kind::PERMISSION_DENIED;
     }
-    if m.contains("上一条命令仍在该服务器") || m.contains("一次只能跑一条命令")
+    if m.contains("上一条命令仍在该服务器")
+        || m.contains("仍在本进程该服务器的终端中执行")
+        || m.contains("一次只能跑一条命令")
     {
         return error_kind::BUSY;
     }
@@ -2451,6 +2468,9 @@ fn hint_for_kind(kind: &str) -> &'static str {
             "检查参数名与取值；命令若含大量引号/反斜杠，改用 `command_b64`（base64，免转义）。"
         }
         error_kind::NOT_FOUND => "确认远端路径拼写；可用 `sftp_list` 查看目录实际内容。",
+        error_kind::VERSION_MISMATCH => {
+            "用同一版本的安装包重装（GUI 与 myshell-mcp.exe 一起更新）后重启 AI 客户端；在此之前可改用 `exec_channel: \"pipe\"`，或用 `open_in_gui` 直接操作。"
+        }
         _ => "可查看 MyShell 的 MCP 错误日志（`mcp-error-<日期>.log`）获取完整上下文。",
     }
 }
@@ -2960,6 +2980,14 @@ async fn call_tool(
             // 看到的就是「没有新标签页、也没有输出」。
             let mut gui_fallback_reason: Option<String> = None;
             if exec_channel == ExecChannel::Gui && rules.show_in_gui {
+                // 版本不一致时绝不走 gui 通道：GUI 侧协议可能已变，跑下去只会
+                // 把成功命令判成超时并锁死连接。直接给可行动的结构化错误，
+                // 不降级到无头执行（让用户以为命令在终端里跑过）。
+                if let Ok(ep) = ensure_gui_running() {
+                    if let Some((mcp_v, gui_v)) = gui_version_mismatch(&ep) {
+                        return Ok(version_mismatch_result(&mcp_v, &gui_v));
+                    }
+                }
                 match exec_in_gui_tracked(conn_name, command, timeout, &state, Some(&gui_task_id), 3600, 0, &cancelled).await
                 {
                     Ok(result_json) => return Ok(result_json),
@@ -3078,6 +3106,7 @@ async fn call_tool(
                 let mut exit_code: Option<u32> = None;
                 let mut truncated = false;
                 let mut cancelled = false;
+                let mut exit_deadline: Option<tokio::time::Instant> = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -3099,10 +3128,24 @@ async fn call_tool(
                                     if data.len() > room { truncated = true; }
                                 } else { truncated = true; }
                             }
-                            Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                exit_code = Some(exit_status);
+                                if exit_deadline.is_some() { break; }
+                            }
+                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                                if exit_code.is_some() { break; }
+                                // 退出码可能紧随其后：短暂等待而不是当作未知收尾。
+                                exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + EXIT_STATUS_GRACE);
+                            }
+                            // 通道流已彻底关闭，不可能再有 ExitStatus，直接退出。
+                            None => break,
                             Some(_) => {}
-                        }
+                        },
+                        // channel 分支排在宽限超时之前：deadline 与 ExitStatus
+                        // 同一帧就绪时先收退出码，不能因为先判超时把它丢掉。
+                        _ = tokio::time::sleep_until(
+                            exit_deadline.unwrap_or_else(tokio::time::Instant::now),
+                        ), if exit_deadline.is_some() => break,
                     }
                 }
                 let _ = handle
@@ -3257,6 +3300,10 @@ async fn call_tool(
                 "stderr_bytes": stderr.len(),
                 "total_bytes": stdout.len() + stderr.len(),
                 "exit_code": code,
+                // 与 gui 通道载荷同名同义的终态：面板与调用方不必自己从
+                // 退出码推导「这条算成功还是失败」。非零退出仍是正常的工具
+                // 结果（不设 isError）—— 退出码该不该算失败由命令决定。
+                "status": if code == 0 { "succeeded" } else { "failed" },
                 "stdout": stdout,
                 "stderr": stderr,
                 // The caller must be able to tell an exit code the SHELL
@@ -3352,6 +3399,21 @@ async fn call_tool(
                 .clamp(1, 7 * 86400);
             let idle_timeout_secs = args["idle_timeout_secs"].as_u64().unwrap_or(0);
             if rules.show_in_gui {
+                // 与 ssh_exec 同一道版本闸：先把远处的不匹配拦下，别让后台
+                // 任务跑到超时再报一个「结果未知」。
+                if let Ok(ep) = ensure_gui_running() {
+                    if let Some((mcp_v, gui_v)) = gui_version_mismatch(&ep) {
+                        finish_durable_task(
+                            state,
+                            &task_id,
+                            mcp_tasks::TaskStatus::Failed,
+                            Value::Null,
+                            Some(format!("MCP 与 GUI 版本不匹配（MCP {mcp_v} / GUI {gui_v}）")),
+                            false,
+                        );
+                        return Ok(version_mismatch_result(&mcp_v, &gui_v));
+                    }
+                }
                 let state = Arc::clone(state);
                 let tid = task_id.clone();
                 let bg_conn = conn_name.clone();
@@ -5066,7 +5128,37 @@ async fn collect_channel_output(
                 }
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                // 同一个宽限期规则：Eof 先到不代表退出码不会紧随其后。整段
+                // 宽限共用一个 deadline —— 重复的 Eof/Close 不能把等待续期成
+                // 死等，且宽限内晚到的 stdout/stderr 帧同样照收。
+                if exit_code.is_none() {
+                    let deadline = tokio::time::Instant::now() + EXIT_STATUS_GRACE;
+                    while exit_code.is_none() {
+                        match tokio::time::timeout_at(deadline, channel.wait()).await {
+                            Ok(Some(ChannelMsg::ExitStatus { exit_status })) => {
+                                exit_code = Some(exit_status)
+                            }
+                            Ok(Some(ChannelMsg::Data { ref data })) => {
+                                if stdout.len() < max {
+                                    let room = max - stdout.len();
+                                    stdout.extend_from_slice(&data[..data.len().min(room)]);
+                                }
+                            }
+                            Ok(Some(ChannelMsg::ExtendedData { ref data, ext: 1 })) => {
+                                if stderr.len() < max {
+                                    let room = max - stderr.len();
+                                    stderr.extend_from_slice(&data[..data.len().min(room)]);
+                                }
+                            }
+                            Ok(Some(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                }
+                break;
+            }
+            None => break,
             Some(_) => {}
         }
     }
@@ -5177,6 +5269,9 @@ fn spawn_presence_heartbeat() {
                     // 关闭该实例打开的标签并断开 SSH）。不含连接名或凭据。
                     "client_pid": std::process::id(),
                     "client_instance_id": &*CLIENT_INSTANCE_ID,
+                    // 版本随心跳上报：GUI 设置页据此显示「MCP 与 GUI 是否同一
+                    // 构建」，不必等一次工具调用失败才发现不匹配。
+                    "mcp_version": env!("CARGO_PKG_VERSION"),
                 }),
             );
         }
@@ -5752,6 +5847,37 @@ fn query_gui_vault_status(ep: &GuiIpcEndpoint) -> Option<(bool, bool)> {
     Some((initialized, unlocked))
 }
 
+/// GUI 与 MCP 是否为同一构建：不同时 gui 通道的 IPC 协议可能已变。
+///
+/// 实测 2.26.1 GUI + 2.26.0 MCP：命令确实执行了，但完成标记的采集方式变了，
+/// 调用被误判成超时并锁住该连接。这类失败无法从结果里区分「命令真的挂了」
+/// 和「协议对不上」，所以必须在执行前就拒绝，并给出一条能立即照做的出路。
+fn gui_version_mismatch(ep: &GuiIpcEndpoint) -> Option<(String, String)> {
+    let info = ipc_request(ep, json!({"action": "health_info"}))?;
+    let gui = info["gui_version"].as_str().unwrap_or("").to_string();
+    if gui.is_empty() || gui == env!("CARGO_PKG_VERSION") {
+        None
+    } else {
+        Some((env!("CARGO_PKG_VERSION").to_string(), gui))
+    }
+}
+
+/// 版本不匹配时的结构化拒绝：不降级到无头通道（那会让用户以为命令在终端
+/// 里跑过），而是把「怎么修」直接写进结果。
+fn version_mismatch_result(mcp: &str, gui: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": format!(
+            "错误: MCP 与 GUI 版本不匹配（MCP {mcp} / GUI {gui}）。GUI 侧 exec 协议可能已变，\
+             继续使用 gui 通道会把已跑完的命令误判为超时。"
+        ) }],
+        "isError": true,
+        "error_kind": error_kind::VERSION_MISMATCH,
+        "mcp_version": mcp,
+        "gui_version": gui,
+        "hint": hint_for_kind(error_kind::VERSION_MISMATCH),
+    })
+}
+
 /// Path of the marker file that stores the user's chosen attachment directory.
 ///
 /// Mirrors `main.rs::attachment_dir_setting_path` exactly — the GUI writes
@@ -5988,6 +6114,57 @@ fn content_text(result: &serde_json::Value) -> Option<&str> {
         .as_array()
         .and_then(|a| a.first())
         .and_then(|c| c["text"].as_str())
+}
+
+/// 工具结果 → 面板状态。任务终态比二值 `isError` 更好分支：timed_out /
+/// cancelled / unknown / failed 各自的处置不同，面板不该一律显示「失败」，
+/// 更不能把非零退出（没有 `isError` 的正常工具结果）显示成成功。
+///
+/// `running` / `confirming` 是 `ssh_status` 对进行中任务的正常回答，不代表被
+/// 查询的任务成功 —— 落到 `isError` 分支按「这次查询成功」记。
+fn activity_status_of(result: &Value) -> &'static str {
+    match result["status"].as_str() {
+        Some("succeeded") => "succeeded",
+        Some("failed") => "failed",
+        Some("timed_out") => "timed_out",
+        Some("cancelled") => "cancelled",
+        Some("unknown") => "unknown",
+        _ => {
+            if result["isError"].as_bool() == Some(true) {
+                "failed"
+            } else {
+                "succeeded"
+            }
+        }
+    }
+}
+
+/// 面板「失败原因」字段：优先取结构化的 `error`；像 `tool_error` 和
+/// `version_mismatch_result` 这类只填了 `content[0].text` 且无命令输出的
+/// 失败结果，回退取文本摘要，避免面板丢失红色错误块。
+fn activity_error_of(result: &Value) -> Option<String> {
+    if let Some(err) = result["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    if result["isError"].as_bool() != Some(true) {
+        return None;
+    }
+    let has_streams = ["stdout", "stderr"].iter().any(|k| {
+        result[*k]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if has_streams {
+        return None;
+    }
+    content_text(result)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| activity_truncate(s, ACTIVITY_RESULT_CHARS / 2))
 }
 
 /// Result preview for the activity panel / terminal echo. Real output wins:
@@ -6711,6 +6888,76 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(strip_ansi(input), want, "input={input:?}");
         }
+    }
+
+    /// 面板状态必须反映任务终态：pipe 通道的非零退出是没有 `isError` 的正常
+    /// 工具结果，只看 `isError` 会把它显示成「成功」（「展示信息有误」之一）；
+    /// `ssh_status` 对进行中任务的回答不是任务成功。
+    #[test]
+    fn activity_status_follows_task_outcome_not_only_is_error() {
+        use super::activity_status_of;
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"exit_code": 3, "status": "failed"})),
+            "failed"
+        );
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"exit_code": 0, "status": "succeeded"})),
+            "succeeded"
+        );
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"status": "timed_out", "isError": true})),
+            "timed_out"
+        );
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"status": "cancelled", "isError": true})),
+            "cancelled"
+        );
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"status": "unknown", "isError": true})),
+            "unknown"
+        );
+        // 查询一个进行中的任务：这次「查询」本身成功。
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"task_id": "t", "status": "running"})),
+            "succeeded"
+        );
+        // 没有 status 的失败结果仍按 isError。
+        assert_eq!(
+            activity_status_of(&serde_json::json!({"isError": true, "error_kind": "busy"})),
+            "failed"
+        );
+        // 版本闸的结构化拒绝。
+        assert_eq!(
+            activity_status_of(
+                &serde_json::json!({"isError": true, "error_kind": "version_mismatch"})
+            ),
+            "failed"
+        );
+    }
+
+    /// 版本不匹配必须能被 `classify_error` 归到自己的类别，调用方才能分支。
+    #[test]
+    fn version_mismatch_is_its_own_error_kind() {
+        use super::{activity_error_of, classify_error, error_kind, hint_for_kind, version_mismatch_result};
+        let kind = classify_error("MCP 与 GUI 版本不匹配（MCP 2.26.2 / GUI 2.26.1）");
+        assert_eq!(kind, error_kind::VERSION_MISMATCH);
+        assert!(hint_for_kind(kind).contains("重装"));
+        let mismatch = version_mismatch_result("2.26.2", "2.26.1");
+        assert!(activity_error_of(&mismatch).is_some_and(|s| s.contains("版本不匹配")));
+        // 进程级锁文案也必须归为 busy，否则活动面板与调用方都拿不到 error_kind: busy。
+        assert_eq!(
+            classify_error("上一条命令仍在本进程该服务器的终端中执行，命令未发送"),
+            error_kind::BUSY
+        );
+        // 含 stdout 且无顶层 error 的失败结果不把 stdout 混进失败原因。
+        assert_eq!(
+            activity_error_of(&serde_json::json!({
+                "isError": true,
+                "stdout": "real output",
+                "content": [{"type": "text", "text": "summary"}],
+            })),
+            None
+        );
     }
 
     /// 活动面板预览：输入必须解 base64 并按既有规则脱敏，长内容截断；
@@ -9550,6 +9797,9 @@ async fn run_ssh_exec_task(
     // yanked the channel), so we mark the task accordingly.
     let mut cancelled = false;
     let mut timed_out = false;
+    // 与 ssh_exec 的 collect 循环同一套收尾规则：Eof 之后仍给 exit-status
+    // 一个宽限期；channel 分支排在宽限超时之前，避免同一帧就绪时丢退出码。
+    let mut exit_deadline: Option<tokio::time::Instant> = None;
 
     use russh::ChannelMsg;
     let runtime_deadline = tokio::time::sleep(std::time::Duration::from_secs(max_runtime_secs));
@@ -9614,10 +9864,21 @@ async fn run_ssh_exec_task(
                         truncated = true;
                     }
                 }
-                Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit_code = Some(exit_status);
+                    if exit_deadline.is_some() { break; }
+                }
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                    if exit_code.is_some() { break; }
+                    // 退出码可能紧随其后，别把「晚到」当成「没有」。
+                    exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + EXIT_STATUS_GRACE);
+                }
+                None => break,
                 Some(_) => {}
-            }
+            },
+            _ = tokio::time::sleep_until(
+                exit_deadline.unwrap_or_else(tokio::time::Instant::now),
+            ), if exit_deadline.is_some() => break,
         }
     }
 
@@ -10906,7 +11167,7 @@ async fn main() {
                             tool_error(None, e)
                         }
                     };
-                    let activity_status = if result["isError"].as_bool() == Some(true) { "failed" } else { "succeeded" };
+                    let activity_status = activity_status_of(&result);
                     let result_channel = if tool_name == "open_in_gui" {
                         "gui"
                     } else {
@@ -10918,10 +11179,17 @@ async fn main() {
                         }
                     };
                     let activity_result = activity_result_summary(&result);
-                    let activity_error = if result["isError"].as_bool() == Some(true) {
-                        activity_result.clone()
-                    } else {
-                        None
+                    // 失败时 error 只放「为什么失败」，stdout/stderr 分字段带过去。
+                    // 旧版把整段合并摘要塞进 error，面板的「错误」块于是同时显示
+                    // 命令输出与失败原因，用户分不清哪句是出错的理由。
+                    let activity_error = activity_error_of(&result);
+                    let stream_preview = |key: &str| {
+                        let text = strip_ansi(result[key].as_str().unwrap_or(""));
+                        if text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(activity_truncate(&text, ACTIVITY_RESULT_CHARS / 2))
+                        }
                     };
                     send_gui_activity(
                         connection,
@@ -10934,8 +11202,13 @@ async fn main() {
                             "started_at": started_at,
                             "result": activity_result,
                             "error": activity_error,
+                            "stdout": stream_preview("stdout"),
+                            "stderr": stream_preview("stderr"),
+                            "output_file": result["output_file"],
                             "exit_code": result["exit_code"],
                             "duration_ms": result["duration_ms"],
+                            "error_kind": result["error_kind"],
+                            "hint": result["hint"],
                         }),
                     );
                     // 协议层错误（请求被取消）回 JSON-RPC error；其余结果在这里统一成

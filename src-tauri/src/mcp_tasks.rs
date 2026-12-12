@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,38 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TASK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+static GUI_CAPTURES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static CAPTURE_STORE: std::sync::LazyLock<TaskStore> = std::sync::LazyLock::new(TaskStore::default);
+
+/// 在 MCP 命令发送前登记会话；SSH reader 随后直接追加 PTY 原始字节。
+pub fn register_session_capture(session_id: &str, task_id: &str) {
+    if let Ok(mut captures) = GUI_CAPTURES.lock() {
+        captures.insert(session_id.to_string(), task_id.to_string());
+    }
+}
+
+pub fn unregister_session_capture(session_id: &str) {
+    if let Ok(mut captures) = GUI_CAPTURES.lock() {
+        captures.remove(session_id);
+    }
+}
+
+fn capture_session_output_with(store: &TaskStore, session_id: &str, bytes: &[u8]) {
+    let task_id = GUI_CAPTURES
+        .lock()
+        .ok()
+        .and_then(|c| c.get(session_id).cloned());
+    let Some(task_id) = task_id else { return };
+    if let Err(e) = store.append_output(&task_id, false, bytes) {
+        log::warn!("MCP PTY 输出落盘失败 [{task_id}]: {e}");
+    }
+}
+
+pub fn capture_session_output(session_id: &str, bytes: &[u8]) {
+    capture_session_output_with(&CAPTURE_STORE, session_id, bytes);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -468,7 +501,7 @@ impl TaskStore {
 
 pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) -> Value {
     let mut result = match record.result.clone() {
-        Value::Object(mut map) => map,
+        Value::Object(map) => map,
         Value::Null => serde_json::Map::new(),
         other => {
             let mut map = serde_json::Map::new();
@@ -488,7 +521,10 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
         .filter(|_| record.result.get("stdout_raw").is_none())
         .map(str::to_string);
     let merged = trimmed_stdout.is_some();
-    let trimmed_len = trimmed_stdout.as_ref().map_or(0, |s| s.len() as u64);
+    let trimmed_len = trimmed_stdout.as_ref().map_or_else(
+        || out.stdout.len() as u64,
+        |s| s.as_bytes().len() as u64,
+    );
     if !merged {
         result.insert("stdout".into(), out.stdout.clone().into());
         result.insert("stderr".into(), out.stderr.clone().into());
@@ -497,7 +533,16 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
     result.insert("total_bytes".into(), out.total_bytes.into());
     result.insert("stdout_bytes".into(), out.stdout_bytes.into());
     result.insert("stderr_bytes".into(), out.stderr_bytes.into());
-    result.insert("output_file".into(), output_file.clone().into());
+    let output_exists = std::path::Path::new(&output_file).is_file();
+    let output_complete = output_exists && !out.truncated;
+    let output_truncated = out.truncated;
+    if !output_exists {
+        result.insert("output_file".into(), Value::Null);
+    } else {
+        result.insert("output_file".into(), output_file.clone().into());
+    }
+    result.insert("output_complete".into(), output_complete.into());
+    result.insert("output_truncated".into(), output_truncated.into());
     result.insert(
         "exit_code".into(),
         record
@@ -519,10 +564,19 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
     } else {
         Value::String(out.next_cursor)
     };
+    // 提示符回归只能证明命令结束；命令执行类任务没有退出码绝不能标成功。
+    // ZMODEM 等文件传输任务本就没有退出码，不受此约束。
+    let mut status = record.status;
+    let exit_code = record.result.get("exit_code").cloned().unwrap_or(Value::Null);
+    let is_exec = matches!(record.kind.as_str(), "exec" | "exec_gui");
+    if is_exec && matches!(status, TaskStatus::Succeeded) && exit_code.is_null() {
+        status = TaskStatus::Unknown;
+    }
+    let output_file = if output_exists { Value::String(output_file) } else { Value::Null };
     serde_json::json!({
         "task_id": record.task_id, "kind": record.kind, "connection": record.connection,
         "connection_id": record.connection_id, "session_id": record.session_id, "tab_id": record.tab_id,
-        "status": record.status, "phase": record.phase, "result": Value::Object(result),
+        "status": status, "phase": record.phase, "result": Value::Object(result),
         "error": record.error, "next_cursor": next_cursor,
         "stdout": trimmed_stdout.clone().unwrap_or(out.stdout),
         "stderr": if merged { String::new() } else { out.stderr },
@@ -530,7 +584,9 @@ pub fn json_record(record: &TaskRecord, out: OutputPage, output_file: String) ->
         "stdout_bytes": if merged { trimmed_len } else { out.stdout_bytes },
         "stderr_bytes": if merged { 0 } else { out.stderr_bytes },
         "streams_merged": merged,
-        "exit_code": record.result.get("exit_code").cloned().unwrap_or(Value::Null),
+        "output_complete": output_complete,
+        "output_truncated": output_truncated,
+        "exit_code": exit_code,
         "timed_out": record.status == TaskStatus::TimedOut,
         "possible_remote_still_running": record.possible_remote_still_running,
         "cancel_requested": record.cancel_requested,
@@ -778,6 +834,65 @@ mod tests {
             .unwrap();
         assert_eq!(late.status, TaskStatus::Cancelled);
         assert!(late.cancel_requested);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn missing_exit_code_never_reports_succeeded() {
+        let (s, path) = store();
+        let mut record = TaskRecord::new("gui-unknown".into(), "exec_gui", "prod".into(), "completed");
+        record.status = TaskStatus::Succeeded;
+        record.result = serde_json::json!({"stdout": "done", "completed": true, "exit_code": null});
+        s.put(record.clone()).unwrap();
+        let out = s.read_output("gui-unknown", None, 4096).unwrap();
+        let json = json_record(&record, out, "f".into());
+        assert_eq!(json["status"], "unknown");
+        assert_eq!(json["exit_code"], Value::Null);
+        assert_eq!(json["output_file"], Value::Null);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn missing_output_file_is_not_advertised() {
+        let (s, path) = store();
+        let record = TaskRecord::new("gui-empty".into(), "exec_gui", "prod".into(), "completed");
+        s.put(record.clone()).unwrap();
+        let out = s.read_output("gui-empty", None, 4096).unwrap();
+        let json = json_record(&record, out, s.output_file("gui-empty"));
+        assert_eq!(json["output_file"], Value::Null);
+        assert_eq!(json["output_complete"], false);
+        assert_eq!(json["output_truncated"], false);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_capture_writes_and_unregisters() {
+        let (s, path) = store();
+        let sid = format!("sid-capture-{}", std::process::id());
+        let tid = "gui-capture";
+        s.put(TaskRecord::new(tid.into(), "exec_gui", "prod".into(), "running"))
+            .unwrap();
+        register_session_capture(&sid, tid);
+        capture_session_output_with(&s, &sid, b"hello");
+        unregister_session_capture(&sid);
+        capture_session_output_with(&s, &sid, b"ignored");
+        let out = s.read_output(tid, None, 4096).unwrap();
+        assert_eq!(out.stdout, "hello");
+        let _ = fs::remove_dir_all(path);
+    }
+    /// 传输类任务的结果本来就没有 exit_code：成功就是成功，不能被「没有退出码
+    /// 一律降级」误伤 —— 那条规则只该管命令执行类任务。
+    #[test]
+    fn succeeded_transfer_without_exit_code_stays_succeeded() {
+        let (s, path) = store();
+        let mut record =
+            TaskRecord::new("zm-ok".into(), "zmodem_download", "prod".into(), "succeeded");
+        record.status = TaskStatus::Succeeded;
+        record.result = serde_json::json!({"files": [], "bytes": 12});
+        s.put(record.clone()).unwrap();
+        let out = s.read_output("zm-ok", None, 4096).unwrap();
+        let json = json_record(&record, out, s.output_file("zm-ok"));
+        assert_eq!(json["status"], "succeeded");
         let _ = fs::remove_dir_all(path);
     }
 

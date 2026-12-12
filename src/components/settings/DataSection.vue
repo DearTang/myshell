@@ -311,7 +311,7 @@ async function handleRollback(version: string): Promise<void> {
         <span class="field-hint">只恢复标签壳，不自动连接服务器；点标签上的「重新连接」才建立会话。</span>
       </div>
     </div>
-    <p class="block-hint">最多保留 20 个标签。关闭后不再写入快照，下次启动从空白工作区开始。</p>
+    <p class="block-hint">默认关闭，启动进入欢迎页。开启后最多保留 20 个标签，且不含 AI 助手（MCP）打开的标签。</p>
   </section>
 
   <!-- 导入导出 -->

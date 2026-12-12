@@ -4,6 +4,8 @@
 // 渲染；合并规则（同一 operation_id 的后一条不覆盖前一条的缺失字段）和
 // 裁剪必须可单测，且测试不该把整个 Pinia store / localStorage 拉起来。
 
+import type { ConnectionConfig } from "../api";
+
 /** 保留的最近记录条数。只存在内存里，GUI 进程结束即清空。 */
 export const MCP_ACTIVITY_LIMIT = 200;
 
@@ -15,14 +17,24 @@ export interface McpActivityEntry {
   tool: string;
   /** gui = 可见终端；pipe/headless = 后台执行；headless_fallback = 降级后台。 */
   channel: string;
-  status: "running" | "succeeded" | "failed";
-  /** MCP 服务器进程 id：不同 AI 会话各自独立，面板按它分组；0 = 旧版未上报。 */
+  /** timed_out / cancelled / unknown 来自任务终态，比笼统的 failed 更好分支。 */
+  status: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "unknown";
+  /** MCP 服务器进程 id：不同 AI 会话各自独立，每行用徽标标注；0 = 旧版未上报。 */
   clientPid: number;
   /** 输入摘要（命令解 base64 并脱敏后的预览）。 */
   detail?: string;
   /** 结果摘要（stdout 开头或错误文本）。 */
   result?: string;
+  /** stdout / stderr 分块预览：失败时用户能分清输出与失败原因。 */
+  stdout?: string;
+  stderr?: string;
+  /** 失败原因（不含 stdout/stderr）。 */
   error?: string;
+  /** 完整输出文件路径（任务落盘位置，展开时可复制）。 */
+  outputFile?: string;
+  /** 机器可读的失败分类与建议动作（面板直接展示，便于用户判断）。 */
+  errorKind?: string;
+  hint?: string;
   exitCode?: number | null;
   durationMs?: number;
   /** MCP 侧开始执行的 epoch 毫秒。 */
@@ -54,6 +66,8 @@ export function channelLabel(channel: string): string {
   switch (channel) {
     case "gui":
       return "终端可见";
+    case "console":
+      return "界面控制台";
     case "pipe":
     case "exec_channel":
       return "后台执行";
@@ -71,35 +85,20 @@ export function clientProcessLabel(clientPid: number): string {
   return clientPid > 0 ? `MCP 会话 #${clientPid}` : "旧版 MCP 会话";
 }
 
-/** 面板分组：同一 MCP 进程的调用放在一起，运行中的组排最前。 */
-export interface McpActivityGroup {
-  clientPid: number;
-  label: string;
-  entries: McpActivityEntry[];
-}
-
-export function groupMcpActivity(log: readonly McpActivityEntry[]): McpActivityGroup[] {
-  const groups = new Map<number, McpActivityEntry[]>();
-  for (const entry of log) {
-    const list = groups.get(entry.clientPid);
-    if (list) list.push(entry);
-    else groups.set(entry.clientPid, [entry]);
-  }
-  const result: McpActivityGroup[] = Array.from(groups, ([clientPid, entries]) => ({
-    clientPid,
-    label: clientProcessLabel(clientPid),
-    entries,
-  }));
-  const hasRunning = (g: McpActivityGroup) => g.entries.some((e) => e.status === "running");
-  result.sort((a, b) => {
-    const ar = hasRunning(a) ? 0 : 1;
-    const br = hasRunning(b) ? 0 : 1;
-    if (ar !== br) return ar - br;
-    const at = Math.max(...a.entries.map((e) => e.updatedAt));
-    const bt = Math.max(...b.entries.map((e) => e.updatedAt));
-    return bt - at;
+/**
+ * 面板排序：运行中置顶，其余按最近更新降序。
+ *
+ * 不再按 MCP 进程分组：同一连接上的多次调用属于同一条工作流，按进程切开
+ * 会把一次任务拆成几段互不相邻的记录（用户看到的就是「对话不连贯」）。
+ * 进程身份降级为每行上的徽标，由 `clientProcessLabel` 渲染。
+ */
+export function sortMcpActivity(log: readonly McpActivityEntry[]): McpActivityEntry[] {
+  return [...log].sort((a, b) => {
+    if ((a.status === "running") !== (b.status === "running")) {
+      return a.status === "running" ? -1 : 1;
+    }
+    return b.updatedAt - a.updatedAt;
   });
-  return result;
 }
 
 /** HH:MM:SS（本地时区）。无效/缺失时间返回空串。 */
@@ -108,4 +107,52 @@ export function formatActivityClock(ts?: number): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** 归属解析用到的连接字段（结构化参数，纯逻辑层不依赖 store）。 */
+export type ActivityConnection = Pick<
+  ConnectionConfig,
+  "id" | "name" | "host" | "group_path" | "conn_type"
+>;
+
+/** 同一台机器存了 ssh / sftp 两条时，这些工具实际执行的是 sftp 那条
+ *  （与 myshell-mcp.rs 里各工具调用的 resolve_via_gui_sftp 对应）。 */
+const SFTP_FIRST_TOOLS = new Set([
+  "ssh_write_text",
+  "transfer_preflight",
+  "upload_project",
+  "download_project",
+]);
+
+/**
+ * 把 MCP 上报的原始连接参数解析成连接表里的那一条。
+ *
+ * MCP 的 mcp_activity 带的是调用方传入的原文（连接名 / 分组路径 / IP），而工具
+ * 真正执行时走的是 main.rs `ipc_connection_metadata` 的三步匹配。顺序必须一致，
+ * 否则按 IP 或分组路径调用的记录归不到任何连接，在所有连接的记录面板里都看不到。
+ * 恰好一条才归属；有歧义时不猜。
+ */
+export function resolveActivityConnection(
+  connections: readonly ActivityConnection[],
+  query: string,
+  tool = "",
+): ActivityConnection | undefined {
+  const q = query.trim();
+  if (!q) return undefined;
+  const pathOf = (c: ActivityConnection): string =>
+    `${(c.group_path ?? "").replace(/\/+$/, "")}/${c.name}`;
+  const passes = [
+    connections.filter((c) => c.id === q || c.name === q),
+    connections.filter((c) => pathOf(c) === q),
+    connections.filter((c) => c.host.toLowerCase() === q.toLowerCase()),
+  ];
+  for (const hits of passes) {
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) {
+      const prefer = tool.startsWith("sftp_") || SFTP_FIRST_TOOLS.has(tool) ? "sftp" : "ssh";
+      const typed = hits.filter((c) => (c.conn_type ?? "ssh") === prefer);
+      return typed.length === 1 ? typed[0] : undefined;
+    }
+  }
+  return undefined;
 }

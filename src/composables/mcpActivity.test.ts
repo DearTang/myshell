@@ -1,12 +1,12 @@
 // MCP 活动记录：running→完成必须合并成一条（否则面板每次调用留两行），
-// 不同 MCP 进程必须分组（两个 AI 会话不能看起来像一段交错的对话）。
+// 同一连接必须是一条时间线（按进程分段会把一次任务拆散），运行中置顶。
 import { describe, expect, it } from "vitest";
 
 import {
   MCP_ACTIVITY_LIMIT,
   channelLabel,
   clientProcessLabel,
-  groupMcpActivity,
+  sortMcpActivity,
   upsertMcpActivity,
   type McpActivityEntry,
 } from "./mcpActivity";
@@ -62,16 +62,15 @@ describe("upsertMcpActivity", () => {
   });
 });
 
-describe("groupMcpActivity", () => {
-  it("按 MCP 进程分组，运行中的组排最前", () => {
+describe("sortMcpActivity", () => {
+  it("同一连接一条时间线：运行中置顶，其余按更新时间降序", () => {
     const log = [
       entry({ operationId: "a", clientPid: 11, status: "succeeded", updatedAt: 10 }),
       entry({ operationId: "b", clientPid: 22, status: "running", updatedAt: 5 }),
+      entry({ operationId: "c", clientPid: 11, status: "succeeded", updatedAt: 20 }),
     ];
-    const groups = groupMcpActivity(log);
-    expect(groups.map((g) => g.clientPid)).toEqual([22, 11]);
-    expect(groups[0].entries).toHaveLength(1);
-    expect(groups[0].label).toBe(clientProcessLabel(22));
+    expect(sortMcpActivity(log).map((e) => e.operationId)).toEqual(["b", "c", "a"]);
+    expect(clientProcessLabel(22)).toBe("MCP 会话 #22");
   });
 });
 

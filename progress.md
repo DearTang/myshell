@@ -12031,3 +12031,88 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 - 三处 SHA 一致：本地 / origin/main / github/main 均为 `03bcaf0`；tag v2.26.1 指向 `d214596`，两平台 Release 均带 `MyShell_2.26.1_x64-setup.exe`。
 - 过程记录：skill 的 `build` 首次以后台任务运行时结果丢失且无产物，前台重跑一次成功（增量编译，422s）；没有代码或配置层面的失败原因需要处理。
 - 发布地址：https://gitee.com/argustang/myshell/releases/tag/v2.26.1 · https://github.com/DearTang/myshell/releases/tag/v2.26.1
+
+---
+
+## 阶段 298：MCP 通道判定修复与记录面板重做（2.26.2）
+
+- **根因修复**：pipe 通道原在 `Eof`/`Close` 上直接 `break`，退出码晚到就永久丢失；现三处收集统一给 `ExitStatus` 300ms 宽限。GUI 通道原只查 sentinel 第一次出现（必然先命中命令回显 `:$?`），结果行到了也发现不了；现抽到 `terminalMarker.ts` 遍历所有出现位置，只认 `<marker>:<数字>`，MCP 桥与面板控制台共用。
+- **完成语义**：GUI 空闲兜底 5s→12s；提示符回归时按 `completed:true / exit_code:null` 收尾（跑完但退出码未知，不伪装成 0），否则 `timed_out`。pipe 非零退出现在返回 `status:"failed"`，活动面板不再把它显示成「成功」（`isError` 仍保持既有语义：非零退出不是工具错误）。
+- **版本闸**：GUI 与 MCP 版本不同则拒绝 gui 通道并返回 `error_kind:version_mismatch`，不静默降级到无头通道；`mcp_presence` 带 `mcp_version`，设置页可看匹配状态。`health_info.capabilities` 补 `exec_in_tab`。
+- **记录面板**：单连接一条时间线，进程降级为行内徽标并标「已退出」；状态细分成功/失败/超时/已取消/结果未知；展开分块显示 `error_kind`、`hint`、stdout/stderr、退出码与输出文件；busy 条目可「解除占用」；支持只看某进程过滤。
+- **面板控制台**：底部可直接输入命令、实时读回输出、可取消；复用普通（非 `· AI`）终端标签，与 AI 会话隔离，不经 AI 确认门，结果写回同一条时间线。
+- **本机部署**：GUI 与 `myshell-mcp.exe` 均已替换为 2.26.2，旧 2.26.1 文件以 `.2.26.1.20261209-141203.bak` 备份；正在运行的旧进程未关闭，重启后生效。
+- **安装包**：`npm run tauri:build` 产出 `G:/Rust/cargo_target/release/bundle/nsis/MyShell_2.26.2_x64-setup.exe`（15,067,775 字节），未提交、未推送、未发布。
+
+**验证**：
+- `npm run test:ts`、`npm run build` 通过；Vitest 全量 146/146 通过；新增 terminalMarker 与面板用例后相关三文件 22/22 通过。
+- `cargo test --bin myshell-mcp`：63/63 通过。
+- Edge 实测：开发页单独挂载 `McpActivityPanel`（夹具数据），确认时间线、已退出徽标、展开诊断块、busy 解除占用、进程过滤与底部控制台布局；据此修正了输入框与背景融为一体的问题。**这不是运行中 GUI 的真实连接验证**。
+- 新 MCP 2.26.2 对运行中的 GUI 2.26.1 实测：`echo hi`→exit 0；`bash -c 'echo out; exit 3'`→exit 3/status failed；stdout/stderr 分流正确；gui 通道 157ms 返回 `version_mismatch`。
+
+**取舍**：
+- 未做「timed_out 后迟到的 sentinel 纠正为 succeeded」：MCP 调用已返回，纠正只改本地记录、无法改调用方已拿到的事实；改为提高 idle 阈值 + 提示符回归兜底，避免误报。
+- 未补 pipe 宽限循环的独立 Rust 单测（循环内嵌 `select!`，强依赖真实 SSH 帧序）；由 63 个 Rust 单测与真实 SSH 端到端探针覆盖。
+- 未擅自关闭用户 MyShell 窗口（会断开会话）：GUI 侧 sentinel、连续 10 条不锁死、面板控制台真实执行，需重启 MyShell 后再验。
+- 「安装包」只构建，不提交、不推送、不发布。
+
+**五问重启检查（阶段 298）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修复 MCP 的 pipe 退出码、GUI sentinel 与版本闸，重做记录面板并加控制台；本机二进制替换为 2.26.2。 |
+| 我想去哪里？ | 同版本 GUI + MCP 下，命令结果可见、状态准确、失败可分支，用户能直接在面板操作。 |
+| 我要去哪里？ | 重启 MyShell 与 AI 客户端，用 `mcp_health` 确认两边均 2.26.2；跑 gui 单条与连续 10 条命令、面板控制台。 |
+| 什么可能导致偏离？ | 旧 GUI 2.26.1 仍在运行时，新 MCP 会正确拒绝 gui 通道；只替换一边会出现 `version_mismatch`。 |
+| 下一步最小可验证动作？ | 重启 MyShell 和 AI 客户端，调 `mcp_health`，然后 gui 通道 `echo hi` 应成功，pipe `exit 3` 应 status failed。 |
+| 目标是什么？ | 消除「命令成功却报失败」和一次超时锁死连接，让 MCP 调用在界面上连贯、可读、可操作。 |
+
+---
+
+## 阶段 299：MCP 凭据传输修复（2.26.2）
+
+- **根因**：`fc80450`（v2.25.0）给 `ConnectionConfig` 的 `password` / `key_passphrase` / `proxy_password` 加了 `#[serde(skip_serializing)]`，堵住凭据进入 webview 的路径；但 GUI 的 `get_connection_secrets` 仍用裸 `serde_json::to_value(&config)` 把配置发给 MCP，这三个字段被静默丢弃。MCP 的 pipe 通道与 `sftp_*` 因此在认证前就失败，`ssh.rs` 报「未找到保存的密码，请重新编辑该连接并输入密码」，界面上看起来像账号密码错。v2.24.0 没有该属性，回退到 2.25.0 仍在回归区间内，这就是「回退也用不了」的原因。
+- **修复**：`get_connection_secrets` 改用 `export_connection_json`（与备份导出共用，显式补回四个 `skip_serializing` 字段）；补上 key 认证缺失的 `key_passphrase` 读取；keyring 读取失败不再用 `if let Ok` 吞掉，改为返回 `ok:false` 与具体错误。凭据仍只走已认证的本地 IPC，不进入 webview。
+- **验证**：`cargo check --bin myshell` 通过（仅既有警告）；`cargo test --bin myshell export_json` 2/2 通过，复用既有 `export_dump_tests`（其中已断言裸序列化丢 password、`export_connection_json` 保留四字段）。
+- **本机临时恢复**：omp 的 `~/.omp/agent/mcp.json` 已改为安装目录 `E:\Program Files\MyShell\myshell-mcp.exe`；omp 会话缓存旧命令，因此把安装版 2.25.0 复制到 `G:\Rust\cargo_target\debug\myshell-mcp.exe`（原 2.26.0 备份为 `.2.26.0.bak`）。`mcp_health` 现报 MCP=GUI=2.25.0、`exec_gui_ready=true`；gui 通道对 `135.32.64.34` 实测 `echo MCP_OK` 返回 stdout，认证畅通。
+- **遗留**：该次 gui 调用仍报 `timed_out`（stdout 已回、完成标记未确认），属阶段 298 的完成判定议题，本次未改；pipe 通道需安装含本修复的 2.26.x 才恢复；debug 二进制是临时替换，下次 `cargo build` 会覆盖为新构建（含修复），届时需与 GUI 同版本。
+- **构建修复**：打测试包时发现 `src-tauri/src/bin/myshell-mcp.rs` 把一段裸 `if` 当成 `tokio::select!` 的分支写入宏内（阶段 298 未提交代码），报 `no rules expected keyword if`，`myshell-mcp` 无法编译；改为 `sleep_until(deadline), if exit_deadline.is_some() => break` 合法分支，并补上 `match msg` handler 后缺失的分支分隔逗号。`cargo build --release --bin myshell-mcp` 通过；测试包 `MyShell_2.26.2-test_x64-setup.exe`（15,092,053 字节）构建成功。
+
+**取舍**：
+- 未新增单测：既有 `export_json_keeps_credentials_that_connection_config_skips` 已锁同一契约，新增只是重复。
+- 未采用独立凭据传输类型（计划中的方案 C）：回归修复优先最小改动，复用现成 `export_connection_json`；类型隔离留作后续加固。
+- 未关闭或重启用户的 MyShell：gui 通道真实验证已完成；pipe 通道验证以新安装包为准。
+- README 更新日志未加条目：本次不改变用户可见功能叙述，阶段 298 同样未改。
+
+**五问重启检查（阶段 299）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 修复 GUI 向 MCP 传输连接凭据时丢失 password / key_passphrase / proxy_password；本机临时对齐 MCP 与 GUI 版本并实测 gui 通道。 |
+| 我想去哪里？ | 任何通道与文件工具都能拿到真实凭据，不再出现「未找到保存的密码」这种伪账号错误。 |
+| 我要去哪里？ | 安装含本修复的 2.26.x（GUI 与 MCP 同包），用 `mcp_health` 确认版本一致后验证 pipe 通道与 `sftp_list`。 |
+| 什么可能导致偏离？ | 只换一边二进制会触发 `version_mismatch`；debug 目录被重新构建后与安装版 GUI 再次版本不一致。 |
+| 下一步最小可验证动作？ | 安装同版本 GUI+MCP，`mcp_health` 报 match=true，`ssh_exec exec_channel=pipe` 返回 `completed:true`。 |
+| 目标是什么？ | 凭据传输在类型与语义上都正确，MCP 各通道可靠认证且错误可诊断。 |
+
+---
+
+## 阶段 300：修复启动误入红色「会话已恢复」页（会话恢复默认关闭 + 过滤 MCP 标签）
+
+- **根因**：`src/store/sessionRestore.ts` 的 `isRestoreEnabled()` 原为 `localStorage.getItem("myshell-restore-session") !== "0"`，导致会话恢复默认开启；用户退出前未关的标签（含本机实测 `localStorage` 中残留的 MCP 自动打开标签 `argus@192.168.3.30 · AI`）在下次启动解锁保险库后自动恢复并覆盖首页；且 `src/App.vue` 渲染恢复标签壳时复用了连接失败页的红色 `.error-icon`，视觉上像程序报错。
+- **修复**：
+  - `src/store/sessionRestore.ts`：`isRestoreEnabled()` 改为显式开启（`=== "1"`），默认关闭；`setRestoreEnabled(false)` 时清除 `myshell-session-tabs` 快照；`persistSessionTabs()` 排除 `mcpOwner` 或名称以 ` · AI` 结尾的 MCP 临时标签；`restoreSessionTabs()` 同样跳过历史快照里残留的 ` · AI` 标签。
+  - `src/App.vue`：「会话已恢复」图标容器改用 `.restored-icon`（主题强调色 `--accent-primary` / `--accent-primary-muted` / `--border-accent`），与连接失败的红色 `.error-icon` 区分。
+  - `src/components/settings/DataSection.vue` 与 `README.md` 同步注明「默认关闭，不含 AI 助手（MCP）打开的标签」。
+  - `src/store/sessionRestore.test.ts` 覆盖默认关闭、历史遗留快照不恢复、过滤 MCP 标签、关闭开关清快照及显式开启后的恢复流程。
+
+**五问重启检查（阶段 300）**：
+
+| 问题 | 回答 |
+|---|---|
+| 我刚刚做了什么？ | 将启动会话恢复改为默认关闭、关闭清快照并过滤 MCP 临时标签，修复恢复占位页误用红色错误图标样式，同步测试与文档。 |
+| 我想去哪里？ | 默认启动直接进入欢迎页；仅在用户主动开启恢复时才恢复其本人打开的标签，且视觉不误导为报错。 |
+| 我要去哪里？ | 后续构建新版安装包（或 `cargo tauri dev`）生效到本地桌面端。 |
+| 什么可能导致偏离？ | 仅改动源码不会更新已安装的 `v2.26.2` 桌面程序，需重新打包安装后本地应用才生效。 |
+| 下一步最小可验证动作？ | 运行 `npx vitest run src/store/sessionRestore.test.ts` 与 `npm run test:ts` 确认全绿。 |
+| 目标是什么？ | 消除启动时莫名出现断开标签与红色类报错页的问题。 |

@@ -116,11 +116,21 @@ function toggleAiPanel(): void {
   ui.rightPanelTab = "ai";
 }
 
+/** 该连接上正在执行的 MCP 调用。记录面板的控制台命令不是 AI 发起的，不进角标。
+ *  记录是全局一张表，按连接各自查：两台机器同时被操作时，两个标签都要有角标。 */
+function runningActivity(tab: Tab) {
+  if (!tab.connectionId) return undefined;
+  return ui.mcpActivityLog.find(
+    (entry) =>
+      entry.status === "running" &&
+      entry.connectionId === tab.connectionId &&
+      entry.tool !== "console",
+  );
+}
+
 function activityBadge(tab: Tab): string {
-  const activity = ui.mcpActivity;
-  if (!activity || activity.connectionId !== tab.connectionId) return "";
-  if (activity.status === "running") return `AI ${activity.channel === "gui" ? "终端" : "后台"}操作中`;
-  return "";
+  const running = runningActivity(tab);
+  return running ? `AI ${running.channel === "gui" ? "终端" : "后台"}操作中` : "";
 }
 
 // ── 下拉面板开关 ──
@@ -443,7 +453,7 @@ function openQuickCommands(): void {
             <span
               v-if="activityBadge(tab)"
               class="tab-task-badge is-activity"
-              :title="`${ui.mcpActivity?.tool}：${ui.mcpActivity?.status === 'running' ? '正在执行' : '已结束'}`"
+              :title="`${runningActivity(tab)?.tool}：正在执行`"
             >{{ activityBadge(tab) }}</span>
           </span>
 

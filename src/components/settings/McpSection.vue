@@ -2,10 +2,11 @@
      active 属性语义沿用旧版：每次切到本类目都重新拉取工具/目录/规则（规则编辑器
      拆分为 CommandRulesEditor，自行响应 active）。 -->
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import { MyButton, MyIcon, MyToggle, toast } from "myui";
 import {
+  getAppVersion,
   mcpDetectTools,
   mcpWriteConfig,
   mcpRemoveConfig,
@@ -29,6 +30,15 @@ const mcpConfiguring = ref(false);
 const attachmentDir = ref<string | null>(null);
 const attachmentDirPicking = ref(false);
 const attachmentDirAcknowledged = ref(false);
+
+// ── 运行时版本对照：GUI 自身版本 vs 本次运行连上来的 MCP 服务版本 ──
+// 两者必须来自同一构建：GUI 侧 exec 协议随版本变化，旧 MCP 会把已跑完的
+// 命令判成超时并锁住连接（实测 2.26.0 MCP + 2.26.1 GUI）。
+const guiVersion = ref("");
+const mcpVersions = computed(() => ui.mcpClientVersions);
+const versionsMismatch = computed(
+  () => !!guiVersion.value && mcpVersions.value.some((v) => v !== guiVersion.value),
+);
 
 function loadAll(): void {
   // 检测已安装的工具
@@ -54,7 +64,14 @@ function loadAll(): void {
   }
 }
 
-onMounted(loadAll);
+onMounted(() => {
+  loadAll();
+  void getAppVersion()
+    .then((v) => {
+      guiVersion.value = v;
+    })
+    .catch(() => {});
+});
 
 watch(
   () => props.active,
@@ -184,6 +201,31 @@ function toolIcon(id: string): string {
           @update:model-value="onShowMcpActivityChange"
         />
         <span class="field-hint">MCP 调用发生时自动展开右侧「MCP 调用记录」栏；关闭栏后本次运行不再自动弹出</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="settings-block">
+    <h2 class="block-title">运行时版本</h2>
+    <div class="field-row">
+      <span class="field-label">MyShell</span>
+      <div class="field-control">
+        <span class="field-hint">{{ guiVersion || "读取中…" }}</span>
+      </div>
+    </div>
+    <div class="field-row">
+      <span class="field-label">MCP 服务</span>
+      <div class="field-control">
+        <span v-if="mcpVersions.length === 0" class="field-hint">
+          本次运行尚未检测到 MCP 服务进程（AI 工具调用后这里会显示版本）
+        </span>
+        <span v-else class="field-hint">
+          {{ mcpVersions.join(" / ") }}
+          <span v-if="versionsMismatch" class="version-warn">
+            版本不匹配：请重装到同一版本（GUI 与 myshell-mcp.exe 一起更新）后重启 AI 客户端
+          </span>
+          <span v-else class="version-ok">已匹配</span>
+        </span>
       </div>
     </div>
   </section>
@@ -378,6 +420,18 @@ function toolIcon(id: string): string {
 }
 
 .tool-status .ok {
+  color: var(--success);
+}
+
+/* 运行时版本对照：不匹配是要用户动手修的状态，用危险色而不是提示色。 */
+.version-warn {
+  display: block;
+  margin-top: 2px;
+  color: var(--danger);
+}
+
+.version-ok {
+  margin-left: 4px;
   color: var(--success);
 }
 

@@ -47,7 +47,28 @@ beforeEach(() => {
 });
 
 describe("persistSessionTabs", () => {
-  it("把标签的连接 id 与类型写入快照", () => {
+  it("默认关闭：不写快照，也不恢复旧快照", () => {
+    connectionsStore.connections = [cfg({ id: "c1" })];
+    sessions.tabs = [
+      { id: "t1", name: "x", type: "terminal", connType: "ssh", connectionId: "c1" },
+    ];
+
+    persistSessionTabs();
+    expect(isRestoreEnabled()).toBe(false);
+    expect(localStorage.getItem("myshell-session-tabs")).toBeNull();
+
+    // 即使存在旧版本遗留快照，默认关闭时启动也不恢复
+    localStorage.setItem(
+      "myshell-session-tabs",
+      JSON.stringify({ tabs: [{ connectionId: "c1", type: "terminal" }], activeIndex: 0 }),
+    );
+    sessions.tabs = [];
+    expect(restoreSessionTabs()).toBe(0);
+    expect(sessions.tabs).toHaveLength(0);
+  });
+
+  it("开启后把标签的连接 id 与类型写入快照", () => {
+    setRestoreEnabled(true);
     sessions.tabs = [
       { id: "t1", name: "root@10.0.0.1", type: "terminal", connType: "ssh", connectionId: "c1" },
       { id: "t2", name: "root@10.0.0.2", type: "terminal", connType: "ssh", connectionId: "c2" },
@@ -66,6 +87,7 @@ describe("persistSessionTabs", () => {
   });
 
   it("内容没变时不重复写盘", () => {
+    setRestoreEnabled(true);
     sessions.tabs = [
       { id: "t1", name: "a", type: "terminal", connType: "ssh", connectionId: "c1" },
     ];
@@ -74,9 +96,56 @@ describe("persistSessionTabs", () => {
     persistSessionTabs();
     expect(localStorage.getItem("myshell-session-tabs")).toBe(first);
   });
+
+  it("不把 MCP 打开的 AI 标签写进快照", () => {
+    setRestoreEnabled(true);
+    sessions.tabs = [
+      { id: "t0", name: "root@10.0.0.1 · AI", type: "terminal", connType: "ssh", connectionId: "c1" },
+      { id: "t1", name: "root@10.0.0.1", type: "terminal", connType: "ssh", connectionId: "c1" },
+      {
+        id: "t2",
+        name: "自定义名",
+        type: "terminal",
+        connType: "ssh",
+        connectionId: "c2",
+        mcpOwner: { pid: 123, instanceId: "inst-1" },
+      },
+    ];
+    sessions.activeTabId = "t1";
+
+    persistSessionTabs();
+
+    const raw = JSON.parse(localStorage.getItem("myshell-session-tabs") ?? "{}") as {
+      tabs: Array<{ connectionId: string; name: string }>;
+      activeIndex: number;
+    };
+    expect(raw.tabs).toHaveLength(1);
+    expect(raw.tabs[0].name).toBe("root@10.0.0.1");
+    expect(raw.activeIndex).toBe(0);
+  });
+
+  it("关闭恢复开关时清掉已有快照且不再写入", () => {
+    setRestoreEnabled(true);
+    sessions.tabs = [
+      { id: "t1", name: "x", type: "terminal", connType: "ssh", connectionId: "c1" },
+    ];
+    persistSessionTabs();
+    expect(localStorage.getItem("myshell-session-tabs")).not.toBeNull();
+
+    setRestoreEnabled(false);
+    expect(localStorage.getItem("myshell-session-tabs")).toBeNull();
+
+    persistSessionTabs();
+    expect(localStorage.getItem("myshell-session-tabs")).toBeNull();
+    expect(isRestoreEnabled()).toBe(false);
+  });
 });
 
 describe("restoreSessionTabs", () => {
+  beforeEach(() => {
+    setRestoreEnabled(true);
+  });
+
   it("恢复出的标签处于未连接状态，连接由用户点「重新连接」建立", () => {
     connectionsStore.connections = [cfg({ id: "c1" })];
     sessions.tabs = [
@@ -109,6 +178,20 @@ describe("restoreSessionTabs", () => {
     expect(sessions.tabs[0].name).toBe("我的生产机");
   });
 
+  it("旧快照里残留的 MCP 标签不恢复", () => {
+    connectionsStore.connections = [cfg({ id: "c1" })];
+    localStorage.setItem(
+      "myshell-session-tabs",
+      JSON.stringify({
+        tabs: [{ connectionId: "c1", type: "terminal", name: "root@10.0.0.1 · AI" }],
+        activeIndex: 0,
+      }),
+    );
+
+    expect(restoreSessionTabs()).toBe(0);
+    expect(sessions.tabs).toHaveLength(0);
+  });
+
   it("连接已被删除时跳过该标签", () => {
     connectionsStore.connections = [];
     sessions.tabs = [
@@ -134,17 +217,5 @@ describe("restoreSessionTabs", () => {
     expect(restoreSessionTabs()).toBe(0);
     expect(sessions.tabs).toHaveLength(1);
     expect(sessions.tabs[0].id).toBe("t9");
-  });
-
-  it("关闭恢复开关后不再写入快照", () => {
-    setRestoreEnabled(false);
-    sessions.tabs = [
-      { id: "t1", name: "x", type: "terminal", connType: "ssh", connectionId: "c1" },
-    ];
-
-    persistSessionTabs();
-
-    expect(localStorage.getItem("myshell-session-tabs")).toBeNull();
-    expect(isRestoreEnabled()).toBe(false);
   });
 });

@@ -701,7 +701,7 @@ function onOpenQuickCommandsManage(cid?: string): void {
 
             <!-- 恢复的标签：只恢复了壳，连接尚未建立（启动时不批量拨号） -->
             <div v-else-if="tab.status === 'disconnected' && !tab.sessionId" class="error-state">
-              <div class="error-icon" aria-hidden="true">
+              <div class="restored-icon" aria-hidden="true">
                 <MyIcon :size="30" name="Connection" />
               </div>
               <div class="error-title">会话已恢复</div>
@@ -1143,17 +1143,28 @@ function onOpenQuickCommandsManage(cid?: string): void {
   -webkit-backdrop-filter: blur(var(--glass-blur, 12px));
 }
 
-.error-icon {
+.error-icon,
+.restored-icon {
   width: 64px;
   height: 64px;
   display: flex;
   align-items: center;
   justify-content: center;
+  border-radius: var(--radius-xl);
+  margin-bottom: 20px;
+}
+
+.error-icon {
   color: var(--error);
   background: var(--error-muted);
   border: 1px solid var(--error);
-  border-radius: var(--radius-xl);
-  margin-bottom: 20px;
+}
+
+/* 恢复的标签不是错误：走主题强调色，与连接失败的红色警报区分。 */
+.restored-icon {
+  color: var(--accent-primary);
+  background: var(--accent-primary-muted);
+  border: 1px solid var(--border-accent);
 }
 
 .error-title {

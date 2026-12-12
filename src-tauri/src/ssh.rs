@@ -2103,6 +2103,8 @@ async fn channel_reader(
     // dead lingers in the map until the user closes the tab, which is fine —
     // the terminal already shows "[Connection closed]" and SFTP ops on a dead
     // handle return a clean error instead of crashing.
+    // 兜底注销 MCP 原始输出捕获：会话异常断开而前端未发 capture_end 时不泄漏映射。
+    crate::mcp_tasks::unregister_session_capture(&session_id);
     log::info!("[ssh:{}] channel_reader exited", session_id);
 }
 
@@ -2978,6 +2980,8 @@ fn append_capped(
     incoming: &[u8],
     last_flush: &mut Instant,
 ) {
+    // MCP 完整输出先于展示缓冲的截断落盘，且不依赖前端定时器。
+    crate::mcp_tasks::capture_session_output(session_id, incoming);
     let space = MAX_BUFFER_SIZE.saturating_sub(buffer.len());
     if incoming.len() <= space {
         buffer.extend_from_slice(incoming);

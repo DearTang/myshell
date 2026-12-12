@@ -24,13 +24,16 @@ interface PersistedSession {
   activeIndex: number;
 }
 
+/** 默认关闭：启动应进入欢迎页，恢复标签必须是用户主动开启的行为。 */
 export function isRestoreEnabled(): boolean {
-  return localStorage.getItem(RESTORE_KEY) !== "0";
+  return localStorage.getItem(RESTORE_KEY) === "1";
 }
 
 export function setRestoreEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(RESTORE_KEY, enabled ? "1" : "0");
+    // 关闭即丢掉旧快照：下次重新开启时不该恢复一份早已过期的标签列表。
+    if (!enabled) localStorage.removeItem(TABS_KEY);
   } catch {
     /* best-effort */
   }
@@ -50,7 +53,10 @@ function read(): PersistedSession | null {
 
 export function persistSessionTabs(): void {
   if (!isRestoreEnabled()) return;
-  const tabs = sessions.tabs.filter((t) => t.connectionId).slice(0, MAX_PERSISTED);
+  // 排除 MCP 专属标签：它们跟随 MCP 进程生命周期，重启后原进程已退出。
+  const tabs = sessions.tabs
+    .filter((t) => t.connectionId && !t.mcpOwner && !t.name.endsWith(" · AI"))
+    .slice(0, MAX_PERSISTED);
   const activeIndex = tabs.findIndex((t) => t.id === sessions.activeTabId);
   const snapshot: PersistedSession = {
     tabs: tabs.map((t) => ({
@@ -93,6 +99,8 @@ export function restoreSessionTabs(): number {
 
   const restored: Tab[] = [];
   for (const p of saved.tabs) {
+    // 旧版本写下的快照里可能还留着 MCP 标签，这里同样不恢复。
+    if (p.name?.endsWith(" · AI")) continue;
     const config = connectionsStore.connections.find((c) => c.id === p.connectionId);
     if (!config) continue; // 连接已被删除，静默跳过
     const connType = (p.connType ?? config.conn_type ?? "ssh") as ConnType;

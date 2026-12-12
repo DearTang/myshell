@@ -37,9 +37,11 @@ import { captureTerminalToDataUrl } from "../utils/screenshot";
 import { stripFromAnsiPosition } from "../utils/ansi";
 import { execHardTimeoutOutcome, execWatchdogOutcome } from "./mcpExecTimeout";
 import {
+  resolveActivityConnection,
   upsertMcpActivity,
   type McpActivityEntry,
 } from "./mcpActivity";
+import { findMarkerResult, promptReturned, visibleTerminalText } from "./terminalMarker";
 import type { Tab } from "../api";
 
 interface McpGuiCommand {
@@ -65,6 +67,8 @@ interface McpGuiCommand {
    *  标签 —— 每个 MCP 客户端进程一条独立持久 shell，多进程不串台。 */
   client_pid?: number;
   client_instance_id?: string;
+  /** `mcp_presence`：MCP 二进制版本（旧版不发 → 空串）。 */
+  mcp_version?: string;
   /** `mcp_confirm`（不可逆文件操作确认）：被请求的操作名称，如「上传文件（可能覆盖）」 */
   operation?: string;
   /** `mcp_confirm`：目标连接名，用于弹窗标题 */
@@ -79,12 +83,19 @@ interface McpGuiCommand {
   tool?: string;
   channel?: string;
   operation_id?: string;
-  status?: "running" | "succeeded" | "failed";
+  status?: McpActivityEntry["status"];
   /** `mcp_activity`：结果摘要（stdout 开头或错误文本）。 */
   result?: string;
+  /** stdout / stderr 分块预览（失败时与 error 分开显示）。 */
+  stdout?: string;
+  stderr?: string;
   error?: string;
+  /** `mcp_activity`：完整输出文件（面板展开时给出可复制的路径）。 */
+  output_file?: string;
   exit_code?: number | null;
   duration_ms?: number;
+  error_kind?: string;
+  hint?: string;
   started_at?: number;
   /** `mcp_confirm`：实际授权范围（连接名）。 */
   scopes?: string[];
@@ -100,6 +111,24 @@ interface McpGuiCommand {
 // 锁要防的 sentinel 串台。阈值 = max(MCP_LOCK_STALE_MS, 本请求 timeout + 10s)。
 const mcpExecLocks = new Map<string, number>();
 const MCP_LOCK_STALE_MS = 60_000;
+
+/**
+ * 面板「解除占用」：释放某连接（可限定某个 MCP 进程）上残留的执行锁。
+ *
+ * 只在锁陈旧或用户明确要求时用 —— 释放后下一条命令会注入可能仍在执行的
+ * PTY，效果不同于按 Ctrl+C（后者会真的中断远端进程）。返回释放的数量。
+ */
+export function releaseMcpExecLock(connectionId: string, clientPid?: number): number {
+  let removed = 0;
+  for (const key of Array.from(mcpExecLocks.keys())) {
+    const sep = key.lastIndexOf(":");
+    if (sep < 0) continue;
+    if (key.slice(0, sep) !== connectionId) continue;
+    if (clientPid !== undefined && Number(key.slice(sep + 1)) !== clientPid) continue;
+    if (mcpExecLocks.delete(key)) removed += 1;
+  }
+  return removed;
+}
 
 /**
  * 已确认 TERM 齐备的会话集合（sessionId）。
@@ -235,7 +264,6 @@ interface McpExecTask {
   cancel: () => void;
 }
 const mcpExecTasks = new Map<string, McpExecTask>();
-const MCP_OUTPUT_FLUSH_MS = 100;
 
 /**
  * 把 MCP 正在使用的标签带到前台——但只在用户没有别的活动标签时。
@@ -272,6 +300,7 @@ function markMcpTab(tabId: string, owner?: { pid: number; instanceId: string }):
 // pid / instance_id：不登记，也就永不自动关标签（安全默认）。
 interface McpClientState {
   pid: number;
+  version: string;
   lastSeen: number;
   lastActivityAt: number;
 }
@@ -315,6 +344,16 @@ function forgetMcpClient(instanceId: string): void {
   for (const key of Object.keys(ui.mcpSessionAllowedScopes)) {
     if (key.startsWith(`${instanceId}:`)) delete ui.mcpSessionAllowedScopes[key];
   }
+  syncAlivePids();
+}
+
+/** 把存活表同步到 UI：面板据此把历史记录标成「已退出」，设置页据此展示当前
+ *  存活进程的版本（旧版进程退出后告警自动消失）。 */
+function syncAlivePids(): void {
+  ui.mcpAlivePids = Array.from(new Set(Array.from(mcpClients.values(), (c) => c.pid)));
+  ui.mcpClientVersions = Array.from(
+    new Set(Array.from(mcpClients.values(), (c) => c.version).filter((v) => v.length > 0)),
+  );
 }
 
 /** 终端回显的单次输出行数上限；右栏保留完整记录。 */
@@ -460,11 +499,14 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       const pid = event.payload.client_pid ?? 0;
       if (!instanceId || pid <= 0) return;
       const prev = mcpClients.get(instanceId);
+      const version = event.payload.mcp_version || prev?.version || "";
       mcpClients.set(instanceId, {
         pid,
+        version,
         lastSeen: Date.now(),
         lastActivityAt: prev?.lastActivityAt ?? Date.now(),
       });
+      syncAlivePids();
       // 新的 MCP 客户端实例 = 新会话：允许再自动展开一次记录栏。
       if (!prev) mcpRailAutoOpened = false;
       return;
@@ -480,11 +522,13 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
     if (action === "mcp_activity") {
       const connection = event.payload.connection || connection_id || "";
-      const config = connectionsStore.connections.find((c) => c.id === connection || c.name === connection);
       const tool = event.payload.tool || "MCP";
       const status = event.payload.status || "running";
       const channel = event.payload.channel || "headless";
       const operationId = event.payload.operation_id || `${tool}-${Date.now()}`;
+      // MCP 上报的是调用方传入的原文（连接名 / 分组路径 / IP）：按工具实际执行时
+      // 的同一套规则解析，记录才会落到对应连接的面板下。
+      const config = resolveActivityConnection(connectionsStore.connections, connection, tool);
       const connectionId = config?.id || connection;
       const connectionName = config?.name || connection || "—";
       ui.mcpActivity = {
@@ -507,7 +551,12 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         clientPid: event.payload.client_pid ?? 0,
         detail: event.payload.detail,
         result: event.payload.result,
+        stdout: event.payload.stdout,
+        stderr: event.payload.stderr,
+        outputFile: event.payload.output_file,
         error: event.payload.error,
+        errorKind: event.payload.error_kind,
+        hint: event.payload.hint,
         exitCode: event.payload.exit_code,
         durationMs: event.payload.duration_ms,
         startedAt: event.payload.started_at,
@@ -762,7 +811,8 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
               `上一条命令仍在本进程该服务器的终端中执行（已运行约 ${Math.round(lockAge / 1000)} 秒）。` +
               "交互式终端一次只能跑一条命令，请等待上一条结束后重试" +
               (remainSec > 0 ? `（预计最多再等 ${remainSec} 秒）` : "") +
-              "。命令未发送到远端，可以安全重试。" +
+              "。命令未发送到远端，可以安全重试；若确认旧命令已结束，" +
+              "可在「MCP 记录」面板点该条目的「解除占用」立即释放。" +
               "后续如需运行耗时命令，请改用 `ssh_run`（异步，不受此锁限制，可用 `ssh_cancel` 取消），" +
               "或用 nohup 后台执行（如 `nohup pip install -e . > /tmp/log 2>&1 &`）后轮询日志文件。",
           });
@@ -796,8 +846,6 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
       // 输出订阅的解绑钩子，由 runExec 在挂好监听后装入。finishExec 统一调用它，
       // 保证「看门狗超时」「硬超时」「正常收尾」三条路径都不会漏掉 IPC 监听。
       let stopOutput: (() => void) | null = null;
-      let outputFlush: number | undefined;
-      let flushTaskOutput: (() => void) | undefined;
       let stopCommandTimer: (() => void) | undefined;
       // exit_code 允许 null：空闲回退时命令「是否跑完」未确认，如实上报 null
       // 而不是默认 0。completed 缺省视为 true（快命令的正常路径不带该字段）。
@@ -807,17 +855,19 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         exit_code?: number | null;
         completed?: boolean;
         error?: string;
-        status?: "succeeded" | "failed" | "cancelled" | "timed_out";
+        status?: "succeeded" | "failed" | "cancelled" | "timed_out" | "unknown";
         phase?: string;
         possible_remote_still_running?: boolean;
+        output_truncated?: boolean;
       }) => {
         if (settled) return;
         clearTimeout(watchdog);
-        clearTimeout(outputFlush);
         stopCommandTimer?.();
-        flushTaskOutput?.();
         settled = true;
         stopOutput?.();
+        if (taskSessionId && taskId) {
+          void mcpTaskUpdate({ task_id: taskId, session_id: taskSessionId, capture_end: true });
+        }
         // 超时不是结束：命令可能仍占着这个终端。锁和取消句柄都留着，下一条
         // ssh_exec 会被明确拒绝（busy），而不是把第二条命令送进仍在跑第一条
         // 的 shell；之后由用户或调用方 `ssh_cancel` 发 Ctrl+C 才解锁。
@@ -1037,84 +1087,19 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         const sentinel = `__MCP_DONE_${Math.random().toString(36).slice(2, 14)}__`;
 
         let outputBuf = "";
-        // Chunks stay raw (including ANSI/sentinel bytes); the task output log is
-        // the authoritative stream, while outputBuf remains the legacy result.
-        const pendingOutputChunks: string[] = [];
         let done = false;
         let timedOut = false;
         let lastDataAt = Date.now();
         let sawSentinelEcho = false;
+        // 命令回显是否已出现：用来决定「可以发 sentinel 了」以及空闲兜底
+        // 是否有意义（连命令都没送到时不该按空闲收场）。
+        let sawCommandEcho = false;
         // 流式解码器：PTY 输出按 16ms/16KiB 批量 flush，一个多字节 UTF-8 字符
         // （中文）恰好被切成两片时，无状态 decode 会把前半段变成不可恢复的
         // U+FFFD。带 stream:true 的单实例解码器跨 chunk 保留那半个字符。
         const decoder = new TextDecoder("utf-8", { fatal: false });
 
-        // 在原始字节流里跳过 ANSI/OSC 转义与 \r 之后找 sentinel 结果行，
-        // 返回 [buf 中的原始下标, 退出码]；找不到返回 null。
-        //
-        // 折行时 readline 会在行中间插入光标移动转义（CSI），且这些转义恰好
-        // 可能落在 sentinel 内部 —— 所以在原始串上 startsWith 会脱靶，而那
-        // 正是「含管道/重定向的命令固定多等 5-6 秒」的根因。做法：先构造
-        // 「可见字符 → 原始下标」的映射，再在可见文本上匹配并取码，最后把
-        // 下标翻译回原始位置（截断输出要用）。
-        const findSentinelResult = (buf: string, from: number): [number, number] | null => {
-          // 一遍扫描：剥掉转义，同时记录每个可见字符的原始下标。
-          let visible = "";
-          const map: number[] = [];
-          let i = from;
-          while (i < buf.length) {
-            const ch = buf[i];
-            if (ch === "\x1b") {
-              if (buf[i + 1] === "[") {
-                i += 2;
-                while (i < buf.length && !/[a-zA-Z]/.test(buf[i])) i += 1;
-                i += 1;
-                continue;
-              }
-              if (buf[i + 1] === "]") {
-                i += 2;
-                while (i < buf.length && buf[i] !== "\x07" && buf[i] !== "\x1b") i += 1;
-                i += buf[i] === "\x07" ? 1 : 2;
-                continue;
-              }
-              i += 2;
-              continue;
-            }
-            if (ch === "\r") {
-              i += 1;
-              continue;
-            }
-            visible += ch;
-            map.push(i);
-            i += 1;
-          }
-          // 二遍：在可见文本上找结果行。只认 `:<数字>`：命令回显里的是 `:$?`，
-          // `$` 不是数字，借此把「用户输入的那一行」和「echo 真正打出的结果」
-          // 区分开。
-          const vIdx = visible.indexOf(sentinel);
-          if (vIdx < 0) return null;
-          const after = visible.slice(vIdx + sentinel.length);
-          const codeMatch = /^:(\d+)/.exec(after);
-          if (!codeMatch) return null;
-          return [map[vIdx], parseInt(codeMatch[1], 10)];
-        };
-
-        const flushPendingOutput = () => {
-          outputFlush = undefined;
-          if (!pendingOutputChunks.length || cancelSent) {
-            pendingOutputChunks.length = 0;
-            return;
-          }
-          updateTask({
-            stream: "stdout",
-            output_b64: pendingOutputChunks.join(""),
-            session_id: taskSessionId,
-            tab_id: taskTabId,
-          });
-          pendingOutputChunks.length = 0;
-        };
-        flushTaskOutput = flushPendingOutput;
-
+        // 完成标记扫描抽到 terminalMarker.ts（面板控制台共用同一套规则）。
         // 去掉 ANSI/OSC 与 \r 的可见文本，仅用于提示符形态判断。
         // 续行（PS2）检测：shell 因上一条命令引号/heredoc 未闭合而停在 `>`
         // 时，我们注入的命令与 sentinel 都会被当作续行文本回显，每行带 `> `
@@ -1130,9 +1115,15 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
               .slice(-4096),
           );
 
+        // 「提示符是否已回归」的判定在 terminalMarker.promptReturned：zsh +
+        // wezterm 集成、折行、慢插件都会让 sentinel 结果行迟到或缺失，但提示符
+        // 回归是可信的「命令已结束」信号（退出码未知，不是 0）。
+
         // 输出收尾：截 sentinel、归一化换行、剥命令回显与 helper 行（保留 ANSI 颜色）
         // completed=false 表示「没能确认命令跑完」（空闲回退/超时兜底），此时
         // exit_code 必须原样上报 null，不能默认成 0 —— 那会把未完成当成成功。
+        // 但「提示符已回归」是强证据：命令确实结束了，只是 sentinel 没采到，
+        // 此时升级为 completed=true（exit_code 仍是 null，不假装是 0）。
         const finalizeOutput = (exitCode: number | null, completed: boolean) => {
           done = true;
           let stdout = outputBuf;
@@ -1175,15 +1166,25 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           // 刻意不清 ANSI：AI 看到的颜色与终端一致
           stdout = stdout.replace(/^\n+/, "").replace(/\n+$/, "");
 
+          // 兜底走到这里（sentinel 未采到）时再给一次诚实判定：提示符已回归
+          // 就说明命令跑完了。exit_code 仍按 null 上报（未知，不是 0）。
+          if (!completed && commandSent && promptReturned(outputBuf)) completed = true;
+
+          // 提示符回归能确认命令已结束，但拿不到退出码：源头上报 unknown 而非
+          // succeeded，与 Rust 侧 mcp_tasks 的任务状态口径保持一致。
+          let resolvedStatus: "succeeded" | "timed_out" | "unknown" = "succeeded";
+          if (!completed) resolvedStatus = "timed_out";
+          else if (exitCode === null) resolvedStatus = "unknown";
           finishExec({
             ok: completed,
-            status: completed ? "succeeded" : "timed_out",
+            status: resolvedStatus,
             phase: completed ? "completed" : "timed_out",
             possible_remote_still_running: !completed,
             stdout,
-            // 未能确认完成时如实上报 null + completed=false：把「没等到结果」
-            // 静默转成 0 会让调用方把未执行的命令当成成功。
-            exit_code: completed ? (exitCode ?? 0) : null,
+            // 退出码永远是「已知就上报，未知就 null」：未确认完成 → null；
+            // 确认完成但 sentinel 没采到退出码（提示符回归兜底）→ 仍是 null。
+            // 默认成 0 会把「没等到结果」伪装成干净成功。
+            exit_code: completed ? exitCode : null,
             completed,
             ...(!completed ? { error: "未能确认命令完成，远端进程可能仍在运行" } : {}),
           });
@@ -1195,17 +1196,6 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           if (idleTimeoutMs > 0) idleDeadline = Date.now() + idleTimeoutMs;
           const chunk = decoder.decode(data, { stream: true });
           outputBuf += chunk;
-          if (taskId) {
-            const bytes = new TextEncoder().encode(chunk);
-            let binary = "";
-            for (let i = 0; i < bytes.length; i += 0x8000) {
-              binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-            }
-            pendingOutputChunks.push(btoa(binary));
-            if (outputFlush === undefined) {
-              outputFlush = window.setTimeout(flushPendingOutput, MCP_OUTPUT_FLUSH_MS);
-            }
-          }
 
           const MAX_OUTPUT = 4 * 1024 * 1024;
           if (outputBuf.length > MAX_OUTPUT) {
@@ -1214,6 +1204,12 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
 
           if (!sawSentinelEcho && outputBuf.includes(`echo ${sentinel}`)) {
             sawSentinelEcho = true;
+          }
+          if (!sawCommandEcho) {
+            // 只扫尾部 8KB：回显一旦出现就停，避免大输出命令每帧全量归一化。
+            const probe = command.split(/\r?\n/)[0].trim().slice(0, 120);
+            const visible = visibleTerminalText(outputBuf.slice(-8192));
+            if (probe && visible.includes(probe)) sawCommandEcho = true;
           }
 
           // 续行自愈：一旦看到 sentinel 回显带 `> ` 前缀，说明 shell 仍停在
@@ -1234,9 +1230,12 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
           }
 
           // 折行容错匹配：回显被 readline 折行时会插入光标移动转义，
-          // 直接在原始串上匹配 sentinel 结果行会脱靶，进而触发 5 秒空闲
-          // 回退 —— 那正是「含 | / 2>&1 / ; 的命令固定 6 秒」的来源。
-          const found = findSentinelResult(outputBuf, Math.max(0, outputBuf.length - 64 * 1024));
+          // 直接在原始串上匹配结果行会脱靶（terminalMarker 负责剥离）。
+          const found = findMarkerResult(
+            outputBuf,
+            Math.max(0, outputBuf.length - 64 * 1024),
+            sentinel,
+          );
           if (!found) return;
           const [matchIndex, exitCode] = found;
           outputBuf = outputBuf.slice(0, matchIndex);
@@ -1250,8 +1249,11 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
         // 沉默，Rust 只能干等到 timeout+10s 回一个 `exec timeout`。现在无论
         // sshSend 成功还是抛错，都有计时器兜住并回结果。
         //
-        // 三层完成策略：sentinel 结果行 → 空闲回退（5s 无新数据）→ 硬超时
-        const IDLE_TIMEOUT_MS = 5000;
+        // 三层完成策略：sentinel 结果行 → 空闲回退 → 硬超时。
+        // 空闲阈值 12s：带 shell integration 钩子/慢插件的远端 shell 在提示符
+        // 重绘期间可能 5s 没有新字节，旧阈值把已跑完的命令判成 timed_out，
+        // 随后锁死该连接。12s 仍低于默认调用预算（60s），不会拖垮调用方。
+        const IDLE_TIMEOUT_MS = 12_000;
         let idleCheck: number | undefined;
         let idleDeadline = idleTimeoutMs > 0 ? Date.now() + idleTimeoutMs : 0;
         const runtimeTimeout = window.setTimeout(() => {
@@ -1299,13 +1301,27 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             return;
           }
           updateTask({ status: "running", phase: "sending_command", session_id: sessionId, tab_id: taskTabId });
+          if (taskId) {
+            await mcpTaskUpdate({ task_id: taskId, session_id: sessionId, capture_start: true });
+          }
           // 监听挂好后再发命令（先订阅后发送，避免快命令输出丢失）
           await sshSend(sessionId, command + "\n");
           // 从这一刻起命令已经在远端跑了——后续任何失败（硬超时、sentinel 丢失、
           // IPC 断开）都必须在结果里如实标记，MCP 才知道不能无头重跑。
           commandSent = true;
           void addCommandHistory(connection_id, command).catch(() => {});
-          await new Promise<void>((resolve) => setTimeout(resolve, 80));
+          // 发 sentinel 前等到首字节（命令回显或任何输出），而不是固定 80ms：
+          // 带 shell integration 钩子的 shell 在 preexec/precmd 重绘期间收到第二行，
+          // 回显会和提示符绘制交错，增大结果行被转义拆开的概率。注意 PTY 输入
+          // 是字节流、顺序由缓冲保证 —— 完成判定的根因修复在 findMarkerResult，
+          // 这里只是减少干扰。300ms 上限：无回显环境不比原来慢多少。
+          {
+            const firstByteDeadline = Date.now() + 300;
+            while (!settled && !done && Date.now() < firstByteDeadline) {
+              if (outputBuf.length > 0) break;
+              await new Promise<void>((resolve) => setTimeout(resolve, 10));
+            }
+          }
           if (done || timedOut) clearInterval(idleCheck);
           if (settled) return;
           if (cancelRequested) {
@@ -1339,10 +1355,12 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
             finishExec({ ok: false, status: "timed_out", phase: "timed_out", possible_remote_still_running: true, completed: false, exit_code: null, error: `任务空闲超过 ${event.payload.idle_timeout_secs} 秒，未自动终止远端进程` });
             return;
           }
-          if (sawSentinelEcho && Date.now() - lastDataAt >= IDLE_TIMEOUT_MS) {
+          // 只要命令回显出现过就允许按空闲收场：shell 已接收命令，长时间
+          // 无字节说明它结束了（promptReturned 会据此升级为 completed=true）。
+          if ((sawSentinelEcho || sawCommandEcho) && Date.now() - lastDataAt >= IDLE_TIMEOUT_MS) {
             clearInterval(idleCheck);
-            // completed=false：这是兜底收场，不是确认完成。旧代码在这里报
-            // exit_code 0，让「sentinel 脱靶」伪装成命令成功。
+            // 兜底收场：先按未确认提交，finalizeOutput 再依据提示符回归
+            // 决定是否升级为「已完成，退出码未知」。
             finalizeOutput(null, false);
           }
         }, 1000);
@@ -1532,6 +1550,7 @@ export async function startMcpBridge(): Promise<UnlistenFn> {
     stopWatch();
     clearInterval(mcpSweep);
     mcpClients.clear();
+    syncAlivePids();
     // 截图轮询的卸载清理：桥断开时还有轮询在跑（前端正在等新标签连上），
     // 这里必须停 —— 否则 interval 会带着 sessions.tabs 引用转到应用结束。
     for (const handle of activeScreenshotPolls) clearInterval(handle);

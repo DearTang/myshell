@@ -160,6 +160,16 @@ fn audit_record_command(
 fn mcp_task_update(event: serde_json::Value) -> Result<(), String> {
     let id = event["task_id"].as_str().ok_or("missing task_id")?;
     crate::path_safety::validate_component(id).map_err(|e| format!("invalid task_id: {e}"))?;
+    if event["capture_start"].as_bool() == Some(true) {
+        if let Some(session_id) = event["session_id"].as_str().filter(|s| !s.is_empty()) {
+            mcp_tasks::register_session_capture(session_id, id);
+        }
+    }
+    if event["capture_end"].as_bool() == Some(true) {
+        if let Some(session_id) = event["session_id"].as_str().filter(|s| !s.is_empty()) {
+            mcp_tasks::unregister_session_capture(session_id);
+        }
+    }
     if let Some(chunk) = event["output_b64"].as_str() {
         use base64::Engine as _;
         let cleaned: String = chunk.chars().filter(|c| !c.is_whitespace()).collect();
@@ -7124,7 +7134,10 @@ fn handle_ipc_connection(
                                     "ok": true,
                                     "gui_version": env!("CARGO_PKG_VERSION"),
                                     "connection_revision": CONNECTION_REVISION.load(std::sync::atomic::Ordering::SeqCst),
-                                    "capabilities": ["connection_list", "resolve_connection", "check_session_allowed"],
+                                    // `exec_in_tab` 是实际存在的能力：本进程会接收
+                                    // exec 请求、在可见终端里运行并回传结果。漏报它
+                                    // 会让调用方误以为 gui 通道不可用而改用 pipe。
+                                    "capabilities": ["connection_list", "resolve_connection", "check_session_allowed", "exec_in_tab"],
                                 });
                                 let _ = writeln!(reader.get_mut(), "{}", response);
                             }
@@ -7142,6 +7155,8 @@ fn handle_ipc_connection(
                                     "action": "mcp_presence",
                                     "client_pid": cmd["client_pid"].as_u64().unwrap_or(0),
                                     "client_instance_id": cmd["client_instance_id"].as_str().unwrap_or(""),
+                                    // 版本号随心跳转发给前端；旧版 MCP 不发就是空串。
+                                    "mcp_version": cmd["mcp_version"].as_str().unwrap_or(""),
                                 });
                                 let _ = ipc_handle.emit("mcp-gui-command", payload);
                                 let _ = writeln!(reader.get_mut(), "{{\"ok\":true}}");
@@ -7598,38 +7613,92 @@ fn handle_ipc_connection(
                                 };
                                 match db::get_connection(&db_conn, key, &conn_id) {
                                     Ok(Some(mut config)) => {
-                                        // Resolve password + proxy password from keyring.
+                                        // Resolve credentials from the keyring. A read
+                                        // failure must surface: collapsing it into
+                                        // "password is None" is what made a missing
+                                        // field look like a wrong password.
                                         if config.auth_method != "key" && config.password.is_none() {
-                                            if let Ok(pw) = secrets::get_password(&config.id, key) {
-                                                config.password = pw.map(|s| s.to_string());
+                                            match secrets::get_password(&config.id, key) {
+                                                Ok(pw) => config.password = pw.map(|s| s.to_string()),
+                                                Err(e) => {
+                                                    let err = serde_json::json!({
+                                                        "ok": false,
+                                                        "error": format!("读取密码失败: {e}"),
+                                                    });
+                                                    let _ = writeln!(reader.get_mut(), "{err}");
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        if config.auth_method == "key"
+                                            && !config.use_agent
+                                            && config.key_passphrase.is_none()
+                                        {
+                                            match secrets::get_key_passphrase(&config.id, key) {
+                                                Ok(pw) => {
+                                                    config.key_passphrase = pw.map(|s| s.to_string())
+                                                }
+                                                Err(e) => {
+                                                    let err = serde_json::json!({
+                                                        "ok": false,
+                                                        "error": format!("读取私钥口令失败: {e}"),
+                                                    });
+                                                    let _ = writeln!(reader.get_mut(), "{err}");
+                                                    return;
+                                                }
                                             }
                                         }
                                         if config.proxy_type != "none" && config.proxy_password.is_none() {
-                                            if let Ok(pw) = secrets::get_proxy_password(&config.id, key) {
-                                                config.proxy_password = pw.map(|s| s.to_string());
+                                            match secrets::get_proxy_password(&config.id, key) {
+                                                Ok(pw) => {
+                                                    config.proxy_password = pw.map(|s| s.to_string())
+                                                }
+                                                Err(e) => {
+                                                    let err = serde_json::json!({
+                                                        "ok": false,
+                                                        "error": format!("读取代理密码失败: {e}"),
+                                                    });
+                                                    let _ = writeln!(reader.get_mut(), "{err}");
+                                                    return;
+                                                }
                                             }
                                         }
-                                        // Key auth: `db::get_connection` no longer returns
-                                        // the PEM — `skip_serializing` on
-                                        // `ConnectionConfig::private_key_pem` is what keeps
-                                        // it out of webview payloads, and it applies to
-                                        // this serialization too. This response goes to
-                                        // the MCP server over the authenticated local
-                                        // bridge (not to a renderer), so splice the key in
-                                        // explicitly rather than relaxing the attribute.
+                                        // `ConnectionConfig` marks every credential field
+                                        // `skip_serializing` so it can never reach the
+                                        // webview; `export_connection_json` re-adds them
+                                        // explicitly. This response goes to the MCP server
+                                        // over the authenticated local bridge (not to a
+                                        // renderer), so a bare `to_value` here would
+                                        // silently ship a password-less config.
                                         let private_key_pem = if config.auth_method == "key" {
-                                            db::get_private_key_pem(&db_conn, key, &config.id)
-                                                .ok()
-                                                .flatten()
+                                            match db::get_private_key_pem(&db_conn, key, &config.id) {
+                                                Ok(pem) => pem,
+                                                Err(e) => {
+                                                    let err = serde_json::json!({
+                                                        "ok": false,
+                                                        "error": format!("读取私钥失败: {e}"),
+                                                    });
+                                                    let _ = writeln!(reader.get_mut(), "{err}");
+                                                    return;
+                                                }
+                                            }
                                         } else {
                                             None
                                         };
-                                        let mut json_val = serde_json::to_value(&config)
-                                            .unwrap_or_else(|_| serde_json::json!({}));
-                                        if let Some(pem) = private_key_pem {
-                                            json_val["private_key_pem"] =
-                                                serde_json::Value::String(pem);
-                                        }
+                                        let json_val = match export_connection_json(
+                                            &config,
+                                            private_key_pem.as_deref(),
+                                        ) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                let err = serde_json::json!({
+                                                    "ok": false,
+                                                    "error": format!("序列化连接配置失败: {e}"),
+                                                });
+                                                let _ = writeln!(reader.get_mut(), "{err}");
+                                                return;
+                                            }
+                                        };
                                         let json = json_val.to_string();
                                         let _ = writeln!(reader.get_mut(), "{{\"ok\":true,\"config\":{}}}", json);
                                     }

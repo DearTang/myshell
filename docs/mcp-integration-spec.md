@@ -140,12 +140,13 @@ content = {"connection":"prod-db","command":"..."}     // ← 要这样
 | `permission_denied` | 远端权限或策略拒绝（sudo、polkit、dmesg） | 试 `sudo -n`（非交互，失败立即返回），或换有权限的连接 |
 | `user_denied` | **用户点了拒绝** | 硬性停止，不要重试、不要绕路，向用户汇报后等待 |
 | `timeout` | 超时 | 见上 |
-| `busy` | 该连接上一条命令仍在跑 | `hint` 里有已运行秒数与最长等待；等待或改用 `ssh_run` |
+| `busy` | 该连接上一条命令仍在跑 | `hint` 里有已运行秒数与最长等待；等待或改用 `ssh_run`；确认旧命令已结束时，可在 MyShell「MCP 记录」面板该条目上点「解除占用」 |
 | `connection_lost` | 会话断开 | 重试一次（通常自动重连）；仍失败则 `test_connection` |
 | `connect_failed` | 连不上主机 | 先 `test_connection` |
 | `vault_locked` | 保险库未解锁 | 提示用户在 MyShell 窗口输入主密码，然后重试**同一**工具 |
 | `bad_request` | 参数错误 | 检查参数名/取值 |
 | `not_found` | 远端路径不存在 | `sftp_list` 看实际内容 |
+| `version_mismatch` | MyShell GUI 与 `myshell-mcp.exe` 不是同一版本 | 让用户用同一版本安装包重装（两者一起更新）并重启 AI 客户端；在此之前 gui 通道会被拒绝，可改用 `exec_channel: "pipe"` |
 | `internal` | 其他 | 查 `mcp-error-<日期>.log` |
 
 ---

@@ -56,8 +56,13 @@ interface UiState {
     connectionName: string;
     tool: string;
     channel: string;
-    status: "running" | "succeeded" | "failed";
+    status: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "unknown";
   } | null;
+  /** 本次运行检测到的 MCP 服务版本（来自心跳，去重）。设置页用来显示
+   *  与 GUI 的版本是否一致；空数组 = 还没有 MCP 进程连上过。 */
+  mcpClientVersions: string[];
+  /** 当前存活（有心跳）的 MCP 服务器 pid；面板据此标注「已退出」。 */
+  mcpAlivePids: number[];
   /** MCP 调用历史（最近 200 条，仅内存）：覆盖 gui / pipe / ssh_run 等全部
    *  通道，面板按 MCP 服务器进程分组。不持久化、不写日志。 */
   mcpActivityLog: McpActivityEntry[];
@@ -158,6 +163,8 @@ export const ui = reactive<UiState>({
   mcpSessionAllowedScopes: {},
   mcpActivity: null,
   mcpActivityLog: [],
+  mcpClientVersions: [],
+  mcpAlivePids: [],
   uiFontPx: 14,
   motionEnabled: true,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
