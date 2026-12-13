@@ -1705,10 +1705,26 @@ export async function openExternalUrl(url: string): Promise<void> {
   await invoke("open_external_url", { url });
 }
 
-/** Payload retained for API compatibility; the updater no longer downloads installers. */
+/** Payload of the `update_download_progress` event from `downloadUpdate`. */
 export interface DownloadProgress {
   downloaded: number;
   total: number;
+}
+
+export async function downloadUpdate(url: string): Promise<string> {
+  return await invoke("download_update", { url });
+}
+
+export function onUpdateDownloadProgress(
+  handler: (p: DownloadProgress) => void
+): Promise<UnlistenFn> {
+  return listen<DownloadProgress>("update_download_progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function installUpdate(path: string): Promise<void> {
+  await invoke("install_update", { path });
 }
 
 // ============ Command audit ============

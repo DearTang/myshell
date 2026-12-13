@@ -8,19 +8,28 @@
      两条路径：Windows 走应用内下载+安装（进度条→安装并重启）；
      Linux/macOS（update_strategy="browser"）只提供"打开下载页"。 -->
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { MyButton, MyIcon } from "myui";
-import { openExternalUrl } from "@/api";
+import {
+  downloadUpdate,
+  installUpdate,
+  onUpdateDownloadProgress,
+  openExternalUrl,
+} from "@/api";
 import { updateInfo } from "@/composables/useUpdateCheck";
 
 defineOptions({ name: "UpdateNotification" });
+
+type Phase = "prompt" | "downloading" | "ready" | "failed";
 
 const latest = computed(() => updateInfo.value?.latest_version ?? "");
 const latestDisplay = computed(() => {
   const v = latest.value;
   return v.startsWith("v") ? v : `v${v}`;
 });
-const downloadUrl = computed(() => updateInfo.value?.release_url || updateInfo.value?.download_url || "");
+const isBrowserMode = computed(() => updateInfo.value?.update_strategy === "browser");
+const downloadUrl = computed(() => updateInfo.value?.download_url || updateInfo.value?.release_url || "");
 
 const IGNORE_KEY = "myshell.ignoredUpdateVersion";
 const ignored = ref<boolean>(
@@ -42,6 +51,70 @@ watch(latest, (v) => {
 });
 
 const visible = computed(() => !!updateInfo.value?.has_update && !ignored.value);
+
+const phase = ref<Phase>("prompt");
+const progress = ref<{ downloaded: number; total: number }>({
+  downloaded: 0,
+  total: 0,
+});
+const error = ref<string>("");
+const downloadedPath = ref<string>("");
+
+let progressSub: UnlistenFn | null = null;
+let progressToken = 0;
+
+watch(phase, (p) => {
+  const token = ++progressToken;
+  progressSub?.();
+  progressSub = null;
+  if (p !== "downloading") return;
+  void onUpdateDownloadProgress((evt) => {
+    progress.value = { downloaded: evt.downloaded, total: evt.total };
+  }).then((fn) => {
+    if (token !== progressToken) fn();
+    else progressSub = fn;
+  });
+});
+
+onBeforeUnmount(() => {
+  progressToken++;
+  progressSub?.();
+  progressSub = null;
+});
+
+const pct = computed(() =>
+  progress.value.total > 0
+    ? Math.min(100, Math.round((progress.value.downloaded / progress.value.total) * 100))
+    : null,
+);
+
+async function handleUpdate(): Promise<void> {
+  phase.value = "downloading";
+  progress.value = { downloaded: 0, total: 0 };
+  error.value = "";
+  try {
+    const path = await downloadUpdate(downloadUrl.value);
+    downloadedPath.value = path;
+    phase.value = "ready";
+  } catch (e) {
+    error.value = String(e);
+    phase.value = "failed";
+  }
+}
+
+async function handleInstall(): Promise<void> {
+  if (!downloadedPath.value) {
+    error.value = "安装包路径丢失";
+    phase.value = "failed";
+    return;
+  }
+  try {
+    await installUpdate(downloadedPath.value);
+  } catch (e) {
+    error.value = String(e);
+    phase.value = "failed";
+  }
+}
 
 function handleIgnore(): void {
   ignored.value = true;
@@ -72,13 +145,55 @@ function openBrowser(): void {
 
     <!-- Subtitle / status -->
     <div class="subtitle">
-      检测到新版本。为验证安装包签名，请前往官方发布页手动下载安装。
+      <template v-if="phase === 'prompt'">
+        {{
+          isBrowserMode
+            ? "检测到新版本。当前系统暂不支持应用内自动更新，请前往下载页手动下载安装。"
+            : "新版本已就绪，是否立即更新？"
+        }}
+      </template>
+      <template v-else-if="phase === 'downloading'">
+        <span role="status" aria-live="polite">
+          {{ pct !== null ? `正在下载… ${pct}%` : "正在下载…" }}
+        </span>
+      </template>
+      <template v-else-if="phase === 'ready'">下载完成，点击安装并重启应用</template>
+      <template v-else>{{ error || "下载出现问题" }}</template>
+    </div>
+
+    <!-- Progress bar -->
+    <div
+      v-if="phase === 'downloading'"
+      class="progress-track"
+      role="progressbar"
+      aria-label="更新下载进度"
+      :aria-valuenow="pct ?? undefined"
+      :aria-valuemin="0"
+      :aria-valuemax="100"
+    >
+      <div class="progress-fill" :style="{ width: pct !== null ? `${pct}%` : '0%' }"></div>
     </div>
 
     <!-- Actions -->
     <div class="actions">
-      <MyButton variant="ghost" class="grow" @click="handleIgnore">忽略</MyButton>
-      <MyButton variant="primary" class="grow" @click="openBrowser">打开下载页</MyButton>
+      <template v-if="phase === 'prompt'">
+        <MyButton variant="ghost" class="grow" @click="handleIgnore">忽略</MyButton>
+        <MyButton v-if="isBrowserMode" variant="primary" class="grow" @click="openBrowser">
+          打开下载页
+        </MyButton>
+        <MyButton v-else variant="primary" class="grow" @click="handleUpdate">更新</MyButton>
+      </template>
+      <div v-else-if="phase === 'downloading'" class="downloading-text">
+        请稍候，下载完成后将自动提示…
+      </div>
+      <template v-else-if="phase === 'ready'">
+        <MyButton variant="primary" class="grow full" @click="handleInstall">安装并重启</MyButton>
+      </template>
+      <template v-else>
+        <div class="error-text" role="alert">{{ error || "下载出现问题" }}</div>
+        <MyButton variant="primary" class="grow" @click="openBrowser">浏览器下载</MyButton>
+        <MyButton variant="ghost" class="grow" @click="handleUpdate">重试</MyButton>
+      </template>
     </div>
   </section>
 </template>

@@ -9,10 +9,16 @@
      BrandLogo 尚无 Vue 版，品牌 SVG 内联于此（渐变 id 固定，组件单实例安全）。
      壳：MyDialog（旧版点遮罩关闭 → dismissable；@cancel → emit('close')）。 -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { escapeHtmlText, loadMarkdownIt } from "@/utils/markdown";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { MyButton, MyDialog, MyIcon } from "myui";
-import type { UpdateInfo } from "@/api";
+import {
+  downloadUpdate,
+  installUpdate,
+  onUpdateDownloadProgress,
+  type UpdateInfo,
+} from "@/api";
 // `?raw` bundles the file as a string at build time (see vite-env.d.ts).
 // Offline-safe and pinned to the installed version — no network needed to
 // show what changed. CHANGELOG.md lives at the repo root, two levels up
@@ -76,14 +82,78 @@ void loadMarkdownIt()
 const isWhatsNew = computed(() => props.mode === "whatsnew");
 const hasUpdate = computed(() => !!props.updateInfo?.has_update);
 
+const downloadUrl = computed(() => props.updateInfo?.download_url || props.updateInfo?.release_url || "");
+const isBrowserMode = computed(() => props.updateInfo?.update_strategy === "browser");
+
 const latestDisplay = computed(() => {
   const latest = props.updateInfo?.latest_version ?? "";
   return latest.startsWith("v") ? latest : `v${latest}`;
 });
 
+type AboutUpdatePhase = "idle" | "downloading" | "ready" | "failed";
+const aboutPhase = ref<AboutUpdatePhase>("idle");
+const aboutProgress = ref({ downloaded: 0, total: 0 });
+const aboutError = ref("");
+const aboutPath = ref("");
+
+let progressSub: UnlistenFn | null = null;
+let progressToken = 0;
+
+watch(aboutPhase, (phase) => {
+  const token = ++progressToken;
+  progressSub?.();
+  progressSub = null;
+  if (phase !== "downloading") return;
+  void onUpdateDownloadProgress((p) => {
+    aboutProgress.value = { downloaded: p.downloaded, total: p.total };
+  }).then((fn) => {
+    if (token !== progressToken) fn();
+    else progressSub = fn;
+  });
+});
+
+onBeforeUnmount(() => {
+  progressToken++;
+  progressSub?.();
+  progressSub = null;
+});
+
+const aboutPct = computed(() =>
+  aboutProgress.value.total > 0
+    ? Math.min(100, Math.round((aboutProgress.value.downloaded / aboutProgress.value.total) * 100))
+    : null,
+);
+
+async function handleAboutUpdate(): Promise<void> {
+  aboutPhase.value = "downloading";
+  aboutProgress.value = { downloaded: 0, total: 0 };
+  aboutError.value = "";
+  try {
+    const path = await downloadUpdate(downloadUrl.value);
+    aboutPath.value = path;
+    aboutPhase.value = "ready";
+  } catch (e) {
+    aboutError.value = String(e);
+    aboutPhase.value = "failed";
+  }
+}
+
+async function handleAboutInstall(): Promise<void> {
+  if (!aboutPath.value) {
+    aboutError.value = "安装包路径丢失";
+    aboutPhase.value = "failed";
+    return;
+  }
+  try {
+    await installUpdate(aboutPath.value);
+  } catch (e) {
+    aboutError.value = String(e);
+    aboutPhase.value = "failed";
+  }
+}
+
 function onDownloadClick(): void {
-  const url = props.updateInfo?.release_url || props.updateInfo?.download_url;
-  if (url) emit("download", url);
+  if (downloadUrl.value) emit("download", downloadUrl.value);
 }
 </script>
 
@@ -159,13 +229,48 @@ function onDownloadClick(): void {
             <div class="banner-info">
               <div class="banner-title">发现新版本 {{ latestDisplay }}</div>
               <div class="banner-sub">
-                为验证安装包签名，请前往官方发布页手动下载安装。
+                <template v-if="aboutPhase === 'idle'">
+                  {{
+                    isBrowserMode
+                      ? "当前系统暂不支持应用内自动更新，请前往下载页手动下载安装"
+                      : "可自动下载安装，也可前往网页下载"
+                  }}
+                </template>
+                <template v-else-if="aboutPhase === 'downloading'">
+                  {{ aboutPct !== null ? `正在下载… ${aboutPct}%` : "正在下载…" }}
+                </template>
+                <template v-else-if="aboutPhase === 'ready'">下载完成，可安装</template>
+                <template v-else>{{ aboutError || "下载失败" }}</template>
               </div>
             </div>
           </div>
+          <!-- Progress bar -->
+          <div v-if="aboutPhase === 'downloading'" class="banner-progress">
+            <div
+              class="banner-progress-fill"
+              :style="{ width: aboutPct !== null ? `${aboutPct}%` : '0%' }"
+            ></div>
+          </div>
           <!-- Action buttons -->
           <div class="banner-actions">
-            <MyButton class="grow" variant="primary" @click="onDownloadClick">打开下载页</MyButton>
+            <template v-if="aboutPhase === 'idle'">
+              <template v-if="isBrowserMode">
+                <MyButton class="grow" variant="primary" @click="onDownloadClick">打开下载页</MyButton>
+              </template>
+              <template v-else>
+                <MyButton variant="primary" @click="handleAboutUpdate">更新</MyButton>
+                <MyButton variant="ghost" @click="onDownloadClick">网页下载</MyButton>
+              </template>
+            </template>
+            <div v-else-if="aboutPhase === 'downloading'" class="banner-waiting">请稍候…</div>
+            <template v-else-if="aboutPhase === 'ready'">
+              <MyButton class="grow" variant="primary" @click="handleAboutInstall">安装并重启</MyButton>
+            </template>
+            <template v-else>
+              <div class="banner-error" role="alert">{{ aboutError || "下载失败" }}</div>
+              <MyButton variant="primary" @click="onDownloadClick">浏览器下载</MyButton>
+              <MyButton variant="ghost" @click="handleAboutUpdate">重试</MyButton>
+            </template>
           </div>
         </div>
         <div v-else class="check-row">

@@ -1487,16 +1487,13 @@ async fn check_for_updates() -> UpdateInfo {
         // the release page (browser mode).
         ""
     };
-    let download_url = latest_json
+    let matched_asset_url = latest_json
         .get("assets")
         .and_then(|v| v.as_array())
         .and_then(|arr| {
             arr.iter().find_map(|asset| {
                 let url = asset.get("browser_download_url").and_then(|v| v.as_str())?;
                 if !asset_suffix.is_empty() {
-                    // Match by suffix (case-insensitive) so we pick the
-                    // right-platform installer when a release carries both
-                    // .exe and .deb.
                     if url.to_ascii_lowercase().ends_with(asset_suffix) {
                         Some(url.to_string())
                     } else {
@@ -1506,12 +1503,18 @@ async fn check_for_updates() -> UpdateInfo {
                     Some(url.to_string())
                 }
             })
-        })
-        .unwrap_or_else(|| release_url.clone());
+        });
+    let has_windows_installer = cfg!(target_os = "windows") && matched_asset_url.is_some();
+    let download_url = matched_asset_url.unwrap_or_else(|| release_url.clone());
 
-    // Installers are opened only from the official release page in the user's
-    // browser. The app never downloads or elevates an executable itself.
-    let update_strategy = "browser".to_string();
+    // Windows with a matched .exe installer uses in-app download + launch;
+    // other platforms or releases without an .exe fall back to the browser.
+    let update_strategy = if has_windows_installer {
+        "auto"
+    } else {
+        "browser"
+    }
+    .to_string();
 
     let published_at = latest_json
         .get("created_at")
@@ -1578,6 +1581,133 @@ fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     app.shell()
         .open(url, None)
         .map_err(|e| format!("打开链接失败: {e}"))
+}
+
+#[derive(Clone, Serialize)]
+struct DownloadProgress {
+    downloaded: u64,
+    total: u64,
+}
+
+static DOWNLOADED_UPDATE_PATH: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+fn is_allowed_update_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://gitee.com/argustang/myshell/")
+        || lower.starts_with("https://github.com/deartang/myshell/")
+}
+
+fn validate_update_install_path(
+    requested: &str,
+    expected: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let Some(expected_path) = expected else {
+        return Err("尚未完成更新安装包下载".to_string());
+    };
+    let req_path = std::path::Path::new(requested);
+    if req_path != expected_path {
+        return Err("安装包路径校验失败，拒绝执行非本次下载的文件".to_string());
+    }
+    if !expected_path.is_file() {
+        return Err("安装包文件不存在，请重新下载".to_string());
+    }
+    Ok(expected_path.to_path_buf())
+}
+
+#[tauri::command]
+async fn download_update(window: tauri::WebviewWindow, url: String) -> Result<String, String> {
+    if !is_allowed_update_url(&url) {
+        return Err("仅允许从官方 Gitee/GitHub 发布源下载更新".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("客户端构建失败: {e}"))?;
+
+    let resp = client
+        .get(url.trim())
+        .send()
+        .await
+        .map_err(|e| format!("下载请求失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("下载失败，服务器返回状态 {}", resp.status().as_u16()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let dest = std::env::temp_dir().join("myshell-update-setup.exe");
+    let mut file = tokio::fs::File::create(&dest)
+        .await
+        .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_emitted: u64 = 0;
+    const EMIT_STEP: u64 = 256 * 1024;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("下载中断: {e}"))?;
+        file.write_all(&bytes)
+            .await
+            .map_err(|e| format!("写入安装包失败: {e}"))?;
+        downloaded += bytes.len() as u64;
+        if downloaded - last_emitted >= EMIT_STEP {
+            let _ = window.emit(
+                "update_download_progress",
+                DownloadProgress { downloaded, total },
+            );
+            last_emitted = downloaded;
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("落盘安装包失败: {e}"))?;
+    drop(file);
+
+    let _ = window.emit(
+        "update_download_progress",
+        DownloadProgress {
+            downloaded,
+            total: if total > 0 { total } else { downloaded },
+        },
+    );
+
+    if let Ok(mut slot) = DOWNLOADED_UPDATE_PATH.lock() {
+        *slot = Some(dest.clone());
+    }
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn install_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let expected = DOWNLOADED_UPDATE_PATH
+        .lock()
+        .map_err(|_| "更新状态锁异常".to_string())?
+        .clone();
+    let verified = validate_update_install_path(&path, expected.as_deref())?;
+
+    #[cfg(target_os = "windows")]
+    {
+        // shortcut: 未接入安装包数字签名校验，仅通过官方 HTTPS 源与受控临时路径约束，后续接入 tauri-plugin-updater 时升级
+        std::process::Command::new(&verified)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, verified);
+        Err("当前系统暂不支持应用内自动安装，请前往下载页手动安装".to_string())
+    }
 }
 
 /// Returns the canonical log directory path, mirroring `setup_file_logging`.
@@ -6631,6 +6761,8 @@ pub fn run() {
             get_previous_version,
             check_for_updates,
             open_external_url,
+            download_update,
+            install_update,
             get_gpu_acceleration_disabled,
             set_gpu_acceleration_disabled,
             get_attachment_dir,
@@ -8111,6 +8243,41 @@ mod export_dump_tests {
         assert_eq!(back.private_key_pem.as_deref(), Some("PEM"));
         assert_eq!(back.proxy_password.as_deref(), Some("pp"));
         assert_eq!(back.id, "c1");
+    }
+
+    #[test]
+    fn update_url_whitelist_allows_official_repos_only() {
+        assert!(is_allowed_update_url(
+            "https://gitee.com/argustang/myshell/releases/download/v2.27.2/MyShell_2.27.2_x64-setup.exe"
+        ));
+        assert!(is_allowed_update_url(
+            "https://github.com/DearTang/myshell/releases/download/v2.27.2/MyShell_2.27.2_x64-setup.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "http://gitee.com/argustang/myshell/releases/download/v2.27.2/MyShell.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://evil.example.com/MyShell.exe"
+        ));
+        assert!(!is_allowed_update_url("file:///C:/Windows/System32/cmd.exe"));
+    }
+
+    #[test]
+    fn update_install_path_rejects_arbitrary_or_missing_path() {
+        assert!(validate_update_install_path("C:\\Windows\\notepad.exe", None).is_err());
+
+        let tmp = std::env::temp_dir().join("myshell-update-test-dummy.exe");
+        std::fs::write(&tmp, b"dummy").expect("write dummy");
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        assert!(validate_update_install_path("C:\\Windows\\notepad.exe", Some(&tmp)).is_err());
+        assert_eq!(
+            validate_update_install_path(&tmp_str, Some(&tmp)).expect("verified"),
+            tmp
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        assert!(validate_update_install_path(&tmp_str, Some(&tmp)).is_err());
     }
 }
 

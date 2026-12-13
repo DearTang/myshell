@@ -12260,3 +12260,26 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 - 微基准（临时，量完删除）：`append_output` 每次 2.66 毫秒 → 0.11 毫秒；增量扫描两万行 0.95 秒、六万行 2.4 秒、二十万行 7.6 秒（旧实现两万行 37 秒），三个规模下命中下标与期望值一致。
 - 真机（部署安装包解包内容后）：主复测 **22 项全部通过**，T11 从 29.1 / 20.4 秒降到 **4.1 秒**（同一常驻通道实测）与 3.3 秒（脚本内）。补充复测 4 项通过：取消之后的下一条命令连测 6 轮全部干净（helper 回显 6 轮都是 1 次，第一遍那次两次回显的形状仍未再复现，靠真实字节夹具钉住）；客户端正常退出与被杀 85 秒后，新客户端同连接命令均正常。
 - **未完成**：会话断开收尾这条改动构建部署后，保险库处于锁定状态且两分钟内无人解锁，因此**没有在真机上验证**；上一轮的验证（客户端退出/被杀后旧任务停在 `timed_out`）是可以复现该缺陷的用例，需要解锁后重跑 `F:/tmp/mcp-retest-extra.mjs` 确认旧任务变成 `unknown`。
+
+---
+
+### 阶段 304：恢复 Windows 应用内自动下载与安装更新
+
+**起因**：提交 `fc80450` 曾因无安装包数字签名校验而移除 `download_update` / `install_update` 并将 `update_strategy` 固定为 `"browser"`，导致用户检测到新版本时只能看到「请前往官方发布页手动下载安装」。
+
+**改动**：
+- `src-tauri/src/main.rs`：`check_for_updates` 在 Windows 且匹配到 `.exe` 资产时返回 `update_strategy = "auto"`；恢复 `download_update`（限制仅允许从官方 Gitee/GitHub 仓库 HTTPS 地址流式下载到系统临时目录并推送 `update_download_progress`）与 `install_update`（校验目标路径必须与本次下载记录的受控路径一致，拒绝任意路径执行，启动 NSIS 安装程序后退出应用）；在 `generate_handler!` 重新注册两个命令，并补充 URL 白名单与安装路径校验单元测试。
+- `src/api.ts`：恢复 `downloadUpdate`、`onUpdateDownloadProgress`、`installUpdate` 封装。
+- `src/components/UpdateNotification.vue` 与 `src/components/AboutDialog.vue`：恢复 `prompt`/`idle` → `downloading` → `ready` → `failed` 四态自动更新流程，Linux/macOS 或无 `.exe` 资产时保持浏览器打开下载页回退。
+
+**验证**：
+- `npm run test:ts`（`vue-tsc --noEmit`）通过。
+- `cargo test --bin myshell update_` 2 passed（`update_url_whitelist_allows_official_repos_only`、`update_install_path_rejects_arbitrary_or_missing_path`）。
+
+| 五问重启检查 | 内容 |
+| --- | --- |
+| 我在哪里？ | 阶段 304 完成，Windows 应用内自动下载安装更新已恢复并通过类型检查与单测。 |
+| 我要去哪里？ | 待下次打包发布后可在 Windows 端直接体验应用内下载并启动 NSIS 安装包。 |
+| 什么可能导致偏离？ | 当前仍未接入安装包数字签名验证，仅靠官方 HTTPS 源白名单与受控临时路径约束，后续接入 `tauri-plugin-updater` 时再升级。 |
+| 下一步最小可验证动作？ | `cargo tauri dev` 或打包后在旧版本中触发更新检查，验证下载进度条与启动安装程序。 |
+| 目标是什么？ | 恢复 Windows 端一键更新体验，同时不重新引入任意 URL 下载或任意本地路径执行风险。 |
