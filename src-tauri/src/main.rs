@@ -1275,10 +1275,12 @@ fn get_previous_version() -> Option<String> {
 // ============ Update check ============
 //
 // Lightweight update detection. We do NOT integrate tauri-plugin-updater
-// (no in-app auto-install, no signing keys, no CI manifest). Instead the Rust
-// backend does a single GET against the Gitee "latest release" API and
-// compares the reported tag against the running version. The frontend then
-// shows a prompt + "go download" button (opens the browser).
+// (no signing keys, no CI manifest). Instead the Rust backend does a single
+// GET against the Gitee releases API and compares the highest reported tag
+// against the running version. On Windows a matched `.exe` asset then takes
+// the in-app path: `download_update` (official sources only) followed by
+// `install_update` (elevated launch of exactly that file). Every other case
+// shows a "go download" button that opens the browser.
 //
 // Why backend and not frontend fetch: tauri.conf.json CSP pins
 // `connect-src 'self' ipc: http://ipc.localhost`, so a fetch() to Gitee from
@@ -1320,8 +1322,9 @@ struct UpdateInfo {
     /// Set when the check failed (network/parse/no release). Frontend treats
     /// any non-empty `error` as "no info / stay silent".
     error: Option<String>,
-    /// `"browser"` = open the official release page and install manually.
-    /// Auto-download/elevation stays disabled until updates are signature-verified.
+    /// `"auto"` (Windows + matched `.exe` asset) = in-app download, then an
+    /// elevated launch of the installer; `"browser"` = open the official
+    /// release page and install manually.
     update_strategy: String,
 }
 
@@ -1616,8 +1619,20 @@ fn validate_update_install_path(
     Ok(expected_path.to_path_buf())
 }
 
+/// Download the installer from `url` into the app config dir, streaming
+/// `update_download_progress` events to the originating window. Returns the
+/// path on success; the frontend hands it back to `install_update`, which
+/// only launches the file THIS process downloaded.
+///
+/// No signature verification (that needs the full tauri-plugin-updater
+/// pipeline): trust is HTTPS + the official-source whitelist + the user's
+/// explicit click.
 #[tauri::command]
-async fn download_update(window: tauri::WebviewWindow, url: String) -> Result<String, String> {
+async fn download_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<String, String> {
     if !is_allowed_update_url(&url) {
         return Err("仅允许从官方 Gitee/GitHub 发布源下载更新".to_string());
     }
@@ -1638,26 +1653,46 @@ async fn download_update(window: tauri::WebviewWindow, url: String) -> Result<St
     }
 
     let total = resp.content_length().unwrap_or(0);
-    let dest = std::env::temp_dir().join("myshell-update-setup.exe");
+
+    // Fixed name under the app config dir, NOT std::env::temp_dir(): some
+    // Windows setups report a temp path that doesn't exist or sits on a
+    // network share. Re-downloading just overwrites.
+    let dest = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("获取应用目录失败: {e}"))?
+        .join("myshell-update-setup.exe");
+
+    use tokio::io::AsyncWriteExt;
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建目录失败: {e}"))?;
+    }
     let mut file = tokio::fs::File::create(&dest)
         .await
-        .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+        .map_err(|e| format!("创建安装包文件失败: {e}"))?;
 
     use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_emitted: u64 = 0;
-    const EMIT_STEP: u64 = 256 * 1024;
-
+    // ~every 32 KB keeps the bar smooth; 256 KB was visibly jerky.
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("下载中断: {e}"))?;
-        file.write_all(&bytes)
+        let chunk = chunk.map_err(|e| format!("读取数据失败: {e}"))?;
+        // The whitelist pins the source, not the response: a rate-limit or
+        // login interstitial is also a 200. Never hand anything but a PE
+        // image to the elevated launch.
+        if downloaded == 0 && !chunk.starts_with(b"MZ") {
+            drop(file);
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err("下载到的内容不是安装程序，请稍后重试或用浏览器下载".to_string());
+        }
+        file.write_all(&chunk)
             .await
             .map_err(|e| format!("写入安装包失败: {e}"))?;
-        downloaded += bytes.len() as u64;
-        if downloaded - last_emitted >= EMIT_STEP {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded - last_emitted >= 32 * 1024 || total == 0 {
             let _ = window.emit(
                 "update_download_progress",
                 DownloadProgress { downloaded, total },
@@ -1667,7 +1702,7 @@ async fn download_update(window: tauri::WebviewWindow, url: String) -> Result<St
     }
     file.flush()
         .await
-        .map_err(|e| format!("落盘安装包失败: {e}"))?;
+        .map_err(|e| format!("写入安装包失败: {e}"))?;
     drop(file);
 
     let _ = window.emit(
@@ -1682,9 +1717,15 @@ async fn download_update(window: tauri::WebviewWindow, url: String) -> Result<St
         *slot = Some(dest.clone());
     }
 
-    Ok(dest.to_string_lossy().to_string())
+    dest.to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "安装包路径含非法字符".to_string())
 }
 
+/// Launch the downloaded installer (elevated) and exit so it can replace the
+/// running files. The NSIS installer is perMachine with a `requireAdministrator`
+/// manifest, so it MUST go through ShellExecuteW + "runas": a plain
+/// `Command::spawn()` inherits our token and fails with os error 740.
 #[tauri::command]
 fn install_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let expected = DOWNLOADED_UPDATE_PATH
@@ -1695,19 +1736,51 @@ fn install_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        // shortcut: 未接入安装包数字签名校验，仅通过官方 HTTPS 源与受控临时路径约束，后续接入 tauri-plugin-updater 时升级
-        std::process::Command::new(&verified)
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败: {e}"))?;
-        app.exit(0);
-        Ok(())
+        use std::ptr::null_mut;
+        use winapi::um::shellapi::ShellExecuteW;
+        use winapi::um::winuser::SW_SHOWNORMAL;
+
+        let path_wide: Vec<u16> = verified
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // "runas" asks Windows to elevate the child even from a non-admin parent.
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let empty: Vec<u16> = vec![0];
+
+        // SAFETY: every pointer references a valid NUL-terminated wide string;
+        // the unused optional parameters are null.
+        let ret = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                path_wide.as_ptr(),
+                empty.as_ptr(),
+                empty.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // > 32 is success; <= 32 is an SE_ERR_* code (5 = UAC prompt dismissed).
+        if ret as usize <= 32 {
+            return Err(format!(
+                "启动安装程序失败 (ShellExecuteW code: {})",
+                ret as usize
+            ));
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, verified);
-        Err("当前系统暂不支持应用内自动安装，请前往下载页手动安装".to_string())
+        return Err("当前系统暂不支持应用内自动安装，请前往下载页手动安装".to_string());
     }
+
+    // Exit so the installer can overwrite our binaries. `exit(0)` runs the
+    // RunEvent::Exit cleanups first.
+    #[cfg(target_os = "windows")]
+    app.exit(0);
+    Ok(())
 }
 
 /// Returns the canonical log directory path, mirroring `setup_file_logging`.
