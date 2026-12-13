@@ -14,6 +14,4 @@
 
 ## 待发布条目
 
-- 🐛修复 应用内更新点击「安装并重启」时报 os error 740：改为通过 ShellExecuteW（runas）提权启动安装程序，安装包改存应用配置目录并恢复 32KB 进度节流
-
-baseline: v2.27.3
+baseline: v2.27.4
