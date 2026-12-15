@@ -167,6 +167,8 @@ function onDownloadClick(): void {
     :width="480"
     align-center
     dismissable
+    draggable
+    fullscreenable
     class="about-dialog"
     body-class="about-dialog-body"
     footer-class="about-dialog-footer"

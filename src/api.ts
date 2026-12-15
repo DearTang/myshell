@@ -23,6 +23,24 @@ export interface ConnectionConfig {
   use_agent?: boolean;
   /** ProxyJump target: another saved connection's id. */
   jump_connection_id?: string;
+  /** OpenSSH-style ProxyCommand run on the local machine before SSH. */
+  proxy_command?: string;
+  /** Forward the local SSH agent to the remote session. */
+  forward_agent?: boolean;
+  /** Stored OTP seed exists (read-only flag). */
+  has_otp?: boolean;
+  /** OTP kind: "totp" | "hotp". */
+  otp_kind?: string;
+  /** Transient OTP seed typed in the dialog (never returned by the backend). */
+  otp_secret?: string;
+  /** Explicit request to delete the stored OTP seed. */
+  clear_otp?: boolean;
+  /** OpenSSH user certificate (transient; never returned by the backend). */
+  certificate_pub?: string;
+  /** Explicit request to delete the stored certificate. */
+  clear_certificate?: boolean;
+  /** Whether a stored user certificate exists (read-only flag). */
+  has_certificate?: boolean;
   serial_baud_rate?: number;
   serial_data_bits?: number;
   serial_parity?: string;
@@ -481,7 +499,7 @@ export async function deleteQuickCommand(id: number): Promise<void> {
 // this API works with the vault still locked. Credentials never live here —
 // each rule references a connection whose password/key stay in the keyring.
 
-export type ForwardDirection = "local" | "remote" | "dynamic";
+export type ForwardDirection = "local" | "remote" | "dynamic" | "http";
 
 /** Live tunnel snapshot; absent while the rule is stopped. */
 export interface TunnelStatus {
@@ -1201,6 +1219,25 @@ export function onAiDone(
   });
 }
 
+/** Subscribe to outbound-redaction notices: how many secrets were masked. */
+export function onAiRedacted(
+  requestId: string,
+  handler: (count: number) => void
+): Promise<UnlistenFn> {
+  return listen<{ requestId: string; count: number }>("ai_redacted", (event) => {
+    if (event.payload.requestId === requestId) handler(event.payload.count);
+  });
+}
+
+/** AI 出站上下文脱敏开关（默认开启，后端持久化）。 */
+export function getAiContextRedaction(): Promise<boolean> {
+  return invoke("get_ai_context_redaction");
+}
+
+export function setAiContextRedaction(enabled: boolean): Promise<void> {
+  return invoke("set_ai_context_redaction", { enabled });
+}
+
 /** Subscribe to stream-error for a specific request. */
 export function onAiError(
   requestId: string,
@@ -1424,8 +1461,18 @@ export async function readFileBase64(path: string): Promise<string> {
  * The backend rejects anything over 1 MiB, non-UTF-8, or not starting with
  * a PEM `-----BEGIN` marker.
  */
+/** Write terminal export/recording text to a user-chosen local path. */
+export function writeExportFile(path: string, content: string): Promise<void> {
+  return invoke("write_export_file", { path, content });
+}
+
 export async function readTextFile(path: string): Promise<string> {
   return await invoke("read_text_file", { path });
+}
+
+/** Read a user-selected local import / Xresources text file. */
+export async function readImportTextFile(path: string): Promise<string> {
+  return await invoke("read_import_text_file", { path });
 }
 
 /** 导入本地图片为壁纸：复制进应用自管目录（`<LOCALAPPDATA>/…/wallpapers/`），

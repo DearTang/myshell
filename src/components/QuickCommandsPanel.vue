@@ -124,8 +124,8 @@ function startEdit(item: QuickCommandItem): void {
 async function handleSave(): Promise<void> {
   if (!editing.value) return;
   const label = editing.value.label.trim();
-  const command = editing.value.command.trim();
-  if (!label || !command) return;
+  const command = editing.value.command;
+  if (!label || !command.trim()) return;
   saving.value = true;
   try {
     if (editing.value.id === null) {
@@ -232,6 +232,8 @@ function lineCount(command: string): number {
     :width="640"
     align-center
     show-close
+    draggable
+    fullscreenable
     :close-on-press-escape="false"
     :close-on-click-modal="false"
     hide-footer
@@ -280,9 +282,12 @@ function lineCount(command: string): number {
               </MyButton>
             </div>
             <div v-if="helpOpen" id="quick-command-help" class="help-box">
-              <div>• 每行一条命令，按顺序逐行发送到终端</div>
+              <div>• 每行一条命令，按顺序发送到终端</div>
               <div>
-                • 以 <code class="help-code">#</code> 开头的行和空行会被跳过（注释）
+                • <b>行尾有换行符才自动回车执行</b>；最后一行没有换行符时只输入、不执行（末尾留一个空行即可执行最后一行）
+              </div>
+              <div>
+                • 以 <code class="help-code">#</code> 开头的行和空行会被跳过（注释），不产生回车
               </div>
               <div>
                 • <code class="help-code">##delay:500</code> — 两行之间等待 500 毫秒（如等待密码提示）
@@ -308,7 +313,7 @@ function lineCount(command: string): number {
                 label="命令（每行一条，点标题旁 ? 查看写法）"
                 required
                 class="editor-textarea"
-                :placeholder="'sudo systemctl restart nginx\n# 清理 7 天前的日志\nfind /var/log -mtime +7 -delete\n\n# 需要等待交互提示时，用 ##delay:N 插入延迟：\n# mysql -u root -p\n# ##delay:800\n# mypassword'"
+                :placeholder="'sudo systemctl restart nginx\n# 清理 7 天前的日志\nfind /var/log -mtime +7 -delete\n# 需要等待交互提示时，用 ##delay:N 插入延迟：\n# mysql -u root -p\n# ##delay:800\n# mypassword\n# ↑ 最后一行末尾留空行（换行符）才会自动执行；不加则只输入'"
                 :rows="8"
               />
             </div>

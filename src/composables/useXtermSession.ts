@@ -15,6 +15,11 @@ import { onSshClosed, onSshOutput, sshReady, type ConnType } from "@/api";
 import { createSentinelFilter } from "@/utils/sentinel-filter";
 import { resolveRenderer } from "@/composables/useRendererPref";
 import type { RendererBackend } from "@/composables/useRendererPref";
+import { reactive } from "vue";
+import { parseOsc7Path } from "@/utils/osc7";
+
+/** Latest OSC 7 working directory per terminal session (sid → path). */
+export const terminalOscCwd: Record<string, string> = reactive({});
 
 export interface XtermSessionOptions {
   /** 挂载容器（必须有真实尺寸，否则 fit 会算出错误的列数）。 */
@@ -53,6 +58,12 @@ export interface XtermSession {
   fit(): { cols: number; rows: number } | null;
   /** 远端 cwd 的哨兵探针：往 PTY 注入一条带哨兵的 echo，从输出流截回。 */
   probeRemoteCwd(): Promise<string | null>;
+  /** 导出当前滚动缓冲为纯文本。 */
+  exportBufferText(): string;
+  /** 开始录制此后的终端输出。 */
+  startRecording(): void;
+  /** 停止录制并返回已捕获的文本。 */
+  stopRecording(): string;
   /** 收场：退订、销毁 xterm。 */
   dispose(): void;
 }
@@ -208,6 +219,14 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
   // Safety net: if rAF never fires (background tab), force-flush after 300ms.
   setTimeout(flush, 300);
 
+  // OSC 7 (`file://host/path`): shells that emit it report their current
+  // working directory on every prompt. Used by SFTP's optional auto-follow.
+  t.parser.registerOscHandler(7, (data: string) => {
+    const path = parseOsc7Path(data);
+    if (path) terminalOscCwd[sid] = path;
+    return true;
+  });
+
   // Block OSC 52 clipboard writes from the remote side. Without this,
   // a malicious SSH server can silently replace the user's clipboard
   // (e.g., swap a wallet address) by emitting the OSC 52 escape sequence.
@@ -257,6 +276,9 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
 
   let closed = false;
   let firstOutputHandled = false;
+  let recording = false;
+  const recordChunks: string[] = [];
+  const recordDecoder = new TextDecoder();
   const firstSyncTimers: Array<ReturnType<typeof setTimeout>> = [];
   let unlistenOutput: UnlistenFn | null = null;
   let unlistenClosed: UnlistenFn | null = null;
@@ -268,6 +290,7 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
     if (closed) return;
     const filtered = filterSentinel(data);
     if (!filtered) return; // entire chunk was sentinel noise — skip
+    if (recording) recordChunks.push(recordDecoder.decode(filtered, { stream: true }));
     if (!rendererReady) {
       pendingData.push(filtered);
       return;
@@ -392,8 +415,35 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
     return cwdProbe;
   }
 
+  /** Export the current xterm scrollback buffer as plain text. */
+  function exportBufferText(): string {
+    const buf = t.buffer.active;
+    const lines: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      const line = buf.getLine(i);
+      if (!line) continue;
+      lines.push(line.translateToString(true));
+    }
+    return lines.join("\n").replace(/\s+$/, "");
+  }
+
+  function startRecording(): void {
+    recordChunks.length = 0;
+    recordDecoder.decode();
+    recording = true;
+  }
+
+  function stopRecording(): string {
+    recording = false;
+    recordChunks.push(recordDecoder.decode());
+    const out = recordChunks.join("");
+    recordChunks.length = 0;
+    return out;
+  }
+
   function dispose(): void {
     closed = true;
+    delete terminalOscCwd[sid];
     // 未完成的 cwd 探针不能挂着：dispose 之后 PTY 输出不会再进来，
     // 等待者会一直挂到 3s 超时。直接以 null 收场。
     cwdWaiters.splice(0).forEach((w) => w(null));
@@ -405,5 +455,15 @@ export function createXtermSession(options: XtermSessionOptions): XtermSession {
     t.dispose();
   }
 
-  return { term: t, fitAddon: fit, searchAddon: search, fit: fitNow, probeRemoteCwd, dispose };
+  return {
+    term: t,
+    fitAddon: fit,
+    searchAddon: search,
+    fit: fitNow,
+    probeRemoteCwd,
+    exportBufferText,
+    startRecording,
+    stopRecording,
+    dispose,
+  };
 }

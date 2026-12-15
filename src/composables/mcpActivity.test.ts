@@ -80,6 +80,8 @@ describe("channel labels", () => {
     expect(channelLabel("gui")).toBe("终端可见");
     expect(channelLabel("pipe")).toBe("后台执行");
     expect(channelLabel("headless_fallback")).toBe("降级后台");
+    expect(channelLabel("background")).toBe("后台执行");
+    expect(channelLabel("foreground")).toBe("前台展示");
   });
 });
 

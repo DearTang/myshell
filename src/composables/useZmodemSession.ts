@@ -75,6 +75,18 @@ function joinZmodemPath(dir: string, name: string): string {
   return `${trimmed}${sep}${segs.join(sep)}`;
 }
 
+/** 整条命令是否为带覆盖开关的 rz（-y / 组合短选项含 y / --overwrite）。
+ *  `--` 之后按文件名处理，不再解析选项；非 rz 命令一律 false。 */
+export function rzOverwrites(command: string): boolean {
+  if (!/^\s*rz(\s|$)/.test(command)) return false;
+  for (const arg of command.trim().split(/\s+/).slice(1)) {
+    if (arg === "--") break;
+    if (arg === "--overwrite") return true;
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("y")) return true;
+  }
+  return false;
+}
+
 export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionController {
   const status = ref<ZmodemStatus>({
     active: false,
@@ -99,6 +111,8 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
   // sz/rz 静默失败的兜底提示。
   let zmodemIntentTimer: ReturnType<typeof setTimeout> | null = null;
   let sawZmodemSession = false;
+  // 本轮 rz 是否带覆盖开关（拖拽上传固定 rz -y）。用于收窄 ZSKIP 提示。
+  let rzOverwrite = false;
 
   function clearZmodemIntentHint(): void {
     if (zmodemIntentTimer !== null) {
@@ -115,6 +129,7 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
 
   function noteIntent(command: string): void {
     clearZmodemIntentHint();
+    rzOverwrite = rzOverwrites(command);
     // 只认整条命令就是 sz / rz 及其参数，避免 `echo sz`、`ls | sz` 之类的
     // 误伤（那类命令同样不会起会话，但用户并不需要这个提示）。
     if (!/^\s*(sz|rz)(\s|$)/.test(command)) return;
@@ -230,6 +245,7 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
         // zmodemStartUpload（它自己点亮进度浮层），不弹文件选择器。
         const pendingPaths = deps.takeAutoUploadPaths();
         if (pendingPaths !== null) {
+          rzOverwrite = true; // useDropUpload 固定发 rz -y
           void commitNativeUpload(pendingPaths);
         } else if (deps.isDragZmodemActive()) {
           // 同一轮拖拽上传还在进行（远端 rz 被拒后重新邀请 / 多文件间隙的
@@ -342,10 +358,15 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
       .catch((e) => console.error("Failed to subscribe to zmodem_file_complete:", e));
 
     // Receiver declined a file (ZSKIP). Not fatal — the transfer continues
-    // with the remaining files (rz skips an existing file unless `-y`).
-    // Tell the user which file never landed instead of silently dropping it.
+    // with the remaining files. ZSKIP carries no reason code; the user's rz
+    // command narrows it: with -y (or drag upload, which forces rz -y) an
+    // existing file would have been overwritten, so a skip points at write
+    // permission; without -y both causes remain possible.
     onZmodemFileSkipped(sid, (p) => {
-      deps.write(`\r\n\x1b[33m[ZMODEM] ${p.fileName} 被远端跳过（同名文件已存在）\x1b[0m\r\n`);
+      const reason = rzOverwrite
+        ? "远端无法写入该文件：当前用户可能对目标目录没有写入权限，请检查目录权限"
+        : "同名文件已存在且未加 rz -y 覆盖，或当前用户对目标目录无写入权限";
+      deps.write(`\r\n\x1b[33m[ZMODEM] ${p.fileName} 被远端跳过（${reason}）\x1b[0m\r\n`);
     })
       .then((un) => {
         if (disposed) un();
@@ -357,6 +378,7 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
       active = false;
       nativeDir = null;
       nativeCancelled = false;
+      rzOverwrite = false;
       deps.clearDragZmodem();
       bridge?.reset();
       // Cancel any pending force-reset — the Rust backend reported an
@@ -387,6 +409,7 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
       active = false;
       nativeDir = null;
       nativeCancelled = false;
+      rzOverwrite = false;
       deps.clearDragZmodem();
     })
       .then((un) => {
@@ -409,6 +432,7 @@ export function useZmodemSession(deps: ZmodemSessionDeps): ZmodemSessionControll
       active = false;
       nativeDir = null;
       nativeCancelled = false;
+      rzOverwrite = false;
       if (abortTimeout) {
         clearTimeout(abortTimeout);
         abortTimeout = null;

@@ -547,8 +547,10 @@ impl ZmodemSender {
                     }
                     frame_type::ZSKIP => {
                         // Receiver declined the file. NOT fatal on its own —
-                        // lrzsz's rz skips an existing file unless `-y`, and a
-                        // batch may contain several. Whether the session
+                        // lrzsz's rz sends ZSKIP for an existing file unless
+                        // `-y`, and also when it cannot create the file
+                        // (permission denied); the frame has no reason code.
+                        // A batch may contain several. Whether the session
                         // continues (next file) or closes (last one) is a
                         // decision about the QUEUE, which lives in the reader
                         // (ssh.rs), not in this single-file sender. Emit an

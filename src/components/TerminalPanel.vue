@@ -2,13 +2,14 @@
 // 所有跨会话 / 可测试的逻辑都在 composables 里；本文件只保留 props/emit、
 // 与业务耦合的键盘处理、广播尺寸同步和模板。
 <script setup lang="ts">
-import { MyButton, MyDialog, MyIcon, confirmDialog } from "myui";
+import { MyButton, MyDialog, MyIcon, confirmDialog, toast } from "myui";
+import { save } from "@tauri-apps/plugin-dialog";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
 import type { Terminal } from "@xterm/xterm";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { addCommandHistory, auditRecordCommand, localResize, localSend, onSshOutput, sshResize, sshSend, telnetResize, telnetSend, serialResize, serialSend } from "@/api";
+import { addCommandHistory, auditRecordCommand, localResize, localSend, onSshOutput, sshResize, sshSend, telnetResize, telnetSend, serialResize, serialSend, writeExportFile } from "@/api";
 import { useTerminalMacro } from "@/composables/useTerminalMacro";
 import type { ConnType, Tab } from "@/api";
 import type { RendererBackend } from "@/composables/useRendererPref";
@@ -148,6 +149,41 @@ const { screenshotCapturing, handleScreenshot } = useTerminalActions({
   sendTo,
 });
 
+let xtermSession: ReturnType<typeof createXtermSession> | null = null;
+const recording = ref(false);
+
+async function saveTerminalText(text: string, suffix: string): Promise<void> {
+  const path = await save({
+    defaultPath: `myshell-terminal-${Date.now()}${suffix}`,
+    filters: [{ name: "文本文件", extensions: ["txt"] }],
+  });
+  if (!path) return;
+  try {
+    await writeExportFile(path, text);
+    toast(`已保存：${path}`, { type: "success" });
+  } catch (e) {
+    toast(`保存失败: ${e}`, { type: "error" });
+  }
+}
+
+async function handleExportBuffer(): Promise<void> {
+  if (!xtermSession) return;
+  await saveTerminalText(xtermSession.exportBufferText(), ".txt");
+}
+
+async function handleToggleRecording(): Promise<void> {
+  if (!xtermSession) return;
+  if (!recording.value) {
+    xtermSession.startRecording();
+    recording.value = true;
+    toast("已开始录制终端输出，再次点击按钮停止", { type: "info" });
+    return;
+  }
+  const text = xtermSession.stopRecording();
+  recording.value = false;
+  await saveTerminalText(text, "-recording.txt");
+}
+
 // ── 终端生命周期：一次 setup = 旧版 [sessionId] effect 的一次运行 ──
 function setupTerminal(): void {
   const container = containerRef.value;
@@ -252,6 +288,7 @@ function setupTerminal(): void {
   resizeObserver.observe(container);
 
   // SFTP 面板的「同步终端目录」与拖拽上传共用 xterm 会话里的 cwd 探针。
+  xtermSession = session;
   term = t;
   cwdProbeImpl = isSsh() ? session.probeRemoteCwd : null;
   if (isSsh()) registerCwdProbe(sid, session.probeRemoteCwd);
@@ -298,6 +335,8 @@ function setupTerminal(): void {
   disposeFn = () => {
     closed = true;
     terminalClosed = true;
+    xtermSession = null;
+    recording.value = false;
     clearTimeout(focusRetry);
     dragEventUnlisten.forEach((u) => u());
     dragEventUnlisten = [];
@@ -426,6 +465,9 @@ onUnmounted(() => {
       @reconnect="emit('reconnect')"
       @open-quick-commands-manage="emit('open-quick-commands-manage', connectionId)"
       @screenshot="handleScreenshot"
+      :recording="recording"
+      @export-buffer="handleExportBuffer"
+      @toggle-recording="handleToggleRecording"
     />
 
     <div v-if="screenshotCapturing" class="screenshot-banner is-capturing">

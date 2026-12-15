@@ -91,6 +91,8 @@ async function onKeydown(event: KeyboardEvent): Promise<void> {
     :title="readonly ? '只读预览' : '编辑远端文件'"
     size="xl"
     dismissable
+    draggable
+    fullscreenable
     :close-on-click-modal="false"
     body-scroll
     :body-max-height="'min(65vh, 640px)'"

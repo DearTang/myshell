@@ -677,6 +677,15 @@ fn control_response(method: &str, msg: &Value) -> Option<(Option<&'static str>, 
     Some((None, response))
 }
 
+/// 直连模式下只暴露只读工具；默认路径的 26 工具定义保持不变。
+fn direct_tool_definitions() -> Value {
+    let mut defs = tool_definitions();
+    if let Some(tools) = defs["tools"].as_array_mut() {
+        tools.retain(|t| DIRECT_ALLOWED_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
+    }
+    defs
+}
+
 fn tool_definitions() -> Value {
     let mut defs = json!({
         "tools": [
@@ -1520,6 +1529,159 @@ struct McpState {
     local_wait_cancels: Mutex<std::collections::HashSet<String>>,
     local_wait_requests: Mutex<std::collections::HashMap<String, String>>,
     audit: Option<crate::audit::AuditStore>,
+    /// 直连模式（`--direct`）：不依赖 GUI，进程内解锁保险库并只开放只读工具。
+    direct: Option<DirectMode>,
+}
+
+/// `--direct` 运行时配置。必须显式开启，主机白名单必填。
+struct DirectMode {
+    hosts: Vec<String>,
+    passphrase: Option<zeroize::Zeroizing<String>>,
+    last_used: Mutex<std::time::Instant>,
+}
+
+/// 直连模式开放的只读工具集合（`tools/list` 与 `tools/call` 共用）。
+const DIRECT_ALLOWED_TOOLS: &[&str] = &[
+    "vault_status",
+    "mcp_health",
+    "list_connections",
+    "ssh_exec",
+    "ssh_read_text",
+    "sftp_list",
+    "test_connection",
+    "transfer_preflight",
+    "ssh_status",
+];
+
+const DIRECT_IDLE_LOCK_SECS: u64 = 15 * 60;
+
+struct DirectArgs {
+    passphrase: Option<String>,
+    hosts: Vec<String>,
+}
+
+fn parse_direct_args() -> Result<Option<DirectArgs>, String> {
+    let mut direct = false;
+    let mut passphrase: Option<String> = None;
+    let mut hosts: Vec<String> = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--direct" => direct = true,
+            "--passphrase" => {
+                passphrase = Some(it.next().ok_or("--passphrase 需要一个值")?);
+            }
+            "--host" => {
+                hosts.push(it.next().ok_or("--host 需要一个值")?);
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "用法: myshell-mcp [--direct --passphrase <主密码> --host <连接名|ID|分组路径> ...]\n\
+                     直连模式（--direct）不依赖 GUI：只开放只读工具，主机白名单必填\n\
+                     （--host 可重复，或环境变量 MYSHELL_MCP_HOSTS 逗号分隔）；\n\
+                     主密码也可用环境变量 MYSHELL_PASSPHRASE。"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+    if !direct {
+        if passphrase.is_some() || !hosts.is_empty() {
+            return Err("--passphrase / --host 只能与 --direct 一起使用".to_string());
+        }
+        return Ok(None);
+    }
+    if hosts.is_empty() {
+        if let Ok(raw) = std::env::var("MYSHELL_MCP_HOSTS") {
+            hosts = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    if hosts.is_empty() {
+        return Err("直连模式必须通过 --host 或 MYSHELL_MCP_HOSTS 指定至少一个允许的主机".to_string());
+    }
+    if passphrase.is_none() {
+        if let Ok(raw) = std::env::var("MYSHELL_PASSPHRASE") {
+            if !raw.is_empty() {
+                passphrase = Some(raw);
+            }
+        }
+    }
+    let passphrase = passphrase.ok_or(
+        "直连模式需要主密码：请传 --passphrase 或设置环境变量 MYSHELL_PASSPHRASE",
+    )?;
+    Ok(Some(DirectArgs { passphrase: Some(passphrase), hosts }))
+}
+
+/// 直连模式的命令白名单判定：未命中只读白名单、或触发任何确认门（黑名单 /
+/// 内置底线 / 敏感文件读取）一律拒绝。规则文件损坏时 fail-closed。
+fn direct_command_allowed(command: &str, rules: &command_rules::CommandRules) -> bool {
+    // 直连模式必须逐段校验只读白名单：不能依赖用户规则里的
+    // `confirm_unknown=false`（否则 `grep x; touch y` 可借整串匹配绿通）。
+    let mut strict = rules.clone();
+    strict.confirm_unknown = true;
+    !command_rules::command_needs_confirmation(command, &strict)
+}
+
+fn load_command_rules_strict() -> Result<command_rules::CommandRules, String> {
+    let mut path = paths::config_dir().ok_or_else(|| "无法定位配置目录".to_string())?;
+    path.push("myshell");
+    path.push("mcp-command-rules.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("解析命令规则失败: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(command_rules::CommandRules::default())
+        }
+        Err(e) => Err(format!("读取命令规则失败: {e}")),
+    }
+}
+
+/// 直连模式解析连接凭据（复制自 CLI 的 resolve_secrets，DEK 已在进程内）。
+fn resolve_direct_secrets(
+    app: &AppState,
+    config: &mut ConnectionConfig,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive")
+        && config.password.is_none()
+    {
+        config.password = secrets::get_password(&config.id, key)?.map(|p| p.to_string());
+    }
+    if matches!(config.auth_method.as_str(), "password" | "keyboard-interactive")
+        && config
+            .password
+            .as_deref()
+            .map(str::is_empty)
+            .unwrap_or(true)
+    {
+        return Err("未找到保存的密码，请在 GUI 中重新编辑该连接并输入密码".to_string());
+    }
+    if config.proxy_type != "none" && config.proxy_password.is_none() {
+        config.proxy_password =
+            secrets::get_proxy_password(&config.id, key)?.map(|p| p.to_string());
+    }
+    if config.auth_method == "key" && config.key_passphrase.is_none() {
+        config.key_passphrase =
+            secrets::get_key_passphrase(&config.id, key)?.map(|p| p.to_string());
+    }
+    if config.auth_method == "key" && !config.use_agent && config.private_key_pem.is_none() {
+        let db = app.db.lock().map_err(|e| e.to_string())?;
+        config.private_key_pem =
+            db::get_private_key_pem(&db, key, &config.id).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn direct_host_matches(dm: &DirectMode, cfg: &ConnectionConfig) -> bool {
+    let path = format!("{}/{}", cfg.group_path.trim_end_matches('/'), cfg.name);
+    dm.hosts.iter().any(|h| {
+        let h = h.trim();
+        !h.is_empty() && (h == cfg.id || h == cfg.name || h == cfg.group_path || *h == path)
+    })
 }
 
 /// Control handle for a running ssh_run task. The collect loop in
@@ -1699,6 +1861,120 @@ fn resolve_config_for_task<'a>(
 }
 
 impl McpState {
+    fn direct_enabled(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    /// 直连模式读取当前 DEK（调用前须已通过 `direct_gate`）。
+    fn direct_dek(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+        let guard = self.app.dek.lock().map_err(|e| e.to_string())?;
+        guard
+            .as_ref()
+            .map(|k| zeroize::Zeroizing::new(**k))
+            .ok_or_else(|| "保险库已锁定".to_string())
+    }
+
+    /// 直连模式的门禁：空闲 15 分钟清零 DEK，下次调用用持有的口令重新解锁。
+    fn direct_gate(&self) -> Result<(), String> {
+        let dm = self.direct.as_ref().ok_or("未启用直连模式")?;
+        let mut last = dm.last_used.lock().map_err(|e| e.to_string())?;
+        let expired = last.elapsed() >= std::time::Duration::from_secs(DIRECT_IDLE_LOCK_SECS);
+        let missing = self.app.dek.lock().map(|k| k.is_none()).unwrap_or(true);
+        if expired || missing {
+            if let Ok(mut slot) = self.app.dek.lock() {
+                *slot = None;
+            }
+            let pass = dm
+                .passphrase
+                .as_ref()
+                .ok_or("保险库已锁定：直连模式未提供主密码")?;
+            vault::unlock_with_passphrase(&self.app, pass.as_str())
+                .map_err(|e| format!("直连模式重新解锁失败: {e}"))?;
+        }
+        *last = std::time::Instant::now();
+        Ok(())
+    }
+
+    /// 直连模式解析连接：本地读取 DB、校验白名单、补全凭据与单跳跳板机。
+    fn direct_resolve(
+        &self,
+        query: &str,
+        expected_conn_type: Option<&str>,
+    ) -> Result<ConnectionConfig, String> {
+        let dm = self.direct.as_ref().ok_or("未启用直连模式")?;
+        let key = self.direct_dek()?;
+        let connections = {
+            let db = self.app.db.lock().map_err(|e| e.to_string())?;
+            db::get_all_connections(&db, &key).map_err(|e| e.to_string())?
+        };
+        let type_ok = |c: &ConnectionConfig| match expected_conn_type {
+            Some(t) => c.conn_type == t,
+            None => true,
+        };
+        let by_id: Vec<&ConnectionConfig> =
+            connections.iter().filter(|c| c.id == query && type_ok(c)).collect();
+        let by_name: Vec<&ConnectionConfig> =
+            connections.iter().filter(|c| c.name == query && type_ok(c)).collect();
+        let by_path: Vec<&ConnectionConfig> = connections
+            .iter()
+            .filter(|c| {
+                format!("{}/{}", c.group_path.trim_end_matches('/'), c.name) == query && type_ok(c)
+            })
+            .collect();
+        let matched: &ConnectionConfig = if by_id.len() == 1 {
+            by_id[0]
+        } else if by_name.len() == 1 {
+            by_name[0]
+        } else if by_path.len() == 1 {
+            by_path[0]
+        } else if by_name.len() > 1 {
+            return Err(ambiguous_error(query, expected_conn_type, &by_name));
+        } else if by_path.len() > 1 {
+            return Err(ambiguous_error(query, expected_conn_type, &by_path));
+        } else {
+            return Err(format!(
+                "未找到连接: {}（直连模式只能访问已保存且在白名单中的连接）",
+                query
+            ));
+        };
+        if !direct_host_matches(dm, matched) {
+            return Err(format!(
+                "连接 '{}' 不在直连模式白名单中（--host / MYSHELL_MCP_HOSTS）",
+                matched.name
+            ));
+        }
+        let mut config = matched.clone();
+        resolve_direct_secrets(&self.app, &mut config, &key)?;
+        if let Some(jump_id) = config
+            .jump_connection_id
+            .clone()
+            .filter(|s| !s.is_empty())
+        {
+            let jump_raw = connections
+                .iter()
+                .find(|c| c.id == jump_id)
+                .cloned()
+                .ok_or_else(|| format!("未找到跳板连接: {jump_id}"))?;
+            if !direct_host_matches(dm, &jump_raw) {
+                return Err(format!(
+                    "跳板连接 '{}' 不在直连模式白名单中（--host / MYSHELL_MCP_HOSTS）",
+                    jump_raw.name
+                ));
+            }
+            if jump_raw
+                .jump_connection_id
+                .as_deref()
+                .is_some_and(|v| !v.is_empty())
+            {
+                return Err("MCP ProxyJump 仅支持单跳，跳板机不能继续配置跳板".to_string());
+            }
+            let mut jump = jump_raw;
+            resolve_direct_secrets(&self.app, &mut jump, &key)?;
+            config.jump_config = Some(Box::new(jump));
+        }
+        Ok(config)
+    }
+
     /// Plaintext-only connection lookup. Delegates to the standalone
     /// `resolve_connection_id` (shared with background tasks).
     fn find_connection_id(
@@ -1706,6 +1982,9 @@ impl McpState {
         query: &str,
         expected_conn_type: Option<&str>,
     ) -> Result<String, String> {
+        if self.direct_enabled() {
+            return self.direct_resolve(query, expected_conn_type).map(|c| c.id);
+        }
         if let Ok(items) = cached_connections(self, false) {
             let type_ok = |c: &Value| expected_conn_type.map_or(true, |t| c["conn_type"] == t);
             let by_name: Vec<_> = items
@@ -1768,6 +2047,9 @@ impl McpState {
         query: &str,
         expected_conn_type: Option<&str>,
     ) -> Result<ConnectionConfig, String> {
+        if self.direct_enabled() {
+            return self.direct_resolve(query, expected_conn_type);
+        }
         let conn_id = self.find_connection_id(query, expected_conn_type)?;
         get_config_from_gui(&conn_id)
     }
@@ -2638,6 +2920,27 @@ async fn call_tool(
     args: &Value,
     request_id: Option<&str>,
 ) -> Result<Value, String> {
+    // ── 直连模式（--direct）：显式开关 + 白名单 + 只读工具集 + 本地门禁 ──
+    if state.direct_enabled() {
+        if let Err(e) = state.direct_gate() {
+            return Ok(json!({
+                "content": [{ "type": "text", "text": format!("错误: {e}") }],
+                "isError": true,
+                "error_kind": error_kind::VAULT_LOCKED,
+                "vault_state": "locked",
+                "hint": "直连模式保险库已锁定且无法自动重新解锁；请检查 --passphrase / MYSHELL_PASSPHRASE 后重启 myshell-mcp。",
+            }));
+        }
+        if !DIRECT_ALLOWED_TOOLS.contains(&name) {
+            return Ok(json!({
+                "content": [{ "type": "text", "text": format!("错误: 直连模式未开放工具 `{name}`（只读工具集）") }],
+                "isError": true,
+                "error_kind": error_kind::PERMISSION_DENIED,
+                "hint": "直连模式（--direct）只开放只读工具；写操作或依赖 GUI 的功能请改用默认 GUI 模式。",
+            }));
+        }
+    }
+
     // ── Vault-unlock gate (applies to EVERY tool except task
     // status/cancel) ────────────────────────────────────────────────────
     // Every tool requires the GUI vault to be unlocked — INCLUDING
@@ -2651,6 +2954,7 @@ async fn call_tool(
     // The three exemptions (ssh_status / ssh_cancel / zmodem_status) never
     // touch credentials and must stay reachable so the AI can observe and
     // clean up tasks that failed ON this very gate.
+    if !state.direct_enabled() {
     match name {
         // `vault_status` joins the exemptions deliberately: the AI needs a
         // way to check the vault state WITHOUT triggering the gate — gating
@@ -2699,9 +3003,30 @@ async fn call_tool(
             }
         }
     }
+    }
 
     match name {
         "vault_status" => {
+            if state.direct_enabled() {
+                let initialized = vault::is_initialized();
+                let unlocked = state.app.dek.lock().map(|k| k.is_some()).unwrap_or(false);
+                let state_str = if !initialized {
+                    "not_initialized"
+                } else if !unlocked {
+                    "locked"
+                } else {
+                    "unlocked"
+                };
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": format!("vault_status = {}（直连模式）", state_str) }],
+                    "vault_state": state_str,
+                    "gui_running": false,
+                    "initialized": initialized,
+                    "unlocked": unlocked,
+                    "mode": "direct",
+                    "hint": "直连模式不依赖 GUI；空闲 15 分钟自动锁定，有口令时下次调用自动重新解锁。",
+                }));
+            }
             // Read-only state probe for the unlock handshake. Exempt from the
             // gate above (it can never succeed while locked, so gating it would
             // be self-defeating), and it deliberately exposes ONLY two booleans
@@ -2751,6 +3076,39 @@ async fn call_tool(
         }
 
         "mcp_health" => {
+            if state.direct_enabled() {
+                let initialized = vault::is_initialized();
+                let unlocked = state.app.dek.lock().map(|k| k.is_some()).unwrap_or(false);
+                let state_str = if !initialized {
+                    "not_initialized"
+                } else if !unlocked {
+                    "locked"
+                } else {
+                    "unlocked"
+                };
+                let dm = state.direct.as_ref().unwrap();
+                let text = format!(
+                    "mcp_health：直连模式（无 GUI） 保险库={} 白名单主机={} MCP={}",
+                    state_str,
+                    dm.hosts.join(", "),
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "mode": "direct",
+                    "ready": unlocked,
+                    "gui_running": false,
+                    "ipc_responsive": false,
+                    "vault_state": state_str,
+                    "initialized": initialized,
+                    "unlocked": unlocked,
+                    "mcp_version": env!("CARGO_PKG_VERSION"),
+                    "versions_match": true,
+                    "allowed_hosts": dm.hosts,
+                    "allowed_tools": DIRECT_ALLOWED_TOOLS,
+                    "next_action": "直连模式只读工具集已就绪；写操作请改用 GUI 模式。",
+                }));
+            }
             // Pre-flight probe of the whole tool path. Deliberately mirrors the
             // vault_status discovery sequence (so both tools agree on what
             // "the GUI is up" means) and then adds the two facts a multi-step
@@ -2899,6 +3257,35 @@ async fn call_tool(
         }
 
         "list_connections" => {
+            if state.direct_enabled() {
+                let dm = state.direct.as_ref().unwrap();
+                let key = state.direct_dek()?;
+                let connections = {
+                    let db = state.app.db.lock().map_err(|e| e.to_string())?;
+                    db::get_all_connections(&db, &key).map_err(|e| e.to_string())?
+                };
+                let items: Vec<Value> = connections
+                    .iter()
+                    .filter(|c| direct_host_matches(dm, c))
+                    .map(|c| {
+                        let conn_type = c.conn_type.as_str();
+                        json!({
+                            "name": c.name,
+                            "conn_type": conn_type,
+                            "group_path": c.group_path,
+                            "supported": matches!(conn_type, "ssh" | "sftp"),
+                        })
+                    })
+                    .collect();
+                let mut response = json!({
+                    "connections": items,
+                    "count": items.len(),
+                    "mode": "direct",
+                });
+                let text = serde_json::to_string_pretty(&response).unwrap();
+                response["content"] = json!([{ "type": "text", "text": text }]);
+                return Ok(response);
+            }
             // SECURITY: the vault gate at the top of call_tool has already
             // verified the GUI is running and the vault is unlocked — without
             // it, the AI must not even see which servers exist. The output is
@@ -2964,6 +3351,38 @@ async fn call_tool(
             // cat, grep, ...) run freely. See command_rules module for the
             // fail-safe decision order.
             let rules = load_command_rules();
+
+            // 直连模式：只允许 pipe 通道 + 命中只读白名单的命令；
+            // 需要人工确认的任何操作一律拒绝（无人可确认）。
+            if state.direct_enabled() {
+                if exec_channel != ExecChannel::Pipe {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": "错误: 直连模式仅允许 ssh_exec(exec_channel: \"pipe\")；没有 GUI 终端可用。" }],
+                        "isError": true,
+                        "error_kind": error_kind::BAD_REQUEST,
+                        "hint": "请显式传 exec_channel: \"pipe\"；写操作或需要终端可见的命令请改用 GUI 模式。",
+                    }));
+                }
+                let strict_rules = match load_command_rules_strict() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Ok(json!({
+                            "content": [{ "type": "text", "text": format!("错误: 直连模式读取命令规则失败，拒绝执行（fail-closed）: {e}") }],
+                            "isError": true,
+                            "error_kind": error_kind::PERMISSION_DENIED,
+                            "hint": "修复 mcp-command-rules.json 或删除损坏文件后重试。",
+                        }));
+                    }
+                };
+                if !direct_command_allowed(command, &strict_rules) {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": format!("错误: 直连模式只读白名单拒绝该命令: {}", redact_command(command)) }],
+                        "isError": true,
+                        "error_kind": error_kind::PERMISSION_DENIED,
+                        "hint": "直连模式只允许命中只读白名单且不触发任何确认门的命令；写操作/危险命令请改用 GUI 模式。",
+                    }));
+                }
+            }
 
             // ── show_in_gui path: run the command in a visible GUI tab ──
             // When enabled (default), the command is sent to a terminal tab in
@@ -4082,6 +4501,14 @@ async fn call_tool(
                     "读取服务器 [{}] 上的敏感文件: {}\n  内容会直接进入 AI 对话上下文，等同把服务器凭证交给模型",
                     conn_name, remote_path
                 );
+                if state.direct_enabled() {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": format!("错误: 直连模式拒绝读取敏感文件: {remote_path}（无人可确认）") }],
+                        "isError": true,
+                        "error_kind": error_kind::PERMISSION_DENIED,
+                        "hint": "直连模式只读工具不允许读取凭据/敏感文件；请在 GUI 模式中由人工确认。",
+                    }));
+                }
                 if !confirm_or_session_allowed(conn_name, "ssh_read_text（敏感文件读取）", &detail) {
                     return Ok(denied_result("ssh_read_text", &detail));
                 }
@@ -5142,7 +5569,7 @@ async fn call_tool(
 /// built-in defaults if the file is missing or unparseable, so the MCP server
 /// always has sane rules even on first run.
 fn load_command_rules() -> command_rules::CommandRules {
-    let mut path = match dirs::config_dir() {
+    let mut path = match paths::config_dir() {
         Some(d) => d,
         None => return command_rules::CommandRules::default(),
     };
@@ -5297,7 +5724,7 @@ fn gui_ipc_connect_error_kind(e: &std::io::Error) -> &'static str {
 }
 
 fn read_gui_ipc_endpoint() -> Option<GuiIpcEndpoint> {
-    let mut path = dirs::config_dir()?;
+    let mut path = paths::config_dir()?;
     path.push("myshell");
     path.push("gui-ipc-port");
     let raw = std::fs::read_to_string(&path).ok()?;
@@ -5800,7 +6227,7 @@ fn gui_process_running() -> bool {
 /// endpoint to compare against" — then the file is left alone and the caller
 /// reports the real condition (NoPortFile).
 fn remove_gui_ipc_port_file(stale_port: Option<u16>) {
-    let mut path = match dirs::config_dir() {
+    let mut path = match paths::config_dir() {
         Some(d) => d,
         None => return,
     };
@@ -5940,7 +6367,7 @@ fn version_mismatch_result(mcp: &str, gui: &str) -> Value {
 /// being awake to learn a pure-local-disk fact, and a Tauri command round-trip
 /// for a one-line file read would be strictly more machinery.
 fn mcp_attachment_dir_setting_path() -> Option<std::path::PathBuf> {
-    let mut path = dirs::config_dir()?;
+    let mut path = paths::config_dir()?;
     path.push("myshell");
     path.push("attachment-dir");
     Some(path)
@@ -5952,7 +6379,7 @@ fn mcp_attachment_dir_setting_path() -> Option<std::path::PathBuf> {
 fn log_dir_display() -> String {
     match LOG_DIR.as_ref() {
         Some(d) => d.to_string_lossy().to_string(),
-        None => dirs::config_dir()
+        None => paths::config_dir()
             .map(|d| d.join("myshell").join("logs").to_string_lossy().to_string())
             .unwrap_or_else(|| "<无法定位配置目录>".to_string()),
     }
@@ -6016,6 +6443,36 @@ fn send_gui_task_progress(connection_id: &str, label: Option<&str>) {
 /// `extra` carries the optional fields (`detail`, `result`, `error`,
 /// `exit_code`, `duration_ms`, `started_at`, `client_pid`); absent keys are
 /// dropped rather than serialized as null.
+/// 活动记录通道分类（运行中与完成事件共用）：
+/// - `gui`：终端可见（ssh_exec gui / ssh_run / open_in_gui）
+/// - `pipe`：后台执行（调用方显式 exec_channel=pipe）
+/// - `background`：后台执行（上传/下载类传输工具）
+/// - `headless_fallback`：降级后台（GUI 路径失败后的兜底）
+/// - `foreground`：前台展示（其余非终端工具）
+fn activity_channel(tool: &str, args: &Value, result: Option<&Value>) -> &'static str {
+    if tool == "open_in_gui" {
+        return "gui";
+    }
+    if let Some(r) = result {
+        match r["executed_in"].as_str() {
+            Some("gui") => return "gui",
+            Some("exec_channel") => return "pipe",
+            Some("headless_fallback") => return "headless_fallback",
+            _ => {}
+        }
+    }
+    match tool {
+        "ssh_exec" => match args["exec_channel"].as_str() {
+            Some("pipe") => "pipe",
+            _ => "gui",
+        },
+        "ssh_run" => "gui",
+        "sftp_upload" | "sftp_download" | "upload_project" | "download_project"
+        | "zmodem_upload" | "zmodem_download" => "background",
+        _ => "foreground",
+    }
+}
+
 fn send_gui_activity(
     connection: &str,
     tool: &str,
@@ -8317,6 +8774,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn direct_mode_exposes_only_readonly_subset_and_default_is_unchanged() {
+        assert_eq!(super::tool_definitions()["tools"].as_array().unwrap().len(), 26);
+        let direct = super::direct_tool_definitions();
+        let names: Vec<&str> = direct["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), super::DIRECT_ALLOWED_TOOLS.len());
+        for forbidden in [
+            "sftp_upload",
+            "ssh_write_text",
+            "open_in_gui",
+            "upload_project",
+            "zmodem_upload",
+            "ssh_run",
+        ] {
+            assert!(!names.contains(&forbidden), "直连模式不应暴露 {forbidden}");
+        }
+        assert!(names.contains(&"ssh_exec"));
+        assert!(names.contains(&"sftp_list"));
+    }
+
+    #[test]
+    fn activity_channel_only_marks_transfers_and_explicit_pipe_as_background() {
+        use super::activity_channel;
+        use serde_json::json;
+        let args = json!({});
+        for tool in [
+            "sftp_upload",
+            "sftp_download",
+            "upload_project",
+            "download_project",
+            "zmodem_upload",
+            "zmodem_download",
+        ] {
+            assert_eq!(activity_channel(tool, &args, None), "background", "{tool}");
+            assert_eq!(activity_channel(tool, &args, Some(&json!({}))), "background", "{tool}");
+        }
+        assert_eq!(activity_channel("ssh_exec", &args, None), "gui");
+        assert_eq!(activity_channel("ssh_exec", &json!({"exec_channel":"pipe"}), None), "pipe");
+        assert_eq!(activity_channel("ssh_read_text", &args, None), "foreground");
+        assert_eq!(activity_channel("sftp_list", &args, None), "foreground");
+        assert_eq!(activity_channel("ssh_run", &args, None), "gui");
+        // GUI 路径失败降级仍保留独立标签
+        assert_eq!(
+            activity_channel("ssh_exec", &args, Some(&json!({"executed_in":"headless_fallback"}))),
+            "headless_fallback"
+        );
     }
 
     /// 审计结论「26/26 工具没有安全注解和输出 Schema」的回归锁：每个工具都必须
@@ -10825,7 +11335,7 @@ async fn sftp_upload_file(
 // file): a support report can then be sent as just the error file, and the
 // base file keeps a clean trace of what the session actually did.
 //
-// The directory is `dirs::config_dir()` — the same one the GUI uses — so on
+// The directory is `paths::config_dir()` — the same one the GUI uses — so on
 // Linux the two processes no longer log into different roots (the previous
 // `dirs::data_dir()` only coincided with it on Windows).
 //
@@ -10851,7 +11361,7 @@ const LOG_LINE_MAX: usize = 4000;
 /// prunes files past the retention window, so a long-idle install cleans up on
 /// its next start.
 static LOG_DIR: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
-    let dir = dirs::config_dir()
+    let dir = paths::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("myshell")
         .join("logs");
@@ -11050,6 +11560,13 @@ fn log_init() {
 #[tokio::main]
 async fn main() {
     log_init();
+    let direct_args = match parse_direct_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("myshell-mcp: {e}");
+            std::process::exit(2);
+        }
+    };
     log("MCP server starting");
 
     // Initialize database
@@ -11081,8 +11598,27 @@ async fn main() {
 
     log("AppState initialized");
 
-    // 启动即注册在线，此后每 30 秒一次：GUI 的空闲自动锁在心跳有效期内跳过。
-    spawn_presence_heartbeat();
+    // 直连模式（显式 --direct）：在进程内解锁保险库，不启动/连接 GUI。
+    let direct = match direct_args {
+        Some(args) => {
+            let pass = args.passphrase.unwrap_or_default();
+            if let Err(e) = vault::unlock_with_passphrase(&app, &pass) {
+                eprintln!("myshell-mcp --direct: 保险库解锁失败: {e}");
+                std::process::exit(1);
+            }
+            log("direct mode enabled (read-only toolset, host allowlist active)");
+            Some(DirectMode {
+                hosts: args.hosts,
+                passphrase: Some(zeroize::Zeroizing::new(pass)),
+                last_used: Mutex::new(std::time::Instant::now()),
+            })
+        }
+        None => {
+            // 启动即注册在线，此后每 30 秒一次：GUI 的空闲自动锁在心跳有效期内跳过。
+            spawn_presence_heartbeat();
+            None
+        }
+    };
 
     // SECURITY: The MCP server no longer reads the vault passphrase from the
     // OS keyring or auto-unlocks the vault. Instead, all credential access is
@@ -11090,6 +11626,7 @@ async fn main() {
     // unlocked the vault there), and SFTP tools ask the GUI to decrypt the
     // connection config via IPC (get_connection_secrets). The DEK here stays
     // None permanently — the MCP server cannot access any server on its own.
+    // 例外：显式 --direct 模式在进程内解锁 DEK，但只开放只读工具与白名单主机。
 
     let writer = Arc::new(Mutex::new(std::io::BufWriter::new(std::io::stdout())));
     let state = Arc::new(McpState {
@@ -11103,6 +11640,7 @@ async fn main() {
         local_wait_cancels: Mutex::new(std::collections::HashSet::new()),
         local_wait_requests: Mutex::new(std::collections::HashMap::new()),
         audit: crate::audit::AuditStore::open(&crate::audit::db_path()).ok(),
+        direct,
     });
     log("MCP server ready — waiting for first message on stdin");
 
@@ -11138,6 +11676,12 @@ async fn main() {
         let method = msg["method"].as_str().unwrap_or("").to_string();
         let id = msg["id"].clone();
         log(&format!("recv: method={:?} id={}", method, id));
+
+        // 直连模式只暴露只读工具；默认路径的 26 工具定义保持不变。
+        if method == "tools/list" && state.direct.is_some() {
+            write_out(&writer, &jsonrpc_response(&id, direct_tool_definitions()));
+            continue;
+        }
 
         if let Some((negotiated, response)) = control_response(&method, &msg) {
             if let Some(version) = negotiated {
@@ -11203,18 +11747,10 @@ async fn main() {
                     // 摘要计算涉及 base64 解码与正则脱敏：同一个调用只算一次
                     // （运行中与完成事件共用）。
                     let activity_detail_text = activity_detail(&args, &tool_name);
-                    // ssh_exec defaults to the visible gui channel — reporting it
-                    // as "headless" during the running phase (the old fallback
-                    // for an absent exec_channel) made the panel lie about the
-                    // one tool where channel visibility matters most.
-                    let channel = match tool_name.as_str() {
-                        "open_in_gui" => "gui",
-                        "ssh_exec" => match args["exec_channel"].as_str() {
-                            Some("pipe") => "pipe",
-                            _ => "gui",
-                        },
-                        _ => args["exec_channel"].as_str().unwrap_or("headless"),
-                    };
+                    // 活动记录的通道分类：运行中与完成两条事件共用同一个函数，
+                    // 只有上传/下载类传输与显式 pipe 算「后台执行」，其余非终端
+                    // 工具标「前台展示」，ssh 类按实际通道标「终端可见」。
+                    let channel = activity_channel(&tool_name, &args, None);
                     send_gui_activity(
                         connection,
                         &tool_name,
@@ -11236,16 +11772,7 @@ async fn main() {
                         }
                     };
                     let activity_status = activity_status_of(&result);
-                    let result_channel = if tool_name == "open_in_gui" {
-                        "gui"
-                    } else {
-                        match result["executed_in"].as_str() {
-                            Some("gui") => "gui",
-                            Some("exec_channel") => "pipe",
-                            Some("headless_fallback") => "headless_fallback",
-                            _ => channel,
-                        }
-                    };
+                    let result_channel = activity_channel(&tool_name, &args, Some(&result));
                     let activity_result = activity_result_summary(&result);
                     // 失败时 error 只放「为什么失败」，stdout/stderr 分字段带过去。
                     // 旧版把整段合并摘要塞进 error，面板的「错误」块于是同时显示
@@ -11431,4 +11958,29 @@ async fn dial_and_authenticate_audited(
     let result = ssh::dial_and_authenticate(&state.app, config, open_channel).await;
     audit_connection_event(state, config, "connect", result.is_ok());
     result
+}
+
+#[cfg(test)]
+mod direct_command_tests {
+    use super::direct_command_allowed;
+    use myshell_core::command_rules::CommandRules;
+
+    #[test]
+    fn direct_whitelist_checks_every_shell_segment() {
+        let rules = CommandRules::default();
+        assert!(direct_command_allowed("grep foo README.md", &rules));
+        for cmd in [
+            "grep foo README.md; touch /tmp/pwn",
+            "grep foo README.md && touch /tmp/pwn",
+            "grep foo README.md & touch /tmp/pwn",
+        ] {
+            assert!(!direct_command_allowed(cmd, &rules), "{cmd}");
+        }
+        let mut permissive = rules.clone();
+        permissive.confirm_unknown = false;
+        assert!(!direct_command_allowed(
+            "grep foo README.md; touch /tmp/pwn",
+            &permissive
+        ));
+    }
 }

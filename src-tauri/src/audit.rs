@@ -140,7 +140,7 @@ impl std::fmt::Debug for AuditStore {
 }
 
 pub fn db_path() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("myshell");
     path.push("audit.db");
     path

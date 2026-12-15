@@ -3,7 +3,7 @@
      左列表 / 模型管理块拆分为 AiSupplierList / AiModelManager。 -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { MyButton, MyInput, MySelect, MySlider, type SelectOption, confirmDialog, toast } from "myui";
+import { MyButton, MyCheckbox, MyInput, MySelect, MySlider, type SelectOption, confirmDialog, toast } from "myui";
 import {
   listAiModels,
   getActiveAiModelId,
@@ -13,6 +13,8 @@ import {
   setActiveAiModel,
   toggleAiModelEnabled,
   aiTestSettings,
+  getAiContextRedaction,
+  setAiContextRedaction,
   type AiModel,
   type AiProvider,
 } from "@/api";
@@ -66,12 +68,32 @@ const PRESET_OPTIONS: SelectOption[] = [
 ];
 
 // ── 多模型配置（旧 useAiConfig.reload 语义：settings/models/activeId 三读）──
+const contextRedaction = ref(true);
+async function loadRedaction(): Promise<void> {
+  try {
+    contextRedaction.value = await getAiContextRedaction();
+  } catch {
+    contextRedaction.value = true;
+  }
+}
+async function onRedactionToggle(value: unknown): Promise<void> {
+  const next = Boolean(value);
+  contextRedaction.value = next;
+  try {
+    await setAiContextRedaction(next);
+  } catch (e) {
+    contextRedaction.value = !next;
+    toast(typeof e === "string" ? e : "保存失败", { type: "error" });
+  }
+}
+
 const aiModels = ref<AiModel[]>([]);
 const aiActiveId = ref<number | null>(null);
 const aiLoading = ref(true);
 
 async function reloadAi(): Promise<void> {
   try {
+    void loadRedaction();
     const [, m, aid] = await Promise.all([getAiSettings(), listAiModels(), getActiveAiModelId()]);
     aiModels.value = m;
     aiActiveId.value = aid;
@@ -324,6 +346,17 @@ const apiKeyPlaceholder = computed(() =>
       配置 AI 供应商与模型，用于命令生成、输出诊断与服务器巡检。左侧选择供应商，右侧编辑详情。API key
       经主密码库加密存储。
     </p>
+    <div class="field-row">
+      <span class="field-label">出站脱敏</span>
+      <div class="field-control">
+        <MyCheckbox
+          :model-value="contextRedaction"
+          label="发送 AI 前脱敏终端上下文与巡检输出（默认开启）"
+          @update:model-value="onRedactionToggle"
+        />
+        <span class="field-hint">过滤私钥块、敏感键赋值、URL 内嵌凭据、Bearer 与常见令牌前缀；关闭后原始上下文会发给模型。</span>
+      </div>
+    </div>
     <div class="ai-layout">
       <!-- ── 左：供应商列表 ── -->
       <AiSupplierList

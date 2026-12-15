@@ -21,7 +21,7 @@ import {
   promptDialog,
   toast,
   type MyDropdownItem,
-  registerIcon,
+  registerIcons,
 } from "myui";
 import {
   type ConnectionConfig,
@@ -64,10 +64,12 @@ const ompIcon = (...paths: string[]) =>
     },
   });
 
-registerIcon("OmpArrowRight", ompIcon("m9 6 6 6-6 6"));
-registerIcon("OmpArrowDown", ompIcon("m6 9 6 6 6-6"));
-registerIcon("Move", ompIcon("M5 12h14m-6-6 6 6-6 6"));
-registerIcon("MoreVertical", ompIcon("M12 6h.01M12 12h.01M12 18h.01"));
+registerIcons({
+  OmpArrowRight: ompIcon("m9 6 6 6-6 6"),
+  OmpArrowDown: ompIcon("m6 9 6 6 6-6"),
+  Move: ompIcon("M5 12h14m-6-6 6 6-6 6"),
+  MoreVertical: ompIcon("M12 6h.01M12 12h.01M12 18h.01"),
+});
 
 /** 侧栏是否处于收起态。由壳层（App.vue）传入，宽度规则由 app.css 接管。 */
 const props = defineProps<{

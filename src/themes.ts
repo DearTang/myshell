@@ -12,6 +12,8 @@
 // and tracked in useColorScheme.tsx for clean teardown on palette switch.
 // ===========================================================================
 
+import { BASE16_SCHEMES } from "@/utils/base16-palettes";
+
 // --------------- Types ---------------
 
 export interface TerminalTheme {
@@ -574,7 +576,42 @@ export const PRESETS: ColorPalette[] = [
   { id: "monokai",           name: "Monokai",           dark: c7Dark,  light: c7Light },
   { id: "tokyo-night",       name: "Tokyo Night",       dark: c8Dark,  light: c8Light },
   { id: "everforest",        name: "Everforest",        dark: c9Dark,  light: c9Light },
+  ...BASE16_SCHEMES.map(([id, name, colors]) => base16Palette(id, name, colors)),
 ];
+
+function base16Palette(
+  id: string,
+  name: string,
+  colors: readonly string[],
+): ColorPalette {
+  const hex = (i: number) => `#${colors[i]}`;
+  // base16 spec mapping: base00/05 bg/fg, base08 red, 0B green, 0A yellow,
+  // 0D blue, 0E magenta, 0C cyan; 03/07 bright black/white.
+  const terminal: TerminalTheme = {
+    background: hex(0),
+    foreground: hex(5),
+    cursor: hex(5),
+    cursorAccent: hex(0),
+    selectionBackground: hex(2),
+    black: hex(0),
+    red: hex(8),
+    green: hex(11),
+    yellow: hex(10),
+    blue: hex(13),
+    magenta: hex(14),
+    cyan: hex(12),
+    white: hex(5),
+    brightBlack: hex(3),
+    brightRed: hex(8),
+    brightGreen: hex(11),
+    brightYellow: hex(10),
+    brightBlue: hex(13),
+    brightMagenta: hex(14),
+    brightCyan: hex(12),
+    brightWhite: hex(7),
+  };
+  return { id: `base16-${id}`, name, dark: { terminal }, light: { terminal: { ...terminal } } };
+}
 
 // ===========================================================================
 // SCREENSHOT COLOR STYLES — palette used when re-rendering the terminal

@@ -192,6 +192,9 @@ pub struct SshClient {
     /// channel (remote `-R` forward) can be routed to the rule that asked for
     /// it. `None` for connections that never use port forwarding.
     pub port_forwards: Option<Arc<crate::forward::ForwardManager>>,
+    /// Bridge server-initiated `auth-agent@openssh.com` channels to the local
+    /// SSH agent (set from `ConnectionConfig::forward_agent`).
+    pub agent_forward: bool,
 }
 
 impl client::Handler for SshClient {
@@ -315,6 +318,32 @@ impl client::Handler for SshClient {
     /// The pump runs as a detached task so this returns immediately and never
     /// stalls the session's read loop (a slow local target dial would
     /// otherwise freeze terminal output).
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.agent_forward {
+            return Ok(()); // dropping `reply` rejects the channel
+        }
+        match connect_agent().await {
+            Ok(agent) => {
+                reply.accept().await;
+                let mut remote = channel.into_stream();
+                let mut local = agent.into_inner();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
+                });
+            }
+            Err(e) => log::warn!(
+                "[ssh] agent forwarding channel rejected: local agent unavailable: {}",
+                e
+            ),
+        }
+        Ok(())
+    }
+
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<russh::client::Msg>,
@@ -677,6 +706,7 @@ pub async fn dial_and_authenticate(
         // started on any of them later; connections that never use it simply
         // never see a `forwarded-tcpip` channel.
         port_forwards: Some(Arc::clone(&state.port_forwards)),
+        agent_forward: config.forward_agent,
     };
 
     let connect_result: Result<Handle<SshClient>, String> = async {
@@ -724,6 +754,7 @@ pub async fn dial_and_authenticate(
                 port: jump_config.port,
                 host_key_mismatch: Arc::new(Mutex::new(None)),
                 port_forwards: Some(Arc::clone(&state.port_forwards)),
+                agent_forward: jump_config.forward_agent,
             };
             let mut jump_handle = with_connect_timeout(
                 client::connect_stream(Arc::clone(&ssh_config), jump_stream, jump_handler),
@@ -732,6 +763,7 @@ pub async fn dial_and_authenticate(
                 |e| format!("跳板机 SSH 握手失败: {}", e),
             )
             .await?;
+            load_saved_auth_extras(state, &mut jump_config);
             authenticate(&mut jump_handle, &jump_config).await.map_err(|e| {
                 let _ = jump_handle.disconnect(Disconnect::ByApplication, "jump failed", "en");
                 format!("跳板机认证失败: {}", e)
@@ -788,7 +820,9 @@ pub async fn dial_and_authenticate(
         e
     })?;
 
-    authenticate(&mut handle, config).await?;
+    let mut auth_config = config.clone();
+    load_saved_auth_extras(state, &mut auth_config);
+    authenticate(&mut handle, &auth_config).await?;
 
     if open_channel {
         // Validates that the server will hand us a session channel (the path
@@ -803,12 +837,51 @@ pub async fn dial_and_authenticate(
     Ok(handle)
 }
 
+/// Placeholder values (`%h` / `%r`) are substituted into a locally executed
+/// shell command, so reject anything that could break quoting or launch a
+/// sibling command. OpenSSH only tokenizes argv; MyShell runs via `/bin/sh -c`
+/// (or `cmd /C` on Windows).
+fn validate_proxy_placeholder(value: &str, label: &str) -> Result<(), String> {
+    let safe = !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '+'));
+    if safe {
+        Ok(())
+    } else {
+        Err(format!(
+            "ProxyCommand 的{label}含有不安全字符或为空，拒绝在本机 shell 中展开"
+        ))
+    }
+}
+
 /// Dial one transport. ProxyJump never reaches here for a hop that itself has
 /// a jump configured, which also keeps this a single-hop helper.
 async fn dial_transport(
     config: &ConnectionConfig,
     ssh_config: Arc<client::Config>,
 ) -> Result<Box<dyn AsyncReadWrite>, String> {
+    // OpenSSH-style ProxyCommand: runs on the LOCAL machine and speaks the
+    // SSH protocol over its stdin/stdout. Only comes from a saved connection
+    // (never MCP-supplied), so treat it like user-authored config.
+    if let Some(cmd) = config
+        .proxy_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_proxy_placeholder(&config.host, "主机名")?;
+        validate_proxy_placeholder(&config.username, "用户名")?;
+        let port = config.port.to_string();
+        let cmd = cmd
+            .replace("%h", &config.host)
+            .replace("%p", &port)
+            .replace("%r", &config.username);
+        log::info!("[ssh] dialing via local ProxyCommand (host {})", crate::redact::host(&config.host));
+        let stream = dial_proxy_command(&cmd).await?;
+        return Ok(Box::new(stream));
+    }
     match proxy::ProxyConfig::from_config(config)? {
         Some(proxy_cfg) => {
             log::info!(
@@ -840,6 +913,79 @@ async fn dial_transport(
 
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> AsyncReadWrite for T {}
+
+/// A local child process's stdin/stdout pair, kept alive for the SSH session.
+struct ProxyCommandStream {
+    io: tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    _child: tokio::process::Child,
+}
+
+impl tokio::io::AsyncRead for ProxyCommandStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ProxyCommandStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+async fn dial_proxy_command(command: &str) -> Result<ProxyCommandStream, String> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("启动 ProxyCommand 失败: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ProxyCommand 缺少 stdin 管道".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ProxyCommand 缺少 stdout 管道".to_string())?;
+    Ok(ProxyCommandStream {
+        io: tokio::io::join(stdout, stdin),
+        _child: child,
+    })
+}
 
 /// Resolve the credentials of a saved jump connection without borrowing the
 /// DB mutex across network I/O. This shared helper also covers CLI/MCP callers
@@ -928,6 +1074,58 @@ impl russh::Signer for AgentSigner {
     }
 }
 
+fn apply_auth_extras(
+    config: &mut ConnectionConfig,
+    otp: Option<(String, String)>,
+    cert: Option<String>,
+) {
+    if config.auth_method == "keyboard-interactive" && config.otp_secret.is_none() {
+        if let Some((secret, kind)) = otp {
+            config.otp_secret = Some(secret);
+            config.otp_kind = kind;
+        }
+    }
+    if config.auth_method == "key" && config.certificate_pub.is_none() {
+        if let Some(cert) = cert {
+            config.certificate_pub = Some(cert);
+        }
+    }
+}
+
+/// Load the stored OTP seed / OpenSSH certificate for a saved connection
+/// (target or ProxyJump hop) when the caller did not supply them transiently.
+fn load_saved_auth_extras(state: &AppState, config: &mut ConnectionConfig) {
+    if config.id.is_empty() {
+        return;
+    }
+    let wants_otp = config.auth_method == "keyboard-interactive" && config.otp_secret.is_none();
+    let wants_cert = config.auth_method == "key" && config.certificate_pub.is_none();
+    if !wants_otp && !wants_cert {
+        return;
+    }
+    let Ok(key) = crate::require_dek(state) else {
+        return;
+    };
+    let Ok(db) = state.db.lock() else {
+        return;
+    };
+    let otp = if wants_otp {
+        crate::db::get_connection_otp(&db, &key, &config.id)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let cert = if wants_cert {
+        crate::db::get_connection_certificate(&db, &key, &config.id)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    apply_auth_extras(config, otp, cert);
+}
+
 async fn authenticate(handle: &mut Handle<SshClient>, config: &ConnectionConfig) -> Result<(), String> {
     match config.auth_method.as_str() {
         "key" if config.use_agent => {
@@ -967,13 +1165,36 @@ async fn authenticate(handle: &mut Handle<SshClient>, config: &ConnectionConfig)
                 .private_key_pem
                 .as_ref()
                 .ok_or_else(|| "未导入私钥（vault 中无私钥内容）".to_string())?;
-            let key_pair = russh::keys::decode_secret_key(pem, config.key_passphrase.as_deref())
-                .map_err(|e| format!("解析私钥失败（请检查私钥口令）: {}", e))?;
-            let key_with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), None);
-            let result = handle
-                .authenticate_publickey(&config.username, key_with_hash)
-                .await
-                .map_err(|e| format!("Key auth failed: {}", e))?;
+            let key_material = if pem.contains("PuTTY-User-Key-File-") {
+                crate::ppk::convert_ppk_to_openssh(pem, config.key_passphrase.as_deref())?
+            } else {
+                pem.to_string()
+            };
+            let key_pair = russh::keys::decode_secret_key(
+                &key_material,
+                config.key_passphrase.as_deref(),
+            )
+            .map_err(|e| format!("解析私钥失败（请检查私钥口令）: {}", e))?;
+            let key_arc = Arc::new(key_pair);
+            let result = if let Some(cert_pem) = config
+                .certificate_pub
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cert = russh::keys::ssh_key::Certificate::from_openssh(cert_pem)
+                    .map_err(|e| format!("SSH 证书解析失败: {e}"))?;
+                handle
+                    .authenticate_openssh_cert(&config.username, key_arc, cert)
+                    .await
+                    .map_err(|e| format!("Certificate auth failed: {e}"))?
+            } else {
+                let key_with_hash = russh::keys::PrivateKeyWithHashAlg::new(key_arc, None);
+                handle
+                    .authenticate_publickey(&config.username, key_with_hash)
+                    .await
+                    .map_err(|e| format!("Key auth failed: {}", e))?
+            };
             if result.success() {
                 Ok(())
             } else {
@@ -1015,11 +1236,23 @@ async fn authenticate(handle: &mut Handle<SshClient>, config: &ConnectionConfig)
                         return Err("Keyboard-interactive authentication failed".to_string())
                     }
                     client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let otp = config.otp_secret.as_deref().and_then(|s| {
+                            crate::otp::code_for_kind(s, &config.otp_kind, None).ok()
+                        });
                         let responses = prompts
                             .iter()
                             .map(|prompt| {
                                 let lower = prompt.prompt.to_lowercase();
-                                if lower.contains("password") || lower.contains("passcode") {
+                                let asks_otp = lower.contains("otp")
+                                    || lower.contains("one-time")
+                                    || lower.contains("one time")
+                                    || lower.contains("token")
+                                    || lower.contains("verification")
+                                    || lower.contains("passcode")
+                                    || lower.contains("code");
+                                if asks_otp && otp.is_some() {
+                                    otp.clone().unwrap_or_default()
+                                } else if lower.contains("password") || lower.contains("passcode") {
                                     password.as_str().to_string()
                                 } else if lower.contains("user") {
                                     config.username.clone()
@@ -1094,6 +1327,17 @@ pub async fn connect(
         format!("Channel open failed: {}", e)
     })?;
 
+    let is_sftp = config.conn_type == "sftp";
+
+    // Request SSH agent forwarding on this session channel before the shell
+    // starts (same channel carries the agent-forwarding request per RFC 4254).
+    if config.forward_agent && !is_sftp {
+        match channel.agent_forward(true).await {
+            Ok(()) => log::info!("[ssh:{}] agent forwarding requested", sid),
+            Err(e) => log::warn!("[ssh:{}] agent forwarding request failed: {}", sid, e),
+        }
+    }
+
     // SFTP-only sessions don't use an interactive shell — russh-sftp opens its
     // own fresh subsystem channel via `get_sftp_session` on the same `Handle`.
     // Requesting a PTY + shell here is pointless AND actively harmful on
@@ -1102,7 +1346,6 @@ pub async fn connect(
     // which the frontend's SftpPanel interpreted as the whole connection dying
     // → false "连接已断开 / 重连" overlay even though SFTP works fine. So for
     // SFTP we open the channel (validates the connection) but skip PTY/shell.
-    let is_sftp = config.conn_type == "sftp";
     if is_sftp {
         log::info!("[ssh:{}] SFTP session — skipping PTY/shell request", sid);
     } else {
@@ -3413,7 +3656,9 @@ mod auth_route_tests {
         ConnectionConfig {
             id: "target".into(), name: "target".into(), host: "target".into(), port: 22,
             username: "user".into(), auth_method: "password".into(), password: None,
-            key_passphrase: Some("key-secret".into()), use_agent: false, jump_connection_id: None, jump_config: None,
+            key_passphrase: Some("key-secret".into()), use_agent: false, jump_connection_id: None,
+            proxy_command: None, forward_agent: false, otp_secret: None, clear_otp: false, has_otp: false, otp_kind: "totp".into(),
+            certificate_pub: None, clear_certificate: false, has_certificate: false, jump_config: None,
             private_key_pem: None, has_private_key: false, clear_private_key: false,
             conn_type: "ssh".into(), group_path: "/".into(), ftp_tls: "none".into(), ftp_passive: true,
             proxy_type: "none".into(), proxy_host: None, proxy_port: None, proxy_username: None,
@@ -3460,6 +3705,7 @@ mod auth_route_tests {
             port: 22,
             host_key_mismatch: Arc::new(Mutex::new(None)),
             port_forwards: None,
+            agent_forward: false,
         };
         let mut seed = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
@@ -3514,6 +3760,64 @@ mod auth_route_tests {
         }).collect();
         assert_eq!(answers, ["pw-secret", "", "user"]);
         assert!(!format!("{:?}", answers).contains("key-secret"));
+    }
+
+    #[test]
+    fn saved_auth_extras_apply_to_target_and_jump_configs() {
+        let mut target = config();
+        target.auth_method = "keyboard-interactive".into();
+        apply_auth_extras(&mut target, Some(("SECRET".into(), "hotp".into())), None);
+        assert_eq!(target.otp_secret.as_deref(), Some("SECRET"));
+        assert_eq!(target.otp_kind, "hotp");
+        assert!(target.certificate_pub.is_none());
+
+        let mut jump = config();
+        jump.auth_method = "key".into();
+        apply_auth_extras(
+            &mut jump,
+            Some(("IGNORED".into(), "totp".into())),
+            Some("ssh-ed25519-cert".into()),
+        );
+        assert_eq!(jump.certificate_pub.as_deref(), Some("ssh-ed25519-cert"));
+        assert!(jump.otp_secret.is_none());
+
+        let mut explicit = config();
+        explicit.auth_method = "key".into();
+        explicit.certificate_pub = Some("explicit".into());
+        apply_auth_extras(&mut explicit, None, Some("db".into()));
+        assert_eq!(explicit.certificate_pub.as_deref(), Some("explicit"));
+    }
+}
+
+#[cfg(test)]
+mod proxy_command_tests {
+    use super::validate_proxy_placeholder;
+
+    #[test]
+    fn proxy_placeholders_reject_shell_metacharacters() {
+        for ok in [
+            "example.com",
+            "10.0.0.1",
+            "::1",
+            "deploy_user",
+            "user@domain",
+            "host-1.eu",
+        ] {
+            assert!(validate_proxy_placeholder(ok, "x").is_ok(), "{ok}");
+        }
+        for bad in [
+            "a;rm",
+            "$(id)",
+            "`id`",
+            "a b",
+            "-oProxyCommand=x",
+            "a&b",
+            "a|b",
+            "a%h",
+            "",
+        ] {
+            assert!(validate_proxy_placeholder(bad, "x").is_err(), "{bad}");
+        }
     }
 }
 

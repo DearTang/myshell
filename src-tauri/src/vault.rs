@@ -41,7 +41,7 @@ const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 
 /// Resolve `<config_dir>/myshell/`.
 fn vault_dir() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("myshell");
     // `.ok()` here used to swallow the failure entirely. A vault directory that
     // cannot be created (read-only profile, permissions) produced no
@@ -250,6 +250,48 @@ pub fn write_kdf_meta(meta: &KdfMeta) -> Result<(), String> {
     let tmp = dir.join(format!("{}.tmp", KDF_FILE));
     std::fs::write(&tmp, json).map_err(|e| format!("write kdf tmp: {}", e))?;
     std::fs::rename(&tmp, kdf_path()).map_err(|e| format!("rename kdf: {}", e))
+}
+
+/// Unlock the vault from a master passphrase and install the DEK in
+/// `app.dek`. Shared by the CLI and the MCP `--direct` mode so both unlock
+/// paths stay identical (same lockout accounting, same KDF iteration read).
+pub fn unlock_with_passphrase(app: &crate::AppState, passphrase: &str) -> Result<(), String> {
+    let mut lockout = LockoutState::load();
+    if let Some(remaining) = lockout.check_lockout() {
+        return Err(format!("密码错误次数过多，请等待 {} 秒后重试", remaining));
+    }
+
+    let salt = read_salt().ok_or("Vault 未初始化")?;
+    let verifier = read_verifier().ok_or("Vault 未初始化")?;
+    let encrypted_dek_opt = read_encrypted_dek();
+
+    let (iterations, _kdf_meta_present) = match read_kdf_meta() {
+        Some(meta) => (meta.iterations, true),
+        None => (crate::crypto::LEGACY_PBKDF2_ITERATIONS, false),
+    };
+    let master_key = crate::crypto::derive_master_key_with_iterations(passphrase, &salt, iterations);
+    if !crate::crypto::check_verifier(&master_key, &verifier) {
+        lockout.record_failure()?;
+        return Err("密码错误".to_string());
+    }
+
+    let dek: zeroize::Zeroizing<[u8; 32]> = match encrypted_dek_opt {
+        Some(blob) => {
+            let bytes = crate::crypto::decrypt_with_key(&master_key, &blob)?;
+            let arr: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "DEK 长度错误")?;
+            zeroize::Zeroizing::new(arr)
+        }
+        None => master_key,
+    };
+
+    lockout.record_success();
+
+    let mut slot = app.dek.lock().map_err(|e| e.to_string())?;
+    *slot = Some(dek);
+    Ok(())
 }
 
 /// True iff a vault exists. A bundle counts on its own; the legacy

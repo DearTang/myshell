@@ -39,6 +39,7 @@ vi.mock("../api", () => ({
     unlistenSpies.set(`${reqId}:error`, unlisten);
     return Promise.resolve(unlisten);
   }),
+  onAiRedacted: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 import {

@@ -253,7 +253,9 @@ impl ForwardManager {
         handle: &Arc<russh::client::Handle<crate::ssh::SshClient>>,
         session_id: &str,
     ) -> Result<u16, String> {
-        self.start_listener(rule, handle, session_id, rule.direction == "dynamic")
+        let dynamic = rule.direction == "dynamic";
+        let http = rule.direction == "http";
+        self.start_listener(rule, handle, session_id, dynamic, http)
             .await
     }
 
@@ -265,7 +267,7 @@ impl ForwardManager {
         handle: &Arc<russh::client::Handle<crate::ssh::SshClient>>,
         session_id: &str,
     ) -> Result<u16, String> {
-        self.start_listener(rule, handle, session_id, true).await
+        self.start_listener(rule, handle, session_id, true, false).await
     }
 
     async fn start_listener(
@@ -274,11 +276,12 @@ impl ForwardManager {
         handle: &Arc<russh::client::Handle<crate::ssh::SshClient>>,
         session_id: &str,
         dynamic: bool,
+        http: bool,
     ) -> Result<u16, String> {
         if self.is_active(&rule.id) {
             return Err("该规则已在运行".to_string());
         }
-        if let Err(e) = validate_dynamic_bind(&rule.bind_host, dynamic) {
+        if let Err(e) = validate_dynamic_bind(&rule.bind_host, dynamic || http) {
             return Err(e);
         }
         let listener = tokio::net::TcpListener::bind((rule.bind_host.as_str(), rule.bind_port))
@@ -335,7 +338,24 @@ impl ForwardManager {
                     }
                 };
                 let _ = socket.set_nodelay(true);
-                let (mut socket, target_host, target_port) = if dynamic {
+                let (mut socket, target_host, target_port) = if http {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        http_connect_negotiate(&mut socket),
+                    )
+                    .await
+                    {
+                        Ok(Ok((host, port))) => (socket, host, port),
+                        Ok(Err(e)) => {
+                            log::warn!("[fwd:{}] HTTP CONNECT handshake failed: {}", rule_id, e);
+                            continue;
+                        }
+                        Err(_) => {
+                            log::warn!("[fwd:{}] HTTP CONNECT handshake timed out", rule_id);
+                            continue;
+                        }
+                    }
+                } else if dynamic {
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(10),
                         socks5_connect(&mut socket),
@@ -382,7 +402,15 @@ impl ForwardManager {
                     }
                 };
 
-                if dynamic {
+                if http {
+                    if socket
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-agent: MyShell\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                } else if dynamic {
                     if socket
                         .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                         .await
@@ -607,6 +635,62 @@ fn validate_dynamic_bind(host: &str, dynamic: bool) -> Result<(), String> {
         return Err("动态转发仅允许监听 127.0.0.1 或 ::1，不能暴露到其他地址".into());
     }
     Ok(())
+}
+
+/// Negotiate an HTTP CONNECT request; returns the requested (host, port).
+/// Only CONNECT is supported (plain HTTP proxy requests are out of scope).
+async fn http_connect_negotiate<T>(socket: &mut T) -> Result<(String, u16), &'static str>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 256];
+    loop {
+        if buf.len() > 8192 {
+            return Err("HTTP CONNECT 请求头过大");
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        let n = socket
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "读取 HTTP CONNECT 请求失败")?;
+        if n == 0 {
+            return Err("客户端在发送完整 HTTP 头前关闭连接");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let first = head.lines().next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("CONNECT") {
+        let _ = tokio::io::AsyncWriteExt::write_all(
+            socket,
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        return Err("仅支持 HTTP CONNECT");
+    }
+    let authority = parts.next().unwrap_or("");
+    let (host, port) = split_authority(authority).ok_or("HTTP CONNECT 目标格式无效")?;
+    Ok((host, port))
+}
+
+fn split_authority(authority: &str) -> Option<(String, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].to_string();
+        let port = rest[end + 1..].strip_prefix(':')?.parse().ok()?;
+        return Some((host, port));
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
 }
 
 /// Negotiate unauthenticated SOCKS5 CONNECT, returning the requested target.
@@ -1143,5 +1227,30 @@ mod tests {
             m.status("r1").is_none(),
             "stop must remove the tunnel from the live view"
         );
+    }
+
+    #[tokio::test]
+    async fn http_connect_negotiate_parses_authority_and_rejects_garbage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let task = tokio::spawn(async move { http_connect_negotiate(&mut server).await });
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let (host, port) = task.await.unwrap().expect("valid CONNECT");
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 443);
+
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let task = tokio::spawn(async move { http_connect_negotiate(&mut server).await });
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(task.await.unwrap().is_err());
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 64];
+        let n = client.read(&mut buf).await.unwrap();
+        reply.extend_from_slice(&buf[..n]);
+        assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 405"));
     }
 }

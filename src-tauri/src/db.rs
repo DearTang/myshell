@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, Result};
 use std::path::PathBuf;
 
 fn db_path() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("myshell");
     std::fs::create_dir_all(&path).ok();
     path.push("connections.db");
@@ -100,6 +100,14 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
             path TEXT PRIMARY KEY,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS connection_options (
+            connection_id  TEXT PRIMARY KEY REFERENCES connections(id) ON DELETE CASCADE,
+            proxy_command  TEXT,
+            forward_agent  INTEGER NOT NULL DEFAULT 0,
+            otp_secret_enc TEXT,
+            otp_kind       TEXT NOT NULL DEFAULT 'totp',
+            cert_pub_enc   TEXT
+        );
         CREATE TABLE IF NOT EXISTS command_history (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             connection_id TEXT    NOT NULL,
@@ -150,7 +158,8 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
             base_url    TEXT,
             api_key_enc TEXT,
             proxy_url   TEXT,
-            temperature REAL NOT NULL DEFAULT 0.7
+            temperature REAL NOT NULL DEFAULT 0.7,
+            context_redaction INTEGER NOT NULL DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS ai_conversations (
             id            TEXT PRIMARY KEY,
@@ -204,6 +213,12 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
     }
     // active_model_string — the specific model_id selected within the active
     // supplier. NULL/empty = fall back to ai_models.model_id.
+    if !column_exists(&conn, "ai_settings", "context_redaction") {
+        let _ = conn.execute(
+            "ALTER TABLE ai_settings ADD COLUMN context_redaction INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+    }
     if !column_exists(&conn, "ai_settings", "active_model_string") {
         conn.execute(
             "ALTER TABLE ai_settings ADD COLUMN active_model_string TEXT",
@@ -231,6 +246,15 @@ pub fn init_db_at(path: &std::path::Path) -> Result<Connection> {
     }
     if !column_exists(&conn, "quick_commands", "command_enc") {
         conn.execute("ALTER TABLE quick_commands ADD COLUMN command_enc TEXT", [])?;
+    }
+    if !column_exists(&conn, "connection_options", "cert_pub_enc") {
+        conn.execute("ALTER TABLE connection_options ADD COLUMN cert_pub_enc TEXT", [])?;
+    }
+    if !column_exists(&conn, "ai_settings", "context_redaction") {
+        conn.execute(
+            "ALTER TABLE ai_settings ADD COLUMN context_redaction INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
     }
     Ok(conn)
 }
@@ -659,6 +683,30 @@ pub fn delete_known_host(conn: &Connection, host: &str, port: u16) -> Result<()>
     Ok(())
 }
 
+/// Whether AI outbound context redaction is enabled (default true, also when
+/// no ai_settings row exists yet or the DB read fails).
+pub fn ai_context_redaction_enabled(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COALESCE(context_redaction, 1) FROM ai_settings WHERE id = 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true)
+}
+
+pub fn set_ai_context_redaction(conn: &Connection, enabled: bool) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO ai_settings (id, context_redaction) VALUES (1, ?1)",
+        params![if enabled { 1i64 } else { 0i64 }],
+    )?;
+    conn.execute(
+        "UPDATE ai_settings SET context_redaction = ?1 WHERE id = 1",
+        params![if enabled { 1i64 } else { 0i64 }],
+    )?;
+    Ok(())
+}
+
 // ============ Connections CRUD ============
 //
 // All read/write paths take `key: &[u8; 32]` and encrypt/decrypt at the
@@ -802,6 +850,15 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
             suppress_tmout,
             use_agent: use_agent_i != 0,
             jump_connection_id,
+            proxy_command: None,
+            forward_agent: false,
+            otp_secret: None,
+            clear_otp: false,
+            has_otp: false,
+            otp_kind: "totp".to_string(),
+            certificate_pub: None,
+            clear_certificate: false,
+            has_certificate: false,
             jump_config: None,
             serial_baud_rate: serial_baud_rate_i.and_then(|v| u32::try_from(v).ok()),
             serial_data_bits: serial_data_bits_i.and_then(|v| u8::try_from(v).ok()),
@@ -809,6 +866,16 @@ pub fn get_all_connections(conn: &Connection, key: &[u8; 32]) -> Result<Vec<Conn
             serial_stop_bits: serial_stop_bits_i.and_then(|v| u8::try_from(v).ok()),
             serial_flow_control,
         });
+    }
+    let options = load_connection_options(conn);
+    for cfg in &mut configs {
+        if let Some(o) = options.get(&cfg.id) {
+            cfg.proxy_command = o.proxy_command.clone();
+            cfg.forward_agent = o.forward_agent;
+            cfg.has_otp = o.has_otp;
+            cfg.otp_kind = o.otp_kind.clone();
+            cfg.has_certificate = o.has_certificate;
+        }
     }
     Ok(configs)
 }
@@ -870,6 +937,15 @@ pub fn get_all_connections_plaintext(conn: &Connection) -> Result<Vec<Connection
             suppress_tmout: false,
             use_agent: false,
             jump_connection_id: None,
+            proxy_command: None,
+            forward_agent: false,
+            otp_secret: None,
+            clear_otp: false,
+            has_otp: false,
+            otp_kind: "totp".to_string(),
+            certificate_pub: None,
+            clear_certificate: false,
+            has_certificate: false,
             jump_config: None,
             serial_baud_rate: None,
             serial_data_bits: None,
@@ -879,6 +955,152 @@ pub fn get_all_connections_plaintext(conn: &Connection) -> Result<Vec<Connection
         });
     }
     Ok(configs)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionOptions {
+    pub proxy_command: Option<String>,
+    pub forward_agent: bool,
+    pub has_otp: bool,
+    pub otp_kind: String,
+    pub has_certificate: bool,
+}
+
+pub fn load_connection_options(
+    conn: &Connection,
+) -> std::collections::HashMap<String, ConnectionOptions> {
+    use std::collections::HashMap;
+    let mut map = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT connection_id, proxy_command, forward_agent, otp_secret_enc IS NOT NULL, otp_kind, cert_pub_enc IS NOT NULL FROM connection_options",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+        ))
+    }) else {
+        return map;
+    };
+    for row in rows.flatten() {
+        map.insert(
+            row.0,
+            ConnectionOptions {
+                proxy_command: row.1.filter(|s| !s.trim().is_empty()),
+                forward_agent: row.2 != 0,
+                has_otp: row.3 != 0,
+                otp_kind: if row.4.is_empty() { "totp".into() } else { row.4 },
+                has_certificate: row.5 != 0,
+            },
+        );
+    }
+    map
+}
+
+/// Decrypt the stored OTP seed for a connection, returning (secret, kind).
+pub fn get_connection_otp(
+    conn: &Connection,
+    key: &[u8; 32],
+    connection_id: &str,
+) -> Result<Option<(String, String)>> {
+    let row = conn.query_row(
+        "SELECT otp_secret_enc, otp_kind FROM connection_options WHERE connection_id = ?1 AND otp_secret_enc IS NOT NULL",
+        params![connection_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    );
+    match row {
+        Ok((enc, kind)) => {
+            let secret = decrypt_field(key, Some(enc))?
+                .unwrap_or_default();
+            if secret.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((secret, if kind.is_empty() { "totp".into() } else { kind })))
+            }
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_connection_otp(
+    conn: &Connection,
+    key: &[u8; 32],
+    connection_id: &str,
+    secret: &str,
+    kind: &str,
+) -> Result<()> {
+    let enc = crypto::encrypt_with_key(key, secret.as_bytes())
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    conn.execute(
+        "INSERT INTO connection_options (connection_id, otp_secret_enc, otp_kind) VALUES (?1, ?2, ?3)
+         ON CONFLICT(connection_id) DO UPDATE SET otp_secret_enc = excluded.otp_secret_enc, otp_kind = excluded.otp_kind",
+        params![connection_id, enc, if kind.is_empty() { "totp" } else { kind }],
+    )?;
+    Ok(())
+}
+
+/// Decrypt the stored OpenSSH certificate for a connection.
+pub fn get_connection_certificate(
+    conn: &Connection,
+    key: &[u8; 32],
+    connection_id: &str,
+) -> Result<Option<String>> {
+    let row = conn.query_row(
+        "SELECT cert_pub_enc FROM connection_options WHERE connection_id = ?1 AND cert_pub_enc IS NOT NULL",
+        params![connection_id],
+        |r| r.get::<_, String>(0),
+    );
+    match row {
+        Ok(enc) => {
+            let cert = decrypt_field(key, Some(enc))?.unwrap_or_default();
+            if cert.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(cert))
+            }
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_connection_certificate(
+    conn: &Connection,
+    key: &[u8; 32],
+    connection_id: &str,
+    cert: &str,
+) -> Result<()> {
+    let enc = crypto::encrypt_with_key(key, cert.as_bytes())
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    conn.execute(
+        "INSERT INTO connection_options (connection_id, cert_pub_enc) VALUES (?1, ?2)
+         ON CONFLICT(connection_id) DO UPDATE SET cert_pub_enc = excluded.cert_pub_enc",
+        params![connection_id, enc],
+    )?;
+    Ok(())
+}
+
+pub fn delete_connection_certificate(conn: &Connection, connection_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE connection_options SET cert_pub_enc = NULL WHERE connection_id = ?1",
+        params![connection_id],
+    )?;
+    Ok(())
+}
+
+pub fn delete_connection_otp(conn: &Connection, connection_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE connection_options SET otp_secret_enc = NULL WHERE connection_id = ?1",
+        params![connection_id],
+    )?;
+    Ok(())
 }
 
 pub fn save_connection(conn: &Connection, key: &[u8; 32], config: &ConnectionConfig) -> Result<()> {
@@ -964,6 +1186,16 @@ pub fn save_connection(conn: &Connection, key: &[u8; 32], config: &ConnectionCon
             config.serial_stop_bits.map(|v| v as i64),
             config.serial_flow_control,
         ],
+    )?;
+    let proxy_cmd = config
+        .proxy_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    conn.execute(
+        "INSERT INTO connection_options (connection_id, proxy_command, forward_agent) VALUES (?1, ?2, ?3)
+         ON CONFLICT(connection_id) DO UPDATE SET proxy_command = excluded.proxy_command, forward_agent = excluded.forward_agent",
+        params![config.id, proxy_cmd, config.forward_agent as i64],
     )?;
     Ok(())
 }
@@ -1069,8 +1301,9 @@ pub fn get_connection(
             let connect_timeout_secs = connect_timeout_i.and_then(|v| v.try_into().ok());
             let keepalive_interval_secs = keepalive_interval_i.and_then(|v| v.try_into().ok());
             let suppress_tmout = suppress_tmout_i != 0;
+            let opts = load_connection_options(conn).remove(&id);
             Ok(Some(ConnectionConfig {
-                id,
+                id: id.clone(),
                 name,
                 host,
                 port,
@@ -1101,6 +1334,18 @@ pub fn get_connection(
                 suppress_tmout,
                 use_agent: use_agent_i != 0,
                 jump_connection_id,
+                proxy_command: opts.as_ref().and_then(|o| o.proxy_command.clone()),
+                forward_agent: opts.as_ref().is_some_and(|o| o.forward_agent),
+                otp_secret: None,
+                clear_otp: false,
+                has_otp: opts.as_ref().is_some_and(|o| o.has_otp),
+                otp_kind: opts
+                    .as_ref()
+                    .map(|o| o.otp_kind.clone())
+                    .unwrap_or_else(|| "totp".to_string()),
+                certificate_pub: None,
+                clear_certificate: false,
+                has_certificate: opts.as_ref().is_some_and(|o| o.has_certificate),
                 jump_config: None,
                 serial_baud_rate: serial_baud_rate_i.and_then(|v| u32::try_from(v).ok()),
                 serial_data_bits: serial_data_bits_i.and_then(|v| u8::try_from(v).ok()),
@@ -1350,6 +1595,15 @@ pub fn get_deleted_connections(
             suppress_tmout,
             use_agent: use_agent_i != 0,
             jump_connection_id,
+            proxy_command: None,
+            forward_agent: false,
+            otp_secret: None,
+            clear_otp: false,
+            has_otp: false,
+            otp_kind: "totp".to_string(),
+            certificate_pub: None,
+            clear_certificate: false,
+            has_certificate: false,
             jump_config: None,
             serial_baud_rate: serial_baud_rate_i.and_then(|v| u32::try_from(v).ok()),
             serial_data_bits: serial_data_bits_i.and_then(|v| u8::try_from(v).ok()),
@@ -1981,9 +2235,9 @@ pub fn save_port_forward(
     enabled: bool,
     created_at: &str,
 ) -> Result<(), String> {
-    if direction != "local" && direction != "remote" {
+    if !matches!(direction, "local" | "remote" | "dynamic" | "http") {
         return Err(format!(
-            "未知的转发方向: {direction}（应为 local 或 remote）"
+            "未知的转发方向: {direction}（应为 local / remote / dynamic / http）"
         ));
     }
     if bind_port == 0 && direction == "remote" {

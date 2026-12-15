@@ -13,6 +13,7 @@ import {
   aiInspectHealthSsh,
   onAiDone,
   onAiError,
+  onAiRedacted,
   onAiToken,
   type AiContext,
   type ChatMessage,
@@ -26,6 +27,8 @@ export interface SessionAiMsg {
   selection?: string;
   error?: boolean;
   streaming?: boolean;
+  /** 本次请求后端出站脱敏的命中数（0/未设置不显示）。 */
+  redactedCount?: number;
 }
 
 export interface SessionAiState {
@@ -205,6 +208,12 @@ async function startStream(
         msg.streaming = false;
       }
       finish();
+    }),
+    onAiRedacted(reqId, (count) => {
+      if (req.cancelled || count <= 0) return;
+      const cur = states[tabId];
+      const msg = cur?.messages.find((m) => m.id === reqId);
+      if (msg) msg.redactedCount = count;
     }),
   ]);
 

@@ -7,7 +7,7 @@
      切换），保住 xterm 容器真实尺寸。 -->
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, ref, watch } from "vue";
-import { MyButton, MyIcon } from "myui";
+import { MyButton, MyIcon, MyIconButton } from "myui";
 import { ackWhatsnew, getAppVersion, getWhatsnewAck, openExternalUrl } from "./api";
 import {
   checkReportNeeded,
@@ -54,6 +54,7 @@ import {
 } from "@/composables/useUpdateCheck";
 import { rendererBackend } from "@/composables/useRendererPref";
 import AppTopBar from "@/components/AppTopBar.vue";
+import ConnIcon from "@/components/ConnIcon.vue";
 import AppSidebar from "@/components/AppSidebar.vue";
 import WindowControls from "@/components/WindowControls.vue";
 import MonitorPanel from "@/components/MonitorPanel.vue";
@@ -685,6 +686,8 @@ function onOpenQuickCommandsManage(cid?: string): void {
       'sidebar-collapsed': ui.sidebarCollapsed,
       'no-ai': sidePanelMode === 'none',
       'settings-open': ui.showSettings,
+      'tabs-left': ui.tabSide === 'left',
+      'tab-rail-collapsed': ui.tabSide === 'left' && ui.tabRailAutoCollapse && ui.tabRailCollapsed,
     }"
   >
     <AppTopBar
@@ -699,6 +702,61 @@ function onOpenQuickCommandsManage(cid?: string): void {
     />
 
     <main class="shell-work">
+      <!-- 左侧垂直标签栏（仅在 设置 → 外观 → 标签方向 = 左侧 时出现） -->
+      <nav
+        v-if="ui.tabSide === 'left' && hasTabs"
+        class="shell-tab-rail"
+        aria-label="会话标签"
+      >
+        <div v-if="!ui.tabRailAutoCollapse || !ui.tabRailCollapsed" class="rail-head">
+          <span class="rail-title">会话</span>
+          <span class="rail-count">{{ sessions.tabs.length }}</span>
+        </div>
+        <div class="rail-list">
+          <div
+            v-for="tab in sessions.tabs"
+            :key="tab.id"
+            class="rail-tab"
+            :class="{ 'is-active': tab.id === sessions.activeTabId }"
+            :title="tab.name"
+            role="tab"
+            :aria-selected="tab.id === sessions.activeTabId"
+            @click="setActiveTab(tab.id)"
+          >
+            <ConnIcon
+              class="rail-icon"
+              :class="`is-${tab.status || 'connected'}`"
+              :type="tab.connType || 'ssh'"
+              :name="tab.name"
+            />
+            <span
+              v-if="!ui.tabRailAutoCollapse || !ui.tabRailCollapsed"
+              class="rail-name"
+            >{{ tab.name }}</span>
+            <MyIconButton
+              v-if="!ui.tabRailAutoCollapse || !ui.tabRailCollapsed"
+              class="rail-close"
+              name="Close"
+              size="small"
+              :label="`关闭 ${tab.name}`"
+              :title="`关闭 ${tab.name}`"
+              :aria-label="`关闭 ${tab.name}`"
+              @click.stop="closeTabAction(tab.id)"
+            />
+          </div>
+        </div>
+        <div v-if="ui.tabRailAutoCollapse" class="rail-foot">
+          <MyIconButton
+            :name="ui.tabRailCollapsed ? 'ArrowRight' : 'ArrowLeft'"
+            size="small"
+            :label="ui.tabRailCollapsed ? '展开标签栏' : '收起标签栏'"
+            :title="ui.tabRailCollapsed ? '展开标签栏' : '收起标签栏'"
+            :aria-label="ui.tabRailCollapsed ? '展开标签栏' : '收起标签栏'"
+            @click="ui.tabRailCollapsed = !ui.tabRailCollapsed; persistUi()"
+          />
+        </div>
+      </nav>
+
       <!-- 多窗口网格 -->
       <MultiWindowGrid v-if="ui.multiWindowMode" />
 

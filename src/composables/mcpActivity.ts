@@ -63,20 +63,25 @@ export function upsertMcpActivity(
   return next;
 }
 
-/** 通道的人类可读标签，明确回答「终端里为什么看不到」。 */
+/** 通道的人类可读标签：只有上传/下载传输与显式 pipe 标「后台执行」。 */
 export function channelLabel(channel: string): string {
   switch (channel) {
     case "gui":
       return "终端可见";
     case "console":
       return "界面控制台";
+    case "background":
+      return "后台执行";
     case "pipe":
     case "exec_channel":
       return "后台执行";
     case "headless_fallback":
       return "降级后台";
+    case "foreground":
+      return "前台展示";
     case "headless":
-      return "后台执行";
+      // 旧版记录（仅内存，重启即清）；不再产生，兼容保留。
+      return "前台展示";
     default:
       return channel || "未知通道";
   }

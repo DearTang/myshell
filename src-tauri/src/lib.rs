@@ -25,10 +25,14 @@ pub mod fonts;
 pub mod forward;
 pub mod ftp;
 pub mod local;
+pub mod local_text;
 pub mod mcp_tasks;
 pub mod mcp_tools;
 pub mod mcp_transfer;
+pub mod otp;
+pub mod ppk;
 pub mod path_safety;
+pub mod paths;
 pub mod proxy;
 pub mod redact;
 pub mod secrets;
@@ -85,6 +89,34 @@ pub struct ConnectionConfig {
     /// Existing connection id used as a ProxyJump hop.
     #[serde(default)]
     pub jump_connection_id: Option<String>,
+    /// OpenSSH-style ProxyCommand executed on the local machine before the
+    /// SSH handshake. Plain text (a command line, not a secret).
+    #[serde(default)]
+    pub proxy_command: Option<String>,
+    /// Forward the local SSH agent to the remote session.
+    #[serde(default)]
+    pub forward_agent: bool,
+    /// OTP seed (transient, never serialized to the frontend).
+    #[serde(default, skip_serializing)]
+    pub otp_secret: Option<String>,
+    /// Explicit "delete the stored OTP seed" intent.
+    #[serde(default, skip_serializing)]
+    pub clear_otp: bool,
+    /// Whether an OTP seed is stored (UI flag).
+    #[serde(default)]
+    pub has_otp: bool,
+    /// OTP kind: "totp" (default) | "hotp".
+    #[serde(default = "default_otp_kind")]
+    pub otp_kind: String,
+    /// OpenSSH user certificate (transient; never returned to the frontend).
+    #[serde(default, skip_serializing)]
+    pub certificate_pub: Option<String>,
+    /// Explicit "delete the stored certificate" intent.
+    #[serde(default, skip_serializing)]
+    pub clear_certificate: bool,
+    /// Whether a user certificate is stored (UI flag).
+    #[serde(default)]
+    pub has_certificate: bool,
     /// Transient resolved ProxyJump hop. The MCP process has no DEK, so it
     /// obtains this from the GUI secret boundary instead of the local DB.
     #[serde(default, skip_serializing, skip_deserializing)]
@@ -203,6 +235,10 @@ pub struct ConnectionConfig {
     #[serde(default)]
     pub suppress_tmout: bool,
     pub created_at: String,
+}
+
+fn default_otp_kind() -> String {
+    "totp".to_string()
 }
 
 pub fn default_group_path() -> String {

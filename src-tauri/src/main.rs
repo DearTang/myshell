@@ -388,6 +388,28 @@ fn save_connection(state: State<AppState>, mut config: ConnectionConfig) -> Resu
 
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db::save_connection(&db, &key, &config).map_err(|e| e.to_string())?;
+    if let Some(secret) = config
+        .otp_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db::save_connection_otp(&db, &key, &config.id, secret, &config.otp_kind)
+            .map_err(|e| e.to_string())?;
+    } else if config.clear_otp {
+        db::delete_connection_otp(&db, &config.id).map_err(|e| e.to_string())?;
+    }
+    if let Some(cert) = config
+        .certificate_pub
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db::save_connection_certificate(&db, &key, &config.id, cert)
+            .map_err(|e| e.to_string())?;
+    } else if config.clear_certificate {
+        db::delete_connection_certificate(&db, &config.id).map_err(|e| e.to_string())?;
+    }
     CONNECTION_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
@@ -1240,7 +1262,7 @@ fn get_app_version() -> String {
 // launch). The ack therefore lives in a plain file next to connections.db,
 // written through the same atomic-write pattern as the version marker.
 fn whatsnew_ack_path() -> std::path::PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let mut path = paths::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     path.push("myshell");
     path.push("whatsnew-ack");
     path
@@ -1788,7 +1810,7 @@ fn install_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
 /// `get_feedback_log` (user-triggered) agree on the location without sharing
 /// mutable state.
 fn log_dir_path() -> std::path::PathBuf {
-    dirs::config_dir()
+    paths::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("myshell")
         .join("logs")
@@ -2129,7 +2151,7 @@ fn clear_feedback_dir() -> Result<(), String> {
 /// Path of the GPU-off marker file. Presence of the file (regardless of
 /// contents) means "disable GPU on next launch".
 fn gpu_disabled_flag_path() -> Option<std::path::PathBuf> {
-    let mut path = dirs::config_dir()?;
+    let mut path = paths::config_dir()?;
     path.push("myshell");
     path.push("gpu-disabled");
     Some(path)
@@ -2207,7 +2229,7 @@ impl Default for AppSettings {
 }
 
 fn app_settings_path() -> Option<std::path::PathBuf> {
-    let mut path = dirs::config_dir()?;
+    let mut path = paths::config_dir()?;
     path.push("myshell");
     path.push("settings.json");
     Some(path)
@@ -2238,7 +2260,7 @@ fn set_app_settings(settings: AppSettings) -> Result<(), String> {
 }
 
 fn attachment_dir_setting_path() -> Option<std::path::PathBuf> {
-    let mut path = dirs::config_dir()?;
+    let mut path = paths::config_dir()?;
     path.push("myshell");
     path.push("attachment-dir");
     Some(path)
@@ -2361,7 +2383,7 @@ fn save_screenshot(
 // reads the same file) stay in sync.
 
 fn command_rules_path() -> Option<std::path::PathBuf> {
-    let mut path = dirs::config_dir()?;
+    let mut path = paths::config_dir()?;
     path.push("myshell");
     path.push("mcp-command-rules.json");
     Some(path)
@@ -2660,6 +2682,19 @@ fn frontend_log_level(raw: &str) -> log::Level {
     }
 }
 
+/// Write terminal export/recording content to a user-chosen path.
+#[tauri::command]
+fn write_export_file(path: String, content: String) -> Result<(), String> {
+    if content.len() > 64 * 1024 * 1024 {
+        return Err("导出内容过大（上限 64 MB）".to_string());
+    }
+    let p = std::path::Path::new(&path);
+    if path.trim().is_empty() || p.file_name().is_none() {
+        return Err("导出路径无效".to_string());
+    }
+    std::fs::write(p, content).map_err(|e| format!("写入导出文件失败: {e}"))
+}
+
 /// Write a single frontend log line into the shared log file. `message` should
 /// already be a single line (the frontend joins multi-line stacks); we replace
 /// any residual newlines so one event = one log line, keeping the file greppable.
@@ -2726,7 +2761,7 @@ fn apply_gpu_pref_if_disabled() {
 ///   0. Vault must be unlocked (`require_dek`) — the key picker only exists
 ///      inside the connection dialog, which needs an unlocked vault anyway.
 ///   1. Size cap of 1 MiB — PEM keys are <100 KB, anything bigger is suspect.
-///   2. Content must start with the PEM armor marker `-----BEGIN`.
+///   2. Content must be key/cert material (PEM, OpenSSH cert/key, or PPK).
 ///   3. NUL bytes in the path are rejected (block PATH-truncation tricks).
 ///   4. Error messages are uniform — we never echo the OS error string or
 ///      the path back to the frontend, so this can't double as a file
@@ -2761,10 +2796,43 @@ fn read_text_file(state: State<'_, AppState>, path: String) -> Result<String, St
         .read_to_end(&mut content)
         .map_err(|_| "读取文件失败".to_string())?;
     let text = String::from_utf8(content).map_err(|_| "文件编码无效".to_string())?;
-    if !text.trim_start().starts_with("-----BEGIN") {
+    if !local_text::looks_like_key_material(&text) {
         return Err("文件格式无效".to_string());
     }
     Ok(text)
+}
+
+/// Read a user-selected local import / Xresources file as text. Unlike
+/// `read_text_file` (key material only), this accepts the connection-export and
+/// Xresources extensions, decodes UTF-16 (Xshell `.xsh`), caps at 1 MiB and
+/// rejects the app secret dirs / `~/.ssh`.
+#[tauri::command]
+fn read_import_text_file(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    use std::io::Read;
+    require_dek(&state)?;
+    if path.bytes().any(|b| b == 0) {
+        return Err("无效路径".to_string());
+    }
+    if path.len() > 4096 {
+        return Err("路径过长".to_string());
+    }
+    if !local_text::is_import_path(&path) || is_secret_path(std::path::Path::new(&path)) {
+        return Err("读取文件失败".to_string());
+    }
+    let file = std::fs::File::open(&path).map_err(|_| "读取文件失败".to_string())?;
+    let meta = file.metadata().map_err(|_| "读取文件失败".to_string())?;
+    if !meta.is_file() {
+        return Err("读取文件失败".to_string());
+    }
+    const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err("文件过大".to_string());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "读取文件失败".to_string())?;
+    local_text::decode_text(&bytes)
 }
 
 /// Read an image file from disk and return it as a base64 data URL. Used for
@@ -2812,7 +2880,7 @@ fn read_file_base64(state: State<AppState>, path: String) -> Result<String, Stri
     //     Uniform error so this cannot double as an existence oracle.
     if let Ok(target) = std::fs::canonicalize(&path) {
         let mut denied: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(cfg) = dirs::config_dir() {
+        if let Some(cfg) = paths::config_dir() {
             denied.push(cfg.join("myshell"));
         }
         if let Some(home) = dirs::home_dir() {
@@ -3275,7 +3343,7 @@ fn normalize_folder_path(input: &str) -> String {
 /// error so this can't double as an existence oracle.
 fn is_secret_path(target: &std::path::Path) -> bool {
     let mut denied: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(cfg) = dirs::config_dir() {
+    if let Some(cfg) = paths::config_dir() {
         denied.push(cfg.join("myshell"));
     }
     if let Some(home) = dirs::home_dir() {
@@ -3929,6 +3997,18 @@ async fn save_ai_settings(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+fn get_ai_context_redaction(state: State<'_, AppState>) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(db::ai_context_redaction_enabled(&db))
+}
+
+#[tauri::command]
+fn set_ai_context_redaction(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db::set_ai_context_redaction(&db, enabled).map_err(|e| e.to_string())
 }
 
 /// Probe a connection config without registering a persistent session or
@@ -5222,7 +5302,7 @@ mod secret_path_tests {
     /// the config dir, and one that doesn't exist yet (the walk-up path).
     #[test]
     fn rejects_existing_file_inside_config_myshell() {
-        let dir = dirs::config_dir().expect("config dir exists on CI/desktop");
+        let dir = paths::config_dir().expect("config dir exists on CI/desktop");
         std::fs::create_dir_all(dir.join("myshell")).expect("create myshell dir");
         let f = dir.join("myshell").join("is_secret_path_test.probe");
         std::fs::write(&f, b"x").expect("write probe file");
@@ -5237,7 +5317,7 @@ mod secret_path_tests {
         // Use a plausible config dir path with a suffix that cannot exist,
         // so canonicalize fails all the way up to the config root — this
         // exercises the walk-up branch without touching real secret files.
-        let dir = dirs::config_dir().expect("config dir");
+        let dir = paths::config_dir().expect("config dir");
         let f = dir.join("myshell").join("no_such_dir_9f2c").join("f.bin");
         assert!(
             is_secret_path(&f),
@@ -6035,7 +6115,7 @@ fn setup_file_logging() {
         fn _close(fd: i32) -> i32;
     }
 
-    let mut log_dir = dirs::config_dir()
+    let mut log_dir = paths::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("myshell")
         .join("logs");
@@ -6508,7 +6588,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// through to the force-kill fallback — the caller re-checks the mutex.
 #[cfg(windows)]
 fn shutdown_existing_via_ipc() {
-    let Some(dir) = dirs::config_dir() else {
+    let Some(dir) = paths::config_dir() else {
         return;
     };
     let port_file = dir.join("myshell").join("gui-ipc-port");
@@ -6823,6 +6903,7 @@ pub fn run() {
             write_transfer_text,
             remove_transfer_file,
             read_text_file,
+            read_import_text_file,
             read_file_base64,
             reveal_connection_password,
             reveal_connection_proxy_password,
@@ -6853,6 +6934,7 @@ pub fn run() {
             mcp_confirm_result,
             focus_main_window,
             write_frontend_log,
+            write_export_file,
             get_connections,
             save_connection,
             delete_connection,
@@ -6948,6 +7030,8 @@ pub fn run() {
             ai_inspect_health_local,
             get_ai_settings,
             save_ai_settings,
+            get_ai_context_redaction,
+            set_ai_context_redaction,
             ai_test_settings,
             list_ai_models,
             get_active_ai_model_id,
@@ -7084,7 +7168,7 @@ pub fn run() {
                     // healthy GUI permanently undiscoverable — every later
                     // MCP call then spawns a doomed second instance and waits
                     // out its 30s budget.
-                    let port_file = dirs::config_dir().map(|d| d.join("myshell").join("gui-ipc-port"));
+                    let port_file = paths::config_dir().map(|d| d.join("myshell").join("gui-ipc-port"));
                     let published = match &port_file {
                         Some(p) => {
                             if let Some(dir) = p.parent() {
@@ -8178,7 +8262,7 @@ fn read_ipc_line(reader: &mut std::io::BufReader<std::net::TcpStream>) -> IpcLin
             drain_all_sessions(app_handle);
             // Clean up the IPC port file so a stale file doesn't mislead the
             // MCP server into thinking the GUI is still running.
-            if let Some(dir) = dirs::config_dir() {
+            if let Some(dir) = paths::config_dir() {
                 let port_file = dir.join("myshell").join("gui-ipc-port");
                 let _ = std::fs::remove_file(port_file);
             }

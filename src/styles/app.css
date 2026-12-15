@@ -697,6 +697,113 @@ html.motion-off *::after {
   z-index: 2; /* 侧栏在壁纸层之上（壁纸是 body::before，z-index:-1） */
 }
 
+/* 垂直标签栏：位于工作区左侧，工作区整体右移让出宽度；收起后缩到 44px。
+   顶栏的水平标签条在左侧模式下隐藏（标签改由 rail 承载）。 */
+.app-shell.tabs-left .shell-topbar .tab-strip {
+  display: none;
+}
+
+.app-shell.tabs-left > .shell-work {
+  padding-left: 176px;
+}
+
+.app-shell.tabs-left.tab-rail-collapsed > .shell-work {
+  padding-left: 44px;
+}
+
+.app-shell > .shell-work > .shell-tab-rail {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 176px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation, 180%));
+  border-right: 1px solid var(--glass-border);
+  transition: width var(--duration-normal) var(--ease-in-out);
+}
+
+.app-shell.tab-rail-collapsed > .shell-work > .shell-tab-rail {
+  width: 44px;
+}
+
+.shell-tab-rail .rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.shell-tab-rail .rail-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shell-tab-rail .rail-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+  color: var(--text-primary);
+}
+
+.app-shell.tab-rail-collapsed .shell-tab-rail .rail-tab {
+  justify-content: center;
+  padding: 4px 0;
+}
+
+.shell-tab-rail .rail-tab:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+
+.shell-tab-rail .rail-tab.is-active {
+  background: var(--accent-subtle, rgba(0, 120, 255, 0.16));
+  color: var(--accent, #4c9aff);
+}
+
+.shell-tab-rail .rail-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+}
+
+.shell-tab-rail .rail-icon.is-connected {
+  color: var(--success, #22c55e);
+}
+
+.shell-tab-rail .rail-icon.is-error,
+.shell-tab-rail .rail-icon.is-disconnected {
+  color: var(--error, #ef4444);
+}
+
+.shell-tab-rail .rail-icon.is-connecting {
+  color: var(--warning, #f59e0b);
+}
+
+.shell-tab-rail .rail-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px;
+  border-top: 1px solid var(--glass-border);
+}
+
 .app-shell > .shell-work {
   grid-area: work;
   min-width: 0;

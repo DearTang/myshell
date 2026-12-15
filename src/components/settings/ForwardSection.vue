@@ -106,14 +106,17 @@ const DIRECTION_OPTIONS: SelectOption[] = [
   { label: "本地转发（-L）远端服务映射到本机", value: "local" },
   { label: "远程转发（-R）本机服务暴露给远端", value: "remote" },
   { label: "动态转发（-D）仅本机 SOCKS5 代理", value: "dynamic" },
+  { label: "HTTP CONNECT 仅本机代理", value: "http" },
 ];
 
-const isDynamic = computed(() => form.value.direction === "dynamic");
+const isDynamic = computed(
+  () => form.value.direction === "dynamic" || form.value.direction === "http",
+);
 
 watch(
   () => form.value.direction,
   (direction) => {
-    if (direction === "dynamic") form.value.bindHost = "127.0.0.1";
+    if (direction === "dynamic" || direction === "http") form.value.bindHost = "127.0.0.1";
   },
 );
 
@@ -141,15 +144,22 @@ async function save(): Promise<void> {
     toast("监听端口需在 1–65535 之间", { type: "error" });
     return;
   }
-  if (f.direction === "dynamic" && !["127.0.0.1", "::1"].includes(f.bindHost.trim())) {
-    toast("动态转发仅允许监听 127.0.0.1 或 ::1", { type: "error" });
+  if (
+    (f.direction === "dynamic" || f.direction === "http") &&
+    !["127.0.0.1", "::1"].includes(f.bindHost.trim())
+  ) {
+    toast("动态转发与 HTTP CONNECT 仅允许监听 127.0.0.1 或 ::1", { type: "error" });
     return;
   }
   if (f.direction === "remote" && f.bindPort === 0) {
     toast("远程转发必须指定服务器端口", { type: "error" });
     return;
   }
-  if (f.direction !== "dynamic" && (f.targetPort < 1 || f.targetPort > 65535)) {
+  if (
+    f.direction !== "dynamic" &&
+    f.direction !== "http" &&
+    (f.targetPort < 1 || f.targetPort > 65535)
+  ) {
     toast("目标端口需在 1–65535 之间", { type: "error" });
     return;
   }
@@ -231,7 +241,13 @@ async function stop(rule: ForwardRule): Promise<void> {
     才知道落在哪 —— 但 TunnelStatus 只带 ruleId 不带端口，所以这里只能显示
     「随机」占位，由 start() 的 toast 告知真实端口。 */
 function directionLabel(direction: ForwardDirection): string {
-  return direction === "local" ? "本地 -L" : direction === "remote" ? "远程 -R" : "动态 -D";
+  return direction === "local"
+    ? "本地 -L"
+    : direction === "remote"
+      ? "远程 -R"
+      : direction === "http"
+        ? "HTTP CONNECT"
+        : "动态 -D";
 }
 
 function displayPort(rule: ForwardRule): string {
@@ -281,7 +297,7 @@ function displayPort(rule: ForwardRule): string {
             <span class="dir-tag" :class="r.direction">{{ directionLabel(r.direction) }}</span>
           </td>
           <td class="mono">{{ r.bindHost }}:{{ displayPort(r) }}</td>
-          <td class="mono">{{ r.direction === "dynamic" ? "由 SOCKS5 客户端指定" : `${r.targetHost}:${r.targetPort}` }}</td>
+          <td class="mono">{{ r.direction === "dynamic" ? "由 SOCKS5 客户端指定" : r.direction === "http" ? "由 HTTP CONNECT 客户端指定" : `${r.targetHost}:${r.targetPort}` }}</td>
           <td>
             <span v-if="r.tunnel" class="state-tag" :class="r.tunnel.state" :role="r.tunnel.state === 'error' ? 'alert' : undefined">
               {{ r.tunnel.state === "error" ? "错误" : "运行中" }}
@@ -477,6 +493,11 @@ function displayPort(rule: ForwardRule): string {
 .dir-tag.remote {
   background: var(--success-muted);
   color: var(--success);
+}
+
+.dir-tag.http {
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 
 .dir-tag.dynamic {

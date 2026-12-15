@@ -10,22 +10,25 @@ import {
   rollbackBackup,
   getAppVersion,
   getPreviousVersion,
-  readTextFile,
+  readImportTextFile,
   saveConnection,
   type BackupInfo,
   type ConnectionConfig,
 } from "@/api";
 import {
   parseCsv,
+  parseFinalShell,
   parseMobaXterm,
   parsePuttyReg,
   parseSecureCrt,
   parseSshConfig,
+  parseXshell,
   type ImportError,
 } from "@/utils/importers";
 import { ui } from "@/store/ui";
 import { reloadConnections } from "@/store/connections";
 import { isRestoreEnabled, setRestoreEnabled } from "@/store/sessionRestore";
+import { getAutoUpdateCheck, setAutoUpdateCheck } from "@/composables/useUpdateCheck";
 
 defineOptions({ name: "DataSection" });
 
@@ -39,6 +42,11 @@ const MIN_LEN = 6;
 
 // ── 会话恢复 ──
 const restoreEnabled = ref(isRestoreEnabled());
+const autoUpdateCheck = ref(getAutoUpdateCheck());
+function onAutoUpdateToggle(v: unknown): void {
+  autoUpdateCheck.value = Boolean(v);
+  setAutoUpdateCheck(autoUpdateCheck.value);
+}
 
 function onRestoreToggle(v: unknown): void {
   restoreEnabled.value = Boolean(v);
@@ -64,6 +72,8 @@ const extFormats = [
   { key: "putty", label: "PuTTY 注册表导出", ext: ["reg"], parser: parsePuttyReg },
   { key: "moba", label: "MobaXterm", ext: ["mobaconf", "mxtsessions", "ini"], parser: parseMobaXterm },
   { key: "securecrt", label: "SecureCRT", ext: ["ini", "dat"], parser: parseSecureCrt },
+  { key: "finalshell", label: "FinalShell", ext: ["json"], parser: parseFinalShell },
+  { key: "xshell", label: "Xshell", ext: ["xsh"], parser: parseXshell },
   { key: "csv", label: "CSV", ext: ["csv"], parser: parseCsv },
 ] as const;
 
@@ -80,16 +90,16 @@ async function startExternalImport(): Promise<void> {
   const selected = await open({
     multiple: false,
     filters: [
-      { name: "连接导出文件", extensions: ["config", "conf", "reg", "mobaconf", "mxtsessions", "ini", "dat", "csv", ""] },
+      { name: "连接导出文件", extensions: ["config", "conf", "reg", "mobaconf", "mxtsessions", "ini", "dat", "xsh", "json", "csv", ""] },
     ],
   });
   if (!selected || Array.isArray(selected)) return;
   extBusy.value = true;
   extErr.value = null;
   try {
-    const text = await readTextFile(selected);
+    const text = await readImportTextFile(selected);
     extFileName.value = selected.split(/[\\/]/).pop() ?? selected;
-    const parsed = pickParser(selected, text);
+    const parsed = pickParser(selected, text, extFileName.value);
     extParseErrors.value = parsed.errors;
     extDrafts.value = parsed.configs.map((c) => ({ ...c, _checked: true }));
     if (extDrafts.value.length === 0 && parsed.errors.length === 0) {
@@ -105,18 +115,18 @@ async function startExternalImport(): Promise<void> {
 }
 
 /** 按扩展名选解析器；认不出来时按内容特征兜底。 */
-function pickParser(path: string, text: string) {
+function pickParser(path: string, text: string, fileName?: string) {
   const lower = path.toLowerCase();
+  // .ini 既可能是 MobaXterm/SecureCRT 也可能是 Xshell，内容特征优先于扩展名
+  if (/^\s*S:"/m.test(text)) return parseSecureCrt(text);
+  if (/^\s*SubRep=/im.test(text)) return parseMobaXterm(text);
+  if (lower.endsWith(".xsh") || /\[CONNECTION\]/i.test(text)) return parseXshell(text, fileName);
+  if (/^\s*Host\s+\S/im.test(text)) return parseSshConfig(text);
+  if (/SimonTatham\\PuTTY\\Sessions/i.test(text)) return parsePuttyReg(text);
+  if (lower.endsWith(".json")) return parseFinalShell(text);
   const byExt = extFormats.find((f) => f.ext.some((e) => e && lower.endsWith(`.${e}`)));
   if (byExt) return byExt.parser(text);
-  // ssh_config：以 "Host " 开头的行
-  if (/^\s*Host\s+\S/im.test(text)) return parseSshConfig(text);
-  // PuTTY .reg：注册表段头
-  if (/SimonTatham\\PuTTY\\Sessions/i.test(text)) return parsePuttyReg(text);
-  // MobaXterm：SubRep= 键
-  if (/^\s*SubRep=/im.test(text)) return parseMobaXterm(text);
-  // SecureCRT：S:"..."= 键
-  if (/^\s*S:"/m.test(text)) return parseSecureCrt(text);
+  if (/^\s*\{/.test(text) && /"host"\s*:/.test(text)) return parseFinalShell(text);
   return parseCsv(text);
 }
 
@@ -468,6 +478,22 @@ async function handleRollback(version: string): Promise<void> {
     </div>
   </MyDialog>
 
+  <!-- 应用更新检查 -->
+  <section class="settings-block">
+    <h2 class="block-title">更新检查</h2>
+    <div class="field-row">
+      <span class="field-label">自动检查</span>
+      <div class="field-control">
+        <MyCheckbox
+          :model-value="autoUpdateCheck"
+          label="登录后自动检查新版本（默认开启）"
+          @update:model-value="onAutoUpdateToggle"
+        />
+        <span class="field-hint">关闭后不再自动联网检查；关于对话框里的「检查更新」仍可手动触发。</span>
+      </div>
+    </div>
+  </section>
+
   <!-- 外部工具导入：解析预览 + 勾选 + 逐条保存。
        密码/私钥一律不导入（见 script 里的说明），所以每行都标一句
        「导入后需自行填写凭据」，别让用户以为填完名字就能连。 -->
@@ -476,11 +502,15 @@ async function handleRollback(version: string): Promise<void> {
     title="从外部工具导入"
     :width="640"
     dismissable
+    draggable
+    fullscreenable
     @cancel="showExtDialog = false"
   >
     <div class="ext-intro">
       已从 <b>{{ extFileName }}</b> 解析出下列连接。勾选要导入的条目，确认后写入连接列表。
       密码与私钥不会从外部文件带入，导入后请逐个连接补填凭据。
+      <br />支持 OpenSSH ssh_config、PuTTY、MobaXterm、SecureCRT、FinalShell、Xshell、CSV；
+      WindTerm / Xterminal / XPipe 需提供样本文件后再支持。
     </div>
     <div v-if="extParseErrors.length > 0" class="ext-errors" role="alert">
       <div class="ext-errors-title">{{ extParseErrors.length }} 条未能解析：</div>

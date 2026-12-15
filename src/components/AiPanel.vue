@@ -400,6 +400,7 @@ function onSelectModel(supplierId: number, modelString: string): void {
           <!-- markdown-it html:false：模型输出的原始 HTML 一律转义，防 XSS（保留旧版安全语义） -->
           <!-- eslint-disable-next-line vue/no-v-html -->
           <AiMarkdown v-else :content="m.content" :can-paste="!!activeTerm" />
+          <div v-if="m.redactedCount" class="redacted-note">已脱敏 {{ m.redactedCount }} 处敏感信息</div>
         </div>
       </div>
     </div>
@@ -628,6 +629,12 @@ Enter 发送 ● Shift+Enter 换行"
 }
 
 /* ── Messages ── */
+.redacted-note {
+  margin-top: 4px;
+  font-size: var(--fs-2xs);
+  color: var(--text-tertiary);
+}
+
 .messages {
   flex: 1;
   overflow-y: auto;

@@ -1,7 +1,8 @@
 // 外部工具连接导入：把别家客户端保存的连接解析成 MyShell 的 ConnectionConfig 草稿。
 //
-// 覆盖五种常见格式：OpenSSH ssh_config、PuTTY 注册表导出（.reg）、MobaXterm
-// （.mobaconf，INI）、SecureCRT（INI）、通用 CSV。
+// 覆盖七种常见格式：OpenSSH ssh_config、PuTTY 注册表导出（.reg）、MobaXterm
+// （.mobaconf，INI）、SecureCRT（INI）、通用 CSV、FinalShell（JSON）、
+// Xshell（.xsh，INI 风格，常为 UTF-16LE 编码）。
 //
 // 设计约束：
 // 1. 返回的是**草稿**，不是成品。密码/私钥永远不在这里 —— 各格式要么不存
@@ -383,6 +384,176 @@ export function parseSecureCrt(text: string): ImportResult {
   }
   flush();
 
+  return { configs, errors };
+}
+
+// ── FinalShell（JSON）────────────────────────────────────────────────────
+
+interface FinalShellHost {
+  host?: unknown;
+  hostname?: unknown;
+  ip?: unknown;
+  port?: unknown;
+  user_name?: unknown;
+  username?: unknown;
+  user?: unknown;
+  name?: unknown;
+  session_name?: unknown;
+  method?: unknown;
+  group?: unknown;
+  group_name?: unknown;
+}
+
+function asNonEmptyString(v: unknown): string {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return "";
+}
+
+function collectFinalShellHosts(value: unknown, out: FinalShellHost[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectFinalShellHosts(item, out);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.host === "string" || typeof obj.hostname === "string" || typeof obj.ip === "string") {
+    out.push(obj as FinalShellHost);
+    return;
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === "object") collectFinalShellHosts(v, out);
+  }
+}
+
+/**
+ * Parse FinalShell's connection config JSON (single object, an array, or a
+ * folder dump). Only connection metadata is imported — never the password.
+ */
+export function parseFinalShell(text: string): ImportResult {
+  const configs: ConnectionConfig[] = [];
+  const errors: ImportError[] = [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (e) {
+    return { configs: [], errors: [{ source: "JSON", reason: `JSON 解析失败: ${e}` }] };
+  }
+  const hosts: FinalShellHost[] = [];
+  collectFinalShellHosts(parsed, hosts);
+  if (hosts.length === 0) {
+    return { configs: [], errors: [{ source: "FinalShell", reason: "文件里没有找到带 host 的连接记录" }] };
+  }
+  hosts.forEach((h, idx) => {
+    const host = asNonEmptyString(h.host) || asNonEmptyString(h.hostname) || asNonEmptyString(h.ip);
+    const name = asNonEmptyString(h.name) || asNonEmptyString(h.session_name) || host || `连接 ${idx + 1}`;
+    if (!host) {
+      errors.push({ source: name, reason: "缺少主机地址" });
+      return;
+    }
+    const port = parseInt(asNonEmptyString(h.port), 10) || 22;
+    const method = asNonEmptyString(h.method).toLowerCase();
+    const group = asNonEmptyString(h.group) || asNonEmptyString(h.group_name) || "/";
+    configs.push(
+      draft({
+        name,
+        host,
+        port,
+        username: asNonEmptyString(h.user_name) || asNonEmptyString(h.username) || asNonEmptyString(h.user) || "root",
+        auth_method: method.includes("key") || method.includes("public") ? "key" : "password",
+        conn_type: "ssh",
+        group_path: group.startsWith("/") ? group : `/${group}`,
+      })
+    );
+  });
+  return { configs, errors };
+}
+
+// ── Xshell（.xsh，INI 风格）──────────────────────────────────────────────
+
+/** Xshell v5+ 的 .xsh 常以 UTF-16LE（带 BOM）保存；按 UTF-8 解出来是 NUL 交错。 */
+function decodeMaybeUtf16(text: string): string {
+  const hasBom = text.charCodeAt(0) === 0xfeff || text.includes("\ufeff");
+  let nulCount = 0;
+  for (let i = 0; i < Math.min(text.length, 256); i++) {
+    if (text.charCodeAt(i) === 0) nulCount++;
+  }
+  if (!hasBom && nulCount < 4) return text;
+  const clean = text.replace(/^\uFEFF/, "");
+  // 已是正常文本（含少量 BOM）时不重解码
+  if (nulCount === 0 && !clean.includes("\u0000")) return clean;
+  let out = "";
+  const pairsLen = clean.length - (clean.length % 2);
+  for (let i = 0; i < pairsLen; i += 2) {
+    const lo = clean.charCodeAt(i) & 0xff;
+    const hi = clean.charCodeAt(i + 1) & 0xff;
+    const code = lo | (hi << 8);
+    if (code === 0) break;
+    out += String.fromCharCode(code);
+  }
+  return out;
+}
+
+/**
+ * Parse an Xshell session file (.xsh). One file is one session; the filename
+ * is usually the session name. Key sections: [CONNECTION] with Protocol /
+ * Host / Port / UserName, and optional authentication keys.
+ */
+export function parseXshell(text: string, fileName?: string): ImportResult {
+  const configs: ConnectionConfig[] = [];
+  const errors: ImportError[] = [];
+  const body = decodeMaybeUtf16(text);
+  let section = "";
+  const values: Record<string, string> = {};
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.replace(/\u0000+$/g, "").trim();
+    if (!line || line.startsWith(";") || line.startsWith("#")) continue;
+    const sec = line.match(/^\[(.*)\]\s*$/);
+    if (sec) {
+      section = sec[1].trim().toUpperCase();
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1).trim();
+    values[`${section}:${key.toLowerCase()}`] = value;
+    if (!(key.toLowerCase() in values)) values[key.toLowerCase()] = value;
+  }
+  const pick = (...keys: string[]): string => {
+    for (const k of keys) {
+      const v = values[k.toLowerCase()] ?? values[`${section}:${k.toLowerCase()}`];
+      if (v) return v;
+    }
+    return "";
+  };
+  const host = pick("Host", "HostName", "Address");
+  if (!host) {
+    return { configs: [], errors: [{ source: fileName || "Xshell 会话", reason: "缺少 Host" }] };
+  }
+  const proto = pick("Protocol", "Connection Type").toUpperCase();
+  if (proto && !proto.startsWith("SSH")) {
+    return {
+      configs: [],
+      errors: [{ source: fileName || host, reason: `不支持的协议 ${proto}（仅支持 SSH）` }],
+    };
+  }
+  const stem = (fileName || "").replace(/^.*[\\/]/, "").replace(/\.(xsh|ini)$/i, "");
+  const name = pick("Name", "SessionName") || stem || host;
+  const user = pick("UserName", "Username", "User") || "root";
+  const port = parseInt(pick("Port"), 10) || 22;
+  const keyFile = pick("UserKey", "IdentityFile", "PrivateKey");
+  configs.push(
+    draft({
+      name,
+      host,
+      port,
+      username: user,
+      auth_method: keyFile ? "key" : "password",
+      conn_type: "ssh",
+      group_path: "/",
+    })
+  );
   return { configs, errors };
 }
 

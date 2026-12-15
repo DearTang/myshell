@@ -29,6 +29,7 @@ import {
 } from "@/api";
 import type { CommandHistoryItem, ConnType, QuickCommandExecItem, Tab } from "@/api";
 import { registerHistoryRefresher, unregisterHistoryRefresher, sessions, splitTab, closePane } from "@/store/sessions";
+import { parseQuickCommand } from "@/utils/quickCommand";
 import { revokeMcpSessionAllowed, ui } from "@/store/ui";
 import { mcpSetSessionAllowed } from "@/api";
 
@@ -47,8 +48,10 @@ const props = withDefaults(
     status?: Tab["status"];
     /** 所属标签 id。分屏菜单据此找 tab；缺省时菜单只读禁用。 */
     tabId?: string;
+    /** 当前终端是否处于输出录制状态。 */
+    recording?: boolean;
   }>(),
-  { broadcastTargets: () => [] },
+  { broadcastTargets: () => [], recording: false },
 );
 
 const emit = defineEmits<{
@@ -56,6 +59,10 @@ const emit = defineEmits<{
   (e: "open-quick-commands-manage"): void;
   /** 截取终端视口 PNG（不含底栏）。保存到设置的附件目录。 */
   (e: "screenshot"): void;
+  /** 导出当前滚动缓冲为文本文件。 */
+  (e: "export-buffer"): void;
+  /** 开始/停止录制终端后续输出。 */
+  (e: "toggle-recording"): void;
   /** 手动修复远端终端设置（Ctrl-C + stty sane）。终端被程序改坏时用。 */
   (e: "repair-terminal"): void;
 }>();
@@ -96,37 +103,6 @@ function readQuickCmdDelayConfig(): { mode: QuickCmdDelayMode; ms: number } {
 /** Promise-based sleep. */
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-type QuickCmdStep =
-  | { type: "cmd"; text: string }
-  | { type: "delay"; ms: number };
-
-/** Parse a quick command's raw text into an ordered list of steps.
- *
- *  - Empty lines and `#`-comment lines are dropped.
- *  - A line `##delay:<N>` / `##pause:<N>` inserts a delay of <N> ms. `<N>`
- *    may be suffixed with `s` for seconds (e.g. `##delay:1s`, `##delay:0.5s`).
- *    These directive lines are NOT sent to the shell — they only gate timing
- *    between the surrounding command lines (useful before a password prompt).
- *  - Everything else is a command line, sent verbatim with a trailing CR. */
-function parseQuickCommand(command: string): QuickCmdStep[] {
-  const steps: QuickCmdStep[] = [];
-  for (const raw of command.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line.length === 0) continue;
-    const m = line.match(/^##(?:delay|pause):\s*(\d+(?:\.\d+)?)\s*(ms|s)?\s*$/i);
-    if (m) {
-      const value = parseFloat(m[1]);
-      const unit = (m[2] ?? "ms").toLowerCase();
-      const ms = unit === "s" ? Math.round(value * 1000) : Math.round(value);
-      steps.push({ type: "delay", ms: Math.max(0, ms) });
-      continue;
-    }
-    if (line.startsWith("#")) continue; // comment
-    steps.push({ type: "cmd", text: line });
-  }
-  return steps;
 }
 
 // ============ 组件状态 ============
@@ -335,8 +311,10 @@ watch(quickPanelOpen, (open) => {
 });
 
 /** Execute a quick command: parse into ordered steps (command lines + delay
- *  directives), send each command line with a trailing CR, fanning out to
- *  broadcast targets (or just this session).
+ *  directives), sending each line verbatim — only a line followed by a
+ *  newline gets a trailing CR (executed); a final line without a trailing
+ *  newline is typed but not executed. Fans out to broadcast targets (or just
+ *  this session).
  *
  *  Inter-line timing is controlled by the configured mode (see
  *  `readQuickCmdDelayConfig`) plus any `##delay:<N>` directives:
@@ -417,7 +395,9 @@ async function handleExecuteQuickCommand(command: string): Promise<void> {
       // Arm the landing flag BEFORE sending so this line's echo flips it
       // true and arms the next gap's quiescence check.
       if (useIdle) landed = false;
-      await Promise.allSettled(destinations.map((sid) => sendFn(sid, step.text + "\r")));
+      await Promise.allSettled(
+        destinations.map((sid) => sendFn(sid, step.text + (step.execute ? "\r" : ""))),
+      );
       pendingDelay = 0;
       hadExplicitDelay = false;
       firstCmd = false;
@@ -567,7 +547,7 @@ function firstLine(cmd: string): string {
                   class="qc-item"
                   type="button"
                   :title="item.command"
-                  :aria-label="`执行快捷命令：${item.label}`"
+                  :aria-label="`快捷命令：${item.label}`"
                   @click="handleExecuteQuickCommand(item.command)"
                 >
                   <MyIcon :size="12" name="ArrowRight" class="qc-arrow" />
@@ -585,7 +565,7 @@ function firstLine(cmd: string): string {
                   class="qc-item"
                   type="button"
                   :title="item.command"
-                  :aria-label="`执行快捷命令：${item.label}`"
+                  :aria-label="`快捷命令：${item.label}`"
                   @click="handleExecuteQuickCommand(item.command)"
                 >
                   <MyIcon :size="12" name="ArrowRight" class="qc-arrow" />
@@ -628,6 +608,28 @@ function firstLine(cmd: string): string {
     >
       <MyIcon :size="14" name="Camera" />
       <span v-if="showLabels">截图</span>
+    </MyButton>
+    <MyButton
+      class="bar-btn"
+      size="small"
+      title="导出当前终端滚动缓冲为文本文件"
+      aria-label="导出终端缓冲"
+      @click="emit('export-buffer')"
+    >
+      <MyIcon :size="14" name="Download" />
+      <span v-if="showLabels">导出</span>
+    </MyButton>
+    <MyButton
+      class="bar-btn"
+      :variant="recording ? 'primary' : 'secondary'"
+      size="small"
+      :title="recording ? '停止录制并保存文本' : '开始录制此后的终端输出'"
+      :aria-label="recording ? '停止录制终端输出' : '开始录制终端输出'"
+      :aria-pressed="recording"
+      @click="emit('toggle-recording')"
+    >
+      <MyIcon :size="14" name="Document" />
+      <span v-if="showLabels">{{ recording ? "停止录制" : "录制" }}</span>
     </MyButton>
 
     <!-- History button -->

@@ -42,6 +42,90 @@ fn mask_middle(s: &str) -> String {
     format!("{}{}{}", first, masked, last)
 }
 
+/// AI 出站上下文脱敏（完整规则）：私钥块、URL 内嵌凭据、Bearer、
+/// 敏感键赋值、常见 token 前缀。返回 (脱敏后文本, 命中次数)。
+pub fn redact_ai_text_with_count(text: &str) -> (String, usize) {
+    apply_ai_redaction(text, true)
+}
+
+/// AI 出站上下文脱敏（完整规则）：私钥块、URL 内嵌凭据、Bearer、
+/// 敏感键赋值、常见 token 前缀。
+pub fn redact_ai_text(text: &str) -> String {
+    apply_ai_redaction(text, true).0
+}
+
+pub fn redact_ai_attachment(text: &str) -> String {
+    apply_ai_redaction(text, false).0
+}
+
+fn apply_ai_redaction(text: &str, include_assignments: bool) -> (String, usize) {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static PEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+            .unwrap()
+    });
+    static URL_CRED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@").unwrap()
+    });
+    static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(authorization\s*:\s*bearer\s+|\bbearer\s+)[A-Za-z0-9._~+/=-]+").unwrap()
+    });
+    static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)"#,
+        )
+        .unwrap()
+    });
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b",
+        )
+        .unwrap()
+    });
+
+    let pem = &*PEM;
+    let url_cred = &*URL_CRED;
+    let bearer = &*BEARER;
+    let assign = &*ASSIGN;
+    let token = &*TOKEN;
+
+    let mut out = text.to_string();
+    let mut count = 0usize;
+
+    let n = pem.find_iter(&out).count();
+    if n > 0 {
+        out = pem.replace_all(&out, "[REDACTED PRIVATE KEY]").into_owned();
+        count += n;
+    }
+    let n = url_cred.find_iter(&out).count();
+    if n > 0 {
+        out = url_cred.replace_all(&out, "${1}***@").into_owned();
+        count += n;
+    }
+    let n = bearer.find_iter(&out).count();
+    if n > 0 {
+        out = bearer.replace_all(&out, "${1}***").into_owned();
+        count += n;
+    }
+    if include_assignments {
+        let n = assign.find_iter(&out).count();
+        if n > 0 {
+            out = assign
+                .replace_all(&out, |c: &regex::Captures| format!("{}{}***", &c[1], &c[2]))
+                .into_owned();
+            count += n;
+        }
+    }
+    let n = token.find_iter(&out).count();
+    if n > 0 {
+        out = token.replace_all(&out, "***").into_owned();
+        count += n;
+    }
+    (out, count)
+}
+
 /// Redact a host (hostname or IP literal).
 ///
 /// IPv4 keeps the first + last octet so a log reader can still tell two
@@ -181,6 +265,25 @@ mod tests {
 
         let unix = scrub_log_text("读取失败: /home/bob/project/a.txt");
         assert!(!unix.contains("bob"), "unix account name leaked: {}", unix);
+    }
+
+    #[test]
+    fn ai_redaction_full_vs_attachment() {
+        let sample = "export DB_PASSWORD=hunter2\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\nhttps://user:pass@example.com/x\nAuthorization: Bearer abc.def\nghp_1234567890abcdef\n";
+        let (out, n) = redact_ai_text_with_count(sample);
+        assert!(n >= 5, "expected >=5 redactions, got {n}: {out}");
+        assert!(!out.contains("hunter2"));
+        assert!(!out.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(!out.contains("user:pass@"));
+        assert!(!out.contains("abc.def"));
+        assert!(!out.contains("ghp_1234567890abcdef"));
+
+        let attachment = redact_ai_attachment("API_KEY=my-value\nghp_1234567890abcdef");
+        assert!(attachment.contains("API_KEY=my-value"), "assignment must be kept for attachments");
+        assert!(!attachment.contains("ghp_1234567890abcdef"));
+        // 普通中文与路径不受影响
+        let plain = "查看 /var/log/nginx/error.log 的最后 20 行";
+        assert_eq!(redact_ai_text(plain), plain);
     }
 
     #[test]

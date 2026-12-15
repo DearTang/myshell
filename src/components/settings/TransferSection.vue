@@ -2,10 +2,12 @@
      并发数为 localStorage 读取的传输开始值；Rust 侧无论存什么都会钳到 1..=16。 -->
 <script setup lang="ts">
 import { ref } from "vue";
-import { MySegmented } from "myui";
+import { MyCheckbox, MySegmented } from "myui";
 import {
   getSftpDownloadConcurrency,
   setSftpDownloadConcurrency,
+  getSftpFollowCwd,
+  setSftpFollowCwd,
   DEFAULT_SFTP_CONCURRENCY,
 } from "@/utils/transfer-settings";
 
@@ -23,6 +25,11 @@ const CONCURRENCY_OPTIONS = CONCURRENCY_CHOICES.map((n) => ({
 }));
 
 const sftpConcurrency = ref(getSftpDownloadConcurrency());
+const followCwd = ref(getSftpFollowCwd());
+function onFollowCwdToggle(value: unknown): void {
+  followCwd.value = Boolean(value);
+  setSftpFollowCwd(followCwd.value);
+}
 
 function setConcurrency(v: string | number | boolean): void {
   const n = typeof v === "number" ? v : Number(v);
@@ -51,6 +58,17 @@ function setConcurrency(v: string | number | boolean): void {
       线程数决定同时下载的文件数（单一文件不受影响）。所有线程复用同一条 SSH 连接，过高线程数对高延迟链路收益有限、部分服务器可能限制并发句柄。修改对下一次下载立即生效。ZMODEM（终端
       rz/sz）为协议单流串行传输，不适用此设置；终端里用 `sz -r 目录` 可递归下载文件夹。
     </p>
+    <div class="field-row">
+      <span class="field-label">终端目录跟随</span>
+      <div class="field-control">
+        <MyCheckbox
+          :model-value="followCwd"
+          label="SFTP 自动跟随终端目录（OSC 7，默认关闭）"
+          @update:model-value="onFollowCwdToggle"
+        />
+        <span class="field-hint">仅解析终端 shell 发出的 OSC 7 目录序列；不会向终端发送命令。关闭时可用工具栏的手动「跳转到终端当前目录」。</span>
+      </div>
+    </div>
   </section>
 </template>
 

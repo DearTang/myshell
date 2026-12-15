@@ -4,7 +4,8 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { ThemeMode } from "@/utils/theme";
 import { open } from "@tauri-apps/plugin-dialog";
 import { MyButton, MyIcon, MyIconButton, MySegmented, MySlider, MyToggle } from "myui";
-import { importWallpaper } from "@/api";
+import { importWallpaper, readImportTextFile } from "@/api";
+import { parseXresources } from "@/utils/xresources";
 import {
   appearance,
   setPaletteId,
@@ -21,6 +22,7 @@ import {
   setThemeChoice,
   setUiFontPx,
   setMotionEnabled,
+  persistUi,
   setTerminalScrollback,
   UI_FONT_PX_MIN,
   UI_FONT_PX_MAX,
@@ -141,6 +143,17 @@ function onPopupSolidityChange(v: number | number[]): void {
   popupOpacityPercent.value = Array.isArray(v) ? v[0] : v;
 }
 
+function onTabSideChange(v: unknown): void {
+  ui.tabSide = v === "left" ? "left" : "top";
+  persistUi();
+}
+
+function onTabRailAutoCollapseToggle(v: unknown): void {
+  ui.tabRailAutoCollapse = Boolean(v);
+  if (!ui.tabRailAutoCollapse) ui.tabRailCollapsed = false;
+  persistUi();
+}
+
 function onMotionToggle(v: string | number | boolean): void {
   setMotionEnabled(Boolean(v));
 }
@@ -162,6 +175,34 @@ function presetVariant(preset: ColorPalette): ColorPalette["dark"] {
 function choosePreset(id: string): void {
   setPaletteId(id);
   clearCustomPalette();
+}
+
+async function importXresourcesPalette(): Promise<void> {
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "Xresources", extensions: ["", "txt", "Xresources"] }],
+  });
+  if (!selected || Array.isArray(selected)) return;
+  try {
+    const text = await readImportTextFile(selected);
+    const parsed = parseXresources(text);
+    if (!parsed) {
+      toast("未在文件中找到至少 3 条有效的终端配色项", { type: "error" });
+      return;
+    }
+    const id = `custom-xres-${Date.now()}`;
+    const terminal = { ...PRESETS[0].dark.terminal, ...parsed };
+    setCustomPalette({
+      id,
+      name: "导入的 Xresources 配色",
+      dark: { terminal },
+      light: { terminal: { ...PRESETS[0].light.terminal, ...parsed } },
+    });
+    setPaletteId(id);
+    toast("已应用导入的 Xresources 配色", { type: "success" });
+  } catch (e) {
+    toast(`导入失败: ${e}`, { type: "error" });
+  }
 }
 
 function saveCustomPalette(): void {
@@ -574,6 +615,29 @@ onUnmounted(() => {
         <span class="field-hint">关闭后一次性停掉全部过渡与动画（低配设备更跟手）。</span>
       </div>
     </div>
+    <div class="field-row">
+      <span class="field-label">标签方向</span>
+      <div class="field-control">
+        <MySegmented
+          :model-value="ui.tabSide"
+          :options="[
+            { label: '顶部横条', value: 'top' },
+            { label: '左侧竖栏', value: 'left' },
+          ]"
+          @update:model-value="onTabSideChange"
+        />
+        <div v-if="ui.tabSide === 'left'" class="tab-rail-options">
+          <MyToggle
+            :model-value="ui.tabRailAutoCollapse"
+            bare
+            label="竖栏可自动收起"
+            aria-label="竖栏可自动收起"
+            @update:model-value="onTabRailAutoCollapseToggle"
+          />
+          <span class="field-hint">开启后竖栏底部出现收起/展开按钮，收起时只显示图标。</span>
+        </div>
+      </div>
+    </div>
     <p class="block-hint">改动即时生效并自动保存。</p>
   </section>
 
@@ -650,6 +714,13 @@ onUnmounted(() => {
         <MyIcon :size="14" name="Brush" />
       </span>
       {{ appearance.customPalette ? "管理自定义主题" : "自定义终端配色..." }}
+    </MyButton>
+
+    <MyButton class="custom-entry" variant="secondary" @click="importXresourcesPalette">
+      <span class="custom-entry-icon">
+        <MyIcon :size="14" name="FolderOpened" />
+      </span>
+      导入 Xresources 配色...
     </MyButton>
 
     <!-- 自定义主题对话框 -->

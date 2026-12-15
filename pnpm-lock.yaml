@@ -45,8 +45,8 @@ importers:
         specifier: ^14.3.3
         version: 14.3.3
       myui:
-        specifier: git+https://gitee.com/argustang/my-ui.git#v1.51.2
-        version: git+https://gitee.com/argustang/my-ui.git#4f6596381298d5946d757734f62afe88a5d62c13(reka-ui@2.11.0(vue@3.5.42(typescript@5.6.3)))(vue-i18n@11.4.26(vue@3.5.42(typescript@5.6.3)))(vue@3.5.42(typescript@5.6.3))
+        specifier: git+https://gitee.com/argustang/my-ui.git#v1.56.0
+        version: git+https://gitee.com/argustang/my-ui.git#1ef4c15ed280f803c3b8381a4599883efb33a809(reka-ui@2.11.0(vue@3.5.42(typescript@5.6.3)))(vue-i18n@11.4.26(vue@3.5.42(typescript@5.6.3)))(vue@3.5.42(typescript@5.6.3))
       reka-ui:
         specifier: ^2.11.0
         version: 2.11.0(vue@3.5.42(typescript@5.6.3))
@@ -923,9 +923,9 @@ packages:
   muggle-string@0.4.1:
     resolution: {integrity: sha512-VNTrAak/KhO2i8dqqnqnAHOa3cYBwXEZe9h+D5h/1ZqFSTEFHdM65lR7RoIqq3tBBYavsOXV84NoHXZ0AkPyqQ==}
 
-  myui@git+https://gitee.com/argustang/my-ui.git#4f6596381298d5946d757734f62afe88a5d62c13:
-    resolution: {commit: 4f6596381298d5946d757734f62afe88a5d62c13, repo: https://gitee.com/argustang/my-ui.git, type: git}
-    version: 1.51.2
+  myui@git+https://gitee.com/argustang/my-ui.git#1ef4c15ed280f803c3b8381a4599883efb33a809:
+    resolution: {commit: 1ef4c15ed280f803c3b8381a4599883efb33a809, repo: https://gitee.com/argustang/my-ui.git, type: git}
+    version: 1.56.0
     engines: {node: '>=22.12.0', pnpm: '>=9'}
     peerDependencies:
       element-plus: ^2.14.0
@@ -1855,7 +1855,7 @@ snapshots:
 
   muggle-string@0.4.1: {}
 
-  myui@git+https://gitee.com/argustang/my-ui.git#4f6596381298d5946d757734f62afe88a5d62c13(reka-ui@2.11.0(vue@3.5.42(typescript@5.6.3)))(vue-i18n@11.4.26(vue@3.5.42(typescript@5.6.3)))(vue@3.5.42(typescript@5.6.3)):
+  myui@git+https://gitee.com/argustang/my-ui.git#1ef4c15ed280f803c3b8381a4599883efb33a809(reka-ui@2.11.0(vue@3.5.42(typescript@5.6.3)))(vue-i18n@11.4.26(vue@3.5.42(typescript@5.6.3)))(vue@3.5.42(typescript@5.6.3)):
     dependencies:
       reka-ui: 2.11.0(vue@3.5.42(typescript@5.6.3))
       vue: 3.5.42(typescript@5.6.3)

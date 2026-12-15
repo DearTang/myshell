@@ -56,7 +56,7 @@ function onMsChange(v: unknown): void {
     <div class="field-row">
       <span class="field-label">管理入口</span>
       <div class="field-control manage-control">
-        <span class="field-hint">定义可复用的命令片段，支持多行按顺序执行，终端中一键运行。</span>
+        <span class="field-hint">定义可复用的命令片段，按行顺序发送；行尾带换行符才自动回车执行，最后一行无换行符时只输入不执行。</span>
         <MyButton variant="primary" size="small" @click="emit('open-manage')">管理</MyButton>
       </div>
     </div>
@@ -66,7 +66,7 @@ function onMsChange(v: unknown): void {
   <section class="settings-block">
     <h2 class="block-title">行间延迟</h2>
     <p class="block-hint delay-intro">
-      多行快捷命令逐行发送时的间隔策略。<b>智能等待</b>监听终端输出，等上一行输出静止后再发下一行（推荐，自动适配命令速度，能处理密码提示）；<b>固定延迟</b>每行固定等待；<b>关闭</b>一次性全部发出。
+      多行快捷命令逐行发送时的间隔策略（仅作用于需要回车执行的命令行之间）。<b>智能等待</b>监听终端输出，等上一行输出静止后再发下一行（推荐，自动适配命令速度，能处理密码提示）；<b>固定延迟</b>每行固定等待；<b>关闭</b>一次性全部发出。
       需在某处精确等待时，可在命令里单独写一行 <code>##delay:800</code>（毫秒）或
       <code>##delay:1s</code>（秒），作为最小等待下限（与模式叠加生效）。
     </p>

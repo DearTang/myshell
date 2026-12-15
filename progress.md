@@ -12309,3 +12309,108 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 | 什么可能导致偏离？ | ① 15MB 安装包沿用原实现的 300 秒整体超时，极慢网络下可能下载中断（可重试或浏览器下载）；② 仍未接入安装包签名校验；③ 提权启动未做实机验证。 |
 | 下一步最小可验证动作？ | v2.27.4 发布后，在装有 v2.27.4 的机器上等下一个版本出现时点「更新」，确认进度条与 UAC 提示。 |
 | 目标是什么？ | 应用内更新从检测、下载到提权安装整条链路可用，且只执行本进程从官方源下载的文件。 |
+
+---
+
+### 阶段 306：快捷命令改为「换行符才执行」
+
+**起因**：快捷命令每条命令行都会被追加 `\r` 自动执行，用户要求只有带换行符的行才自动执行，否则原样输入不执行。
+
+**改法**：
+- 抽出 `src/utils/quickCommand.ts` 的 `parseQuickCommand()`，步骤新增 `execute` 标志：命令文本按 `\r?\n` 拆分，行后有换行符（含末尾换行）才在执行时追加 `\r`；最后一行无换行符只发送原文。命令行文本保留原样不再逐行 `trim()`；`#` 注释行、空行仍跳过且不产生回车；`##delay` 指令语义不变。
+- `CommandBar.vue` 发送时按 `step.execute` 决定是否追加 `\r`，延迟与智能等待仅在相邻命令行之间生效。
+- `QuickCommandsPanel.vue` 保存不再 `trim()` 末尾换行（仅校验非空），帮助文案与 placeholder 更新新规则；`QuickCommandsSection.vue` 文案同步。
+- 新增 `src/utils/quickCommand.test.ts` 覆盖无尾换行不执行、尾换行执行、多行混合、CRLF/注释/空行/delay、首尾空格保留、纯注释空内容。
+
+| 五问重启检查 | 内容 |
+| --- | --- |
+| 我在哪里？ | 阶段 306 完成，快捷命令按换行符决定是否执行，单测与类型检查通过。 |
+| 我要去哪里？ | 旧单行快捷命令默认只输入不执行；需要执行的命令末尾留一个换行符（编辑器末尾空行）。 |
+| 什么可能导致偏离？ | 历史命令若原本靠自动回车执行，升级后会停在输入态，需要用户补末尾换行。 |
+| 下一步最小可验证动作？ | 建一条仅 `ls` 的快捷命令确认只输入不执行；再在末尾留空行确认自动执行。 |
+| 目标是什么？ | 快捷命令内容原样输入终端，只有换行符触发回车执行。 |
+
+---
+
+### 阶段 307：ZMODEM 上传被远端跳过的提示不再误报为「同名文件已存在」
+
+**起因**：非 root 用户向 root 属主目录 `rz` 上传时，lrzsz 因无法创建文件（EACCES）回 ZSKIP，前端却统一显示「被远端跳过（同名文件已存在）」；即使用户已加 `rz -y` 仍报同名，提示误导。
+
+**改法**：ZSKIP 帧不带原因码，lrzsz 对「同名且未 -y」和「无写入权限」发的是同一个帧。`useZmodemSession.ts` 的 `zmodem_file_skipped` 提示改为列出两种可能原因（同名未覆盖 / 当前用户对远端目录无写入权限），`zmodem_tx.rs` ZSKIP 注释同步；不改变协议处理。「无法进一步区分」的原因说明写入注释。
+
+| 五问重启检查 | 内容 |
+| --- | --- |
+| 我在哪里？ | 阶段 307 完成，ZMODEM 跳过提示已改为准确列出原因，类型检查通过。 |
+| 我要去哪里？ | 后续若要在协议层区分原因，需解析 rz 的 stderr 文本或在上传前探测远端目录写权限（超出当前 ZMODEM 帧能力）。 |
+| 什么可能导致偏离？ | 提示仍无法指出唯一原因，因为 ZSKIP 协议本身不携带 errno。 |
+| 下一步最小可验证动作？ | 用非 root 账号向 root 目录执行 `rz`，确认提示不再断言「同名文件已存在」；正常上传与 `rz -y` 覆盖回归。 |
+| 目标是什么？ | 远端拒绝写入时的前端提示不误导用户去排查同名文件。 |
+
+---
+
+### 阶段 308：ZMODEM 跳过提示按 rz 覆盖参数收窄（阶段 307 迭代）
+
+**起因**：即使 `rz -y` / `rz -bey` 已要求覆盖，非 root 向 root 属主目录上传仍显示「同名文件已存在或权限不足」并列文案，用户无法判断是权限问题。
+
+**改法**：
+- `useZmodemSession.ts` 新增导出纯函数 `rzOverwrites(command)`：仅整条命令为 `rz`（`/^\s*rz(\s|$)/`）时解析参数，识别 `-y`、组合短选项中的 `y`（如 `-bey`）、`--overwrite`，遇到 `--` 停止解析；其他命令返回 false。
+- 模块内新增状态 `rzOverwrite`，`noteIntent(command)` 每条命令重算避免残留；`onZmodemStart` 拖拽上传分支（`takeAutoUploadPaths()` 非 null，固定发 `rz -y`）置 true；`onZmodemEnd` / `onZmodemError` / dispose 复位 false。
+- `onZmodemFileSkipped`：`rzOverwrite` 为 true 时提示 `远端无法写入该文件：当前用户可能对目标目录没有写入权限，请检查目录权限`；为 false 时保留并列提示（同名未加 -y 覆盖，或无写入权限）。
+- `useZmodemSession.test.ts` 覆盖 `rz -y` / `rz -bey` / `rz --overwrite`、裸 `rz` 以及 `rzOverwrites` 边界。
+
+| 五问重启检查 | 内容 |
+| --- | --- |
+| 我在哪里？ | 阶段 308 完成，ZSKIP 提示按 rz 覆盖参数收窄，测试与类型检查通过。 |
+| 我要去哪里？ | 提示依据用户最近一条命令判断是否带覆盖开关；非 rz 命令或 `--` 之后的 `-y` 视为不带覆盖。 |
+| 什么可能导致偏离？ | 若用户通过 shell 别名/脚本以带 `-y` 的方式调用 rz，命令文本不是 `rz`，会退回并列提示；ZSKIP 本身仍无 errno。 |
+| 下一步最小可验证动作？ | 用非 root 账号向 root 属主目录执行 `rz -y` 与 `rz -bey`，确认仅提示目录权限；执行裸 `rz` 确认并列提示。 |
+| 目标是什么？ | 已显式要求覆盖时仍被跳过，提示直接指向远端目录写权限，不再误导排查同名文件。 |
+
+---
+
+### 阶段 309：MCP 直连、AI 出站脱敏、通道口径修复与 B 批能力补齐
+
+**改动**：
+- **A 批**：
+  - MCP `--direct` 直连模式：`--passphrase`/`MYSHELL_PASSPHRASE` 解锁（复用 `vault::unlock_with_passphrase`），`--host`/`MYSHELL_MCP_HOSTS` 白名单；只读工具集（`vault_status`/`mcp_health`/`list_connections`/`ssh_exec`(pipe+只读白名单)/`ssh_read_text`/`sftp_list`/`test_connection`/`transfer_preflight`/`ssh_status`），写工具不注册也不放行；空闲 15 分钟清零 DEK 后凭持有口令自动重解锁；`list_connections` 只返回白名单主机；默认 26 工具与 GUI 门禁不变。
+  - AI 出站脱敏：`redact.rs` 新增分级规则（环境内容全规则 / 用户选区附件高置信度），`ai.rs` 在系统上下文与巡检输出拼装处脱敏并上报 `ai_redacted`；默认开启，`ai_settings.context_redaction` 持久化，设置页可关闭，AI 面板显示“已脱敏 N 处”。
+  - 活动通道分类集中到 `activity_channel()`：上传/下载 6 工具与显式 pipe 标「后台执行」，ssh_exec/ssh_run/open_in_gui 标「终端可见」，其余标「前台展示」；前端 `channelLabel` 与置灰样式同步。
+- **B 批（部分）**：FinalShell/Xshell 导入解析与设置页接入；TOTP/HOTP 生成（`otp.rs`，RFC 测试）与 keyboard-interactive 自动填充；OTP 种子加密存 `connection_options`；ProxyCommand（本机 shell 执行，`dial_proxy_command`）；本地 HTTP CONNECT 转发规则与 UI；OSC 7 SFTP 自动跟随开关。
+- **D 批（部分）**：`paths.rs` 统一配置目录解析（便携 `myshell-data` 自动检测）并替换全部 `dirs::config_dir()` 调用；更新检查默认开启 + 设置开关；tauri 打包目标补 rpm；新增 `docs/specs` 四份文档。
+
+**验证**：`npm run test:ts` 通过；`npx vitest run sessionAi/AiPanel/mcpActivity/McpActivityPanel` 18 通过；`cargo check --all-targets` 通过；`cargo test --lib redact` 8 通过；`cargo test --bin myshell-mcp direct_mode` 与 `activity_channel` 通过；`cargo test --lib otp` 2 通过。
+
+**未完成 / 未实测**：
+- PPK 解析已实现（`ppk.rs`：v2/v3 未加密 + v3 `aes256-cbc`/Argon2id 加密，ed25519 与 RSA，转 OpenSSH PEM，单测 2 通过；v2 加密 PPK 与 ECDSA 明确报错提示用 puttygen 转换）；OpenSSH 用户证书已接入（选私钥时自动读取同目录 `<key>-cert.pub`，加密存 `connection_options.cert_pub_enc`，认证走 `authenticate_openssh_cert`，未在真实 CA/服务器实测）；`sk-*` 硬件密钥仍仅依赖系统 SSH agent，无专门实现；SSH agent 转发已接入（会话通道请求 + handler 桥接本地 agent），但未在真实服务器上实测。
+- C 批：终端「导出缓冲 / 录制输出」已补（底栏按钮 + `write_export_file` 命令，默认不自动录制）；Xresources 配色导入已补（`utils/xresources.ts` + 外观设置按钮，含单测）；垂直标签已补（设置 → 外观 → 标签方向，左侧竖栏 + 可选自动收起，偏好纳入 localStorage 白名单）；配色数量扩充已补（从 tinted-theming/schemes MIT 源生成 287 套 Base16 配色到 `utils/base16-palettes.ts`，根 NOTICE 记录许可；原有 10 套 + 287 套 = 297 套）；OSC 8 链接经核实 `@xterm/xterm 5.5` 无原生支持且未实现自定义行内链接解析，按“xterm 限制”列入不做；多系统窗口已移出本轮；连字/图片协议明确不做。
+- P2：Homebrew/Scoop 清单生成脚本（`scripts/gen-package-manifests.mjs`）、探测页回归脚本（`scripts/check-probes.mjs`，依赖全局 Playwright CLI，缺失时跳过截图）与质量门禁文档（`docs/specs/quality-gates.md`）已补；Linux/macOS 打包未在本机实测。
+- 新增 UI 未在真实桌面环境做视觉截图确认。
+
+### 设计取舍
+- 直连模式 v1 只读、无 `--allow-write`，写操作改走 GUI 模式。
+- `ssh_read_text` 敏感文件与任何需要确认的操作在直连模式一律拒绝（无人可确认）。
+- `connection_options` 采用独立副表承载新扩展字段，避免改动既有连接表 SELECT 列布局。
+
+### 阶段 310 — myui v1.56.0 升级与新能力接入
+
+- 升级 `myui` 从 `v1.51.2` 到 `v1.56.0`（`package.json` + `pnpm-lock.yaml`）；`npm run test:ts`、`npm run build`、全量 vitest（30 文件 / 203 用例）均通过。
+- 新能力评估结论：弹层动态 z-index 栈 / 危险确认框焦点修复随升级获得；`MyDialog` `draggable` + `fullscreenable` 接入 6 个大型内容弹窗（ConnectionDialog、RemoteEditorDialog、QuickCommandsPanel、DataSection 外部导入预览、KnownHostsSection 导入预览、AboutDialog）；安全确认类弹窗保持不可拖动/不可全屏。
+- `AppSidebar.vue` 4 次 `registerIcon` 合并为一次 `registerIcons({...})`。
+- 评估后未采用：`MySplitPane`（终端分屏 vnode 保位与连接状态逻辑风险高，后续单列）、`MyDataTable` 工具栏（未使用 DataTable）、`MyFilterBar #advanced` / `MyTagInput` / `MySelect maxTagCount`（无对应场景）、`MyGenUI` / `myui/library`（需模型输出契约与 token 评估）、`MyCommandPalette`（myshell 使用自研命令面板）。
+- 视觉验证：用临时探针页（已删除）在 Edge 下确认自定义 `#header` 弹窗显示全屏按钮、全屏切换与恢复、拖动位移（40,25）有效；dev 服务已停止。
+- 五问重启检查：升级为单依赖版本变更与弹窗 props 扩展；回退方式是还原 `package.json` 版本并重装 + 去掉弹窗 `draggable/fullscreenable`；未改数据格式；已验证类型/构建/全量单测/弹窗交互截图；剩余风险为 1.52 弹层栈对既有自定义 z-index 浮层的叠加场景需在真实界面复查。
+
+---
+
+### 阶段 311：open-code-review delegate 审查修复
+
+**改法**：
+- `AiPanel.vue` 脱敏提示从 `v-if/v-else-if` 链中间移到 `AiMarkdown` 之后，修复有脱敏计数时正文不渲染。
+- 新增 `src-tauri/src/local_text.rs` 与 `read_import_text_file` 命令：连接导入/Xresources 走受控文本读取（扩展名白名单、1 MiB、拒绝配置目录与 `~/.ssh`、UTF-16 解码）；`read_text_file` 的密钥资料识别扩展支持 PPK 头与 OpenSSH `ssh-` 证书行。
+- `command_rules.rs` 分段补齐 `&` / `&&`（跳过 `2>&1`、`&>` 重定向）；MCP 直连 `direct_command_allowed` 强制逐段只读白名单，阻断 `;`/`&&`/`&` 复合命令绕过。
+- `ssh.rs` ProxyCommand 展开 `%h`/`%r` 前校验值；抽取 `load_saved_auth_extras` 让目标连接与 ProxyJump 跳板机都加载已存 OTP/用户证书。
+- `xresources.ts` 资源键前缀支持 `*`（`URxvt*colorN` / `*background`）。
+
+**验证**：`npx vitest run AiPanel/xresources/importers/quickCommand` 15 passed；`npm run test:ts` 通过；`cargo test --lib` 250 passed；`cargo check --bin myshell` 通过；`cargo test --bin myshell-mcp direct_command_tests` 1 passed。修前新增的 AiPanel/Xresources 断言均先挂。
+
+**五问重启检查**：审查范围覆盖当前未提交改动（76 文件，58 reviewable）；未做真实服务器/桌面视觉验证（导入与 Xresources 通过单测与类型/编译验证）；无数据格式迁移；风险点为 `read_import_text_file` 面向用户选择的导入文本文件（扩展名白名单 + 敏感路径拒绝），以及 ProxyCommand 主机/用户名字符收紧（含反斜杠 Windows 域名用户会被拒绝）。

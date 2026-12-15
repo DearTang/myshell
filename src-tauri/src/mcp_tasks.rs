@@ -288,7 +288,7 @@ impl TaskStore {
     }
 
     pub fn default_dir() -> PathBuf {
-        dirs::config_dir()
+        crate::paths::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("myshell")
             .join("mcp-tasks")

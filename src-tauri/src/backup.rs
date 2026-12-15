@@ -27,7 +27,7 @@ const PENDING_ROLLBACK_FILE: &str = ".pending_rollback";
 
 /// Get the base backup directory
 fn backup_base_dir() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("myshell");
     path.push("backups");
     path
@@ -42,7 +42,7 @@ fn backup_dir(version: &str) -> PathBuf {
 
 /// Get the current version marker file path
 fn version_marker_path() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("myshell");
     path.push(".version");
     path
@@ -50,7 +50,7 @@ fn version_marker_path() -> PathBuf {
 
 /// Get the main config directory
 fn config_dir() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = crate::paths::config_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("myshell");
     path
 }

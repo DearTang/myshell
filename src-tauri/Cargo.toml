@@ -57,6 +57,11 @@ aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 hmac = "0.12"
 sha2 = "0.10"
+sha1 = "0.10"
+# PuTTY PPK v3 (Argon2id) parsing: aes+cbc decrypt, argon2 key derivation.
+aes = "0.8.4"
+cbc = { version = "0.1.2", features = ["alloc"] }
+argon2 = { version = "0.5.3", features = ["std"] }
 rand = "0.8"
 base64 = "0.22"
 # Zeroize the master/DEK keys when they go out of scope. Without it, "lock

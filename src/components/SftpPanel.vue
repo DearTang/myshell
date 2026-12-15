@@ -31,7 +31,8 @@ import {
 import type { FileEntry, SftpTransferProgressPayload, Tab } from "@/api";
 import RemoteEditorDialog from "./RemoteEditorDialog.vue";
 import { loadRemoteText, saveRemoteText } from "@/api/remoteEditor";
-import { getSftpDownloadConcurrency } from "@/utils/transfer-settings";
+import { getSftpDownloadConcurrency, getSftpFollowCwd } from "@/utils/transfer-settings";
+import { terminalOscCwd } from "@/composables/useXtermSession";
 import { formatBytes, formatDuration, formatPercent, formatRate } from "@/utils/format";
 import {
   MyBadge,
@@ -778,6 +779,18 @@ const linkedTerminalSessionId = computed(() => {
 /** 读取同一连接活动终端的远端 cwd 并跳转。探针由 TerminalPanel 注册，
  *  复用拖拽上传的哨兵通道（3s 超时）；只在用户点按钮时触发，避免在用户
  *  正输入命令时往 PTY 插一条查询。 */
+// 自动跟随：开启后监听同连接活动终端的 OSC 7 目录变化。
+watch(
+  () => {
+    const sid = linkedTerminalSessionId.value;
+    return sid ? terminalOscCwd[sid] : undefined;
+  },
+  (path) => {
+    if (!path || syncBusy.value || !getSftpFollowCwd()) return;
+    navigateTo(path);
+  },
+);
+
 async function syncWithTerminal(): Promise<void> {
   const sid = linkedTerminalSessionId.value;
   if (!sid || syncBusy.value) return;

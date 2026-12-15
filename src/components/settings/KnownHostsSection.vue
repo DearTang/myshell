@@ -162,7 +162,7 @@ async function commitExport(): Promise<void> {
     </div>
   </section>
 
-  <MyDialog v-model="showPreview" title="导入主机密钥预览" :width="720" dismissable>
+  <MyDialog v-model="showPreview" title="导入主机密钥预览" :width="720" dismissable draggable fullscreenable>
     <p class="dialog-intro">
       来源：{{ sourceName }}。只有「新增」项会写入；重复项自动跳过，冲突项保持现有信任不变。
     </p>

@@ -72,6 +72,12 @@ interface UiState {
   motionEnabled: boolean;
   /** 终端回滚缓冲行数。xterm 默认只有 1000，查看长日志时不够用。 */
   terminalScrollback: number;
+  /** 会话标签方向：顶部横条（默认）或左侧竖栏。 */
+  tabSide: "top" | "left";
+  /** 左侧竖栏是否启用「自动收起」（默认关闭）。 */
+  tabRailAutoCollapse: boolean;
+  /** 左侧竖栏当前是否已收起。 */
+  tabRailCollapsed: boolean;
 }
 
 const PERSIST_KEY = "myshell.ui.prefs";
@@ -114,6 +120,9 @@ const PERSISTED_KEYS = [
   "themeChoice",
   "sidebarCollapsed",
   "showMcpActivity",
+  "tabSide",
+  "tabRailAutoCollapse",
+  "tabRailCollapsed",
 ] as const;
 
 /** 系统主题变化只在跟随模式下生效；手动选择不会被系统偏好盖回去。 */
@@ -129,7 +138,11 @@ function pickPersisted(): Partial<UiState> {
   const out: Record<string, unknown> = {};
   for (const k of PERSISTED_KEYS) {
     const v = (persisted as Record<string, unknown>)[k];
-    if (v !== undefined) out[k] = k === "themeChoice" ? normalizeThemeMode(v) : v;
+    if (v !== undefined) {
+      if (k === "themeChoice") out[k] = normalizeThemeMode(v);
+      else if (k === "tabSide") out[k] = v === "left" ? "left" : "top";
+      else out[k] = v;
+    }
   }
   return out as Partial<UiState>;
 }
@@ -163,6 +176,9 @@ export const ui = reactive<UiState>({
   uiFontPx: 14,
   motionEnabled: true,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
+  tabSide: "top",
+  tabRailAutoCollapse: false,
+  tabRailCollapsed: false,
   ...pickPersisted(),
 });
 
@@ -204,6 +220,9 @@ export function persistUi(): void {
     themeChoice: ui.themeChoice,
     sidebarCollapsed: ui.sidebarCollapsed,
     showMcpActivity: ui.showMcpActivity,
+    tabSide: ui.tabSide,
+    tabRailAutoCollapse: ui.tabRailAutoCollapse,
+    tabRailCollapsed: ui.tabRailCollapsed,
   };
   localStorage.setItem(PERSIST_KEY, JSON.stringify(snapshot));
 }

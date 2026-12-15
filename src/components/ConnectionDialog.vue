@@ -109,6 +109,15 @@ const password = ref(props.config?.password || "");
 const keyPassphrase = ref("");
 const useAgent = ref(props.config?.use_agent === true);
 const jumpConnectionId = ref(props.config?.jump_connection_id || "");
+const proxyCommand = ref(props.config?.proxy_command || "");
+const forwardAgent = ref(props.config?.forward_agent === true);
+const otpSecret = ref("");
+const clearOtp = ref(false);
+const hadOtp = ref(!!props.config?.has_otp);
+const otpKind = ref(props.config?.otp_kind || "totp");
+const certificatePem = ref("");
+const hadCertificate = ref(!!props.config?.has_certificate);
+const clearCertificate = ref(false);
 const jumpConnections = ref<ConnectionConfig[]>([]);
 const showKeyPassphrase = ref(false);
 const serialBaudRate = ref(String(props.config?.serial_baud_rate ?? 115200));
@@ -387,6 +396,13 @@ function buildConfig(): ConnectionConfig | null {
     key_passphrase: authMethod.value === "key" && !useAgent.value ? (keyPassphrase.value || undefined) : undefined,
     use_agent: authMethod.value === "key" && useAgent.value,
     jump_connection_id: isSsh.value && jumpConnectionId.value ? jumpConnectionId.value : undefined,
+    proxy_command: isSsh.value && proxyCommand.value.trim() ? proxyCommand.value.trim() : undefined,
+    forward_agent: isSsh.value && forwardAgent.value,
+    otp_secret: isSsh.value && otpSecret.value.trim() ? otpSecret.value.trim() : undefined,
+    clear_otp: clearOtp.value,
+    otp_kind: otpKind.value,
+    certificate_pub: isSsh.value && certificatePem.value.trim() ? certificatePem.value.trim() : undefined,
+    clear_certificate: clearCertificate.value,
     private_key_pem: authMethod.value === "key" ? privateKeyPem.value : undefined,
     clear_private_key: clearPrivateKey.value,
     conn_type: connType.value,
@@ -520,6 +536,16 @@ async function pickKeyFile(): Promise<void> {
     const content: string = await readTextFile(selected);
     const keyName = selected.split(/[\\/]/).pop() || "key";
     privateKeyPem.value = content;
+    clearCertificate.value = false;
+    certificatePem.value = "";
+    try {
+      const certText = await readTextFile(`${selected}-cert.pub`);
+      if (certText.includes("BEGIN OPENSSH CERTIFICATE") || certText.trim().startsWith("ssh-")) {
+        certificatePem.value = certText;
+      }
+    } catch {
+      // No sibling -cert.pub: plain-key authentication.
+    }
     privateKeyName.value = keyName;
     hadExistingKey.value = false;
     clearPrivateKey.value = false; // 新导入的密钥取代「删除」意图
@@ -691,6 +717,8 @@ onMounted(async () => {
     :model-value="true"
     size="lg"
     align-center
+    draggable
+    fullscreenable
     body-scroll
     body-max-height="60dvh"
     class="conn-dialog"
@@ -915,7 +943,7 @@ onMounted(async () => {
               <span class="key-status" :class="{ ok: hasNewKey || hasExistingKey }">
                 {{
                   hasNewKey
-                    ? `✓ 已导入：${privateKeyName}`
+                    ? `✓ 已导入：${privateKeyName}${certificatePem || hadCertificate ? "（含 SSH 证书）" : ""}`
                     : hasExistingKey
                       ? "✓ 已加密存储"
                       : clearPrivateKey
@@ -1009,6 +1037,46 @@ onMounted(async () => {
               />
             </div>
             <div class="tmout-hint">先认证跳板机，再由跳板机打开到目标的通道；目标自身的 SOCKS5 / HTTP 代理设置优先，选择跳板后不会重复套用目标代理。</div>
+          </div>
+        </div>
+
+        <!-- ProxyCommand（本机执行）与 agent 转发 -->
+        <div v-if="connType === 'ssh' || connType === 'sftp'" class="field-group">
+          <div class="field-group-label">本机代理与转发</div>
+          <div class="form-field">
+            <label class="form-field-label">ProxyCommand（可选，在本机执行）</label>
+            <div class="conn-field">
+              <MyInput
+                v-model="proxyCommand"
+                :clearable="false"
+                placeholder="如 cloudflared access ssh --hostname %h"
+              />
+            </div>
+            <div class="tmout-hint">
+              由本机系统 shell 执行（%h / %p / %r 替换为主机、端口、用户名），仅来自已保存连接配置；请只填写信任的命令。
+            </div>
+          </div>
+          <div class="form-field">
+            <MyCheckbox :model-value="forwardAgent" @update:model-value="(v) => (forwardAgent = v === true)">
+              转发本机 SSH agent
+            </MyCheckbox>
+          </div>
+          <div class="form-field">
+            <label class="form-field-label">OTP 密钥（Base32，可选，用于 keyboard-interactive 自动填充）</label>
+            <div class="conn-field">
+              <MyInput
+                v-model="otpSecret"
+                :clearable="false"
+                :placeholder="hadOtp ? '已保存，留空保持不变' : '如 JBSWY3DPEHPK3PXP'"
+              />
+            </div>
+            <MyCheckbox
+              v-if="hadOtp"
+              :model-value="clearOtp"
+              @update:model-value="(v) => (clearOtp = v === true)"
+            >
+              清除已保存的 OTP 密钥
+            </MyCheckbox>
           </div>
         </div>
 

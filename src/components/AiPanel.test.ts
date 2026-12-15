@@ -28,6 +28,7 @@ vi.mock("@/api", () => ({
   onAiToken: vi.fn(() => Promise.resolve(() => {})),
   onAiDone: vi.fn(() => Promise.resolve(() => {})),
   onAiError: vi.fn(() => Promise.resolve(() => {})),
+  onAiRedacted: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 import AiPanel from "./AiPanel.vue";
@@ -112,5 +113,32 @@ describe("AiPanel 会话隔离", () => {
     expect(getSessionAi("tab-stale").supplierId).toBeNull();
     expect(getSessionAi("tab-stale").modelString).toBeNull();
     expect(host.textContent).toContain("gpt-4o");
+  });
+
+  it("脱敏提示与助手回复正文同时渲染", async () => {
+    const tab = getSessionAi("tab-redacted");
+    tab.messages.push(
+      { id: "u1", role: "user", content: "解释这段日志" },
+      { id: "a1", role: "assistant", content: "REDACTED-REPLY-BODY", streaming: false, redactedCount: 2 },
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    app = createApp({
+      render: () =>
+        h(AiPanel, {
+          tabId: "tab-redacted",
+          activeConnType: "ssh",
+          activeConnectionName: "server-A",
+          width: 380,
+        }),
+    });
+    app.mount(host);
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+
+    expect(host.textContent).toContain("REDACTED-REPLY-BODY");
+    expect(host.textContent).toContain("已脱敏 2 处敏感信息");
   });
 });

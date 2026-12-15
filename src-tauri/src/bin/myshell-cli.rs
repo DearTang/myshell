@@ -230,39 +230,7 @@ fn resolve_passphrase(cli_passphrase: Option<&str>) -> Result<Zeroizing<String>,
 }
 
 fn unlock(state: &AppState, passphrase: &str) -> Result<(), String> {
-    // Mirrors the GUI's unlock_vault logic without Tauri State.
-    let mut lockout = vault::LockoutState::load();
-    if let Some(remaining) = lockout.check_lockout() {
-        return Err(format!("密码错误次数过多，请等待 {} 秒后重试", remaining));
-    }
-
-    let salt = vault::read_salt().ok_or("Vault 未初始化")?;
-    let verifier = vault::read_verifier().ok_or("Vault 未初始化")?;
-    let encrypted_dek_opt = vault::read_encrypted_dek();
-
-    let (iterations, _kdf_meta_present) = match vault::read_kdf_meta() {
-        Some(meta) => (meta.iterations, true),
-        None => (crypto::LEGACY_PBKDF2_ITERATIONS, false),
-    };
-    let master_key = crypto::derive_master_key_with_iterations(passphrase, &salt, iterations);
-    if !crypto::check_verifier(&master_key, &verifier) {
-        lockout.record_failure()?;
-        return Err("密码错误".to_string());
-    }
-
-    let dek: Zeroizing<[u8; 32]> = match encrypted_dek_opt {
-        Some(blob) => {
-            let bytes = crypto::decrypt_with_key(&master_key, &blob)?;
-            Zeroizing::new(bytes.as_slice().try_into().map_err(|_| "DEK 长度错误")?)
-        }
-        None => master_key,
-    };
-
-    lockout.record_success();
-
-    let mut slot = state.dek.lock().map_err(|e| e.to_string())?;
-    *slot = Some(dek);
-    Ok(())
+    vault::unlock_with_passphrase(state, passphrase)
 }
 
 // ============ Connection lookup ============
@@ -323,7 +291,7 @@ fn resolve_secrets(state: &AppState, config: &mut ConnectionConfig) -> Result<()
 /// missing file means built-in defaults, a corrupt file is an ERROR — never a
 /// silent downgrade to the weaker defaults (`confirm_unknown: false`).
 fn load_command_rules() -> Result<command_rules::CommandRules, String> {
-    let mut path = dirs::config_dir().ok_or_else(|| "无法定位配置目录".to_string())?;
+    let mut path = paths::config_dir().ok_or_else(|| "无法定位配置目录".to_string())?;
     path.push("myshell");
     path.push("mcp-command-rules.json");
     match std::fs::read_to_string(&path) {

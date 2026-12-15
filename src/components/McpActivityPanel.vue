@@ -76,6 +76,17 @@ function toggle(operationId: string): void {
   expanded.value = next;
 }
 
+/** 只有真正的后台通道才置灰提示「用户看不到」；前台展示并不隐藏。 */
+function isBackgroundChannel(channel: string): boolean {
+  return (
+    channel === "pipe" ||
+    channel === "exec_channel" ||
+    channel === "background" ||
+    channel === "headless" ||
+    channel === "headless_fallback"
+  );
+}
+
 function statusLabel(status: McpActivityEntry["status"]): string {
   switch (status) {
     case "running":
@@ -193,7 +204,7 @@ onBeforeUnmount(() => {
             <span class="act-dot" aria-hidden="true" />
             <span class="act-time">{{ formatActivityClock(entry.startedAt ?? entry.updatedAt) }}</span>
             <span class="act-tool">{{ entry.tool }}</span>
-            <span class="act-channel" :class="{ 'is-invisible': entry.channel !== 'gui' }">
+            <span class="act-channel" :class="{ 'is-invisible': isBackgroundChannel(entry.channel) }">
               {{ channelLabel(entry.channel) }}
             </span>
             <span class="act-pid" :title="clientProcessLabel(entry.clientPid)">

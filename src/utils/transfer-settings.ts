@@ -35,3 +35,22 @@ export function setSftpDownloadConcurrency(n: number): void {
     // localStorage full/unavailable — setting not persisted.
   }
 }
+
+const STORAGE_KEY_FOLLOW_CWD = "myshell-sftp-follow-cwd";
+
+/** Whether SFTP should follow the terminal directory via OSC 7 (default off). */
+export function getSftpFollowCwd(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEY_FOLLOW_CWD) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setSftpFollowCwd(enabled: boolean): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_FOLLOW_CWD, enabled ? "1" : "0");
+  } catch {
+    // localStorage full/unavailable — setting not persisted.
+  }
+}

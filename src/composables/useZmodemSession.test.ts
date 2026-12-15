@@ -25,8 +25,9 @@ vi.mock("@/zmodem-bridge", () => ({
   },
 }));
 
-import { sshSendZmodemAbort } from "@/api";
-import { useZmodemSession } from "./useZmodemSession";
+import { onZmodemFileSkipped, sshSendZmodemAbort } from "@/api";
+import type { ZmodemFileSkippedPayload } from "@/api";
+import { rzOverwrites, useZmodemSession } from "./useZmodemSession";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -85,5 +86,54 @@ describe("useZmodemSession 生命周期", () => {
     ctx.controller.cancel();
 
     expect(sshSendZmodemAbort).toHaveBeenCalledWith("new-session");
+  });
+});
+
+describe("rzOverwrites", () => {
+  it("识别覆盖开关并排除非 rz 命令", () => {
+    expect(rzOverwrites("rz -y")).toBe(true);
+    expect(rzOverwrites("rz -bey")).toBe(true);
+    expect(rzOverwrites("rz --overwrite")).toBe(true);
+    expect(rzOverwrites("rz")).toBe(false);
+    expect(rzOverwrites("rz -be")).toBe(false);
+    expect(rzOverwrites("rz -- -y")).toBe(false);
+    expect(rzOverwrites("sudo rz -y")).toBe(false);
+    expect(rzOverwrites("sz -y")).toBe(false);
+  });
+});
+
+describe("useZmodemSession ZSKIP 提示", () => {
+  async function setupSkipped(command: string) {
+    let skipped: ((p: ZmodemFileSkippedPayload) => void) | null = null;
+    vi.mocked(onZmodemFileSkipped).mockImplementation(async (_sid, cb) => {
+      skipped = cb;
+      return () => {};
+    });
+    const ctx = makeSession();
+    const dispose = ctx.controller.setup("sid-1");
+    ctx.controller.noteIntent(command);
+    // setup 内逐个 .then 注册监听，等两轮微任务让回调就位。
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(skipped).not.toBeNull();
+    skipped!({ sessionId: "sid-1", fileName: "a.tar.gz" });
+    dispose();
+    return ctx.writes.join("");
+  }
+
+  it.each(["rz -y", "rz -bey", "rz --overwrite"])(
+    "%s 明确提示目录写入权限，不再提同名",
+    async (command) => {
+      const out = await setupSkipped(command);
+      expect(out).toContain("远端无法写入该文件");
+      expect(out).toContain("对目标目录没有写入权限");
+      expect(out).not.toContain("同名文件已存在");
+    },
+  );
+
+  it("裸 rz 并列提示同名未覆盖与无写入权限", async () => {
+    const out = await setupSkipped("rz");
+    expect(out).toContain("同名文件已存在且未加 rz -y 覆盖");
+    expect(out).toContain("对目标目录无写入权限");
   });
 });

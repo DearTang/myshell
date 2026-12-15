@@ -249,6 +249,21 @@ fn split_shell_segments(cmd: &str) -> Vec<&str> {
                 }
                 start = i + 1;
             }
+            b'&' if !in_single && !in_double => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                // `2>&1` / `<&0` / `>&file` / `&>file`: fd duplication or
+                // redirect, not a command separator.
+                if prev == b'>' || prev == b'<' || next == b'>' {
+                    i += 1;
+                    continue;
+                }
+                segments.push(&cmd[start..i]);
+                // Skip the second byte of `&&` so it doesn't split twice.
+                i += if next == b'&' { 2 } else { 1 };
+                start = i;
+                continue;
+            }
             _ => {}
         }
         i += 1;
@@ -2204,6 +2219,36 @@ mod tests {
                 !command_needs_confirmation(cmd, &rules),
                 "{cmd} 不应被内置底线误伤"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod segment_operator_tests {
+    use super::{command_needs_confirmation, split_shell_segments, CommandRules};
+
+    #[test]
+    fn splits_and_and_background_operators_but_not_redirections() {
+        let segs: Vec<&str> = split_shell_segments("grep a && touch b & rm -rf /tmp/x")
+            .into_iter()
+            .map(str::trim)
+            .collect();
+        assert_eq!(segs, vec!["grep a", "touch b", "rm -rf /tmp/x"]);
+        assert_eq!(split_shell_segments("echo hi 2>&1").len(), 1);
+        assert_eq!(split_shell_segments("echo hi &>/tmp/out").len(), 1);
+    }
+
+    #[test]
+    fn strict_whitelist_cannot_hide_compound_command() {
+        let mut rules = CommandRules::default();
+        rules.confirm_unknown = true;
+        assert!(!command_needs_confirmation("grep foo README.md", &rules));
+        for cmd in [
+            "grep foo README.md; touch /tmp/pwn",
+            "grep foo README.md && touch /tmp/pwn",
+            "grep foo README.md & touch /tmp/pwn",
+        ] {
+            assert!(command_needs_confirmation(cmd, &rules), "{cmd}");
         }
     }
 }

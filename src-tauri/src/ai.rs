@@ -664,23 +664,56 @@ fn default_system(ctx: &Option<AiContext>) -> String {
     )
 }
 
+/// AI 出站脱敏开关（后端强制，默认开启；DB 读取失败也按开启处理）。
+fn ai_redaction_enabled(state: &AppState) -> bool {
+    state
+        .db
+        .lock()
+        .map(|db| crate::db::ai_context_redaction_enabled(&db))
+        .unwrap_or(true)
+}
+
 /// Merge the base system prompt with live terminal context. Falls back to a
 /// sensible default so the model always knows its role + the user's shell.
-fn build_system(base: Option<String>, ctx: &Option<AiContext>) -> Option<String> {
+/// Returns (system prompt, redaction count).
+fn build_system(
+    base: Option<String>,
+    ctx: &Option<AiContext>,
+    redact: bool,
+) -> (Option<String>, usize) {
     let mut parts: Vec<String> = Vec::new();
     parts.push(base.unwrap_or_else(|| default_system(ctx)));
+    let mut redacted = 0usize;
     if let Some(c) = ctx {
         if let Some(s) = &c.selection {
+            // 选区/附件（用户自带内容）只用高置信度规则，避免误伤配置片段。
+            let s = if redact {
+                crate::redact::redact_ai_attachment(s)
+            } else {
+                s.clone()
+            };
             parts.push(format!("# 用户在终端选中的内容\n```\n{s}\n```"));
         }
         if let Some(o) = &c.terminal_output {
+            let (o, n) = if redact {
+                crate::redact::redact_ai_text_with_count(o)
+            } else {
+                (o.clone(), 0)
+            };
+            redacted += n;
             parts.push(format!("# 终端最近输出\n```\n{o}\n```"));
         }
         if let Some(d) = &c.inspect_data {
+            let (d, n) = if redact {
+                crate::redact::redact_ai_text_with_count(d)
+            } else {
+                (d.clone(), 0)
+            };
+            redacted += n;
             parts.push(format!("# 采集到的服务器指标\n```\n{d}\n```"));
         }
     }
-    Some(parts.join("\n\n"))
+    (Some(parts.join("\n\n")), redacted)
 }
 
 // ───────────────────────────── streaming core ─────────────────────────────
@@ -722,7 +755,14 @@ async fn run_chat_stream(
     params: AiChatParams,
 ) -> Result<(), String> {
     let s = resolve_chat_settings(state, params.supplier_id, params.model_string.as_deref())?;
-    let system = build_system(params.system, &params.context);
+    let redact_on = ai_redaction_enabled(state);
+    let (system, redacted_count) = build_system(params.system, &params.context, redact_on);
+    if redacted_count > 0 {
+        sink.emit(
+            "ai_redacted",
+            &json!({ "requestId": params.request_id, "count": redacted_count }),
+        );
+    }
 
     let body = s
         .provider
@@ -1075,6 +1115,17 @@ pub async fn inspect_health_ssh(
         }
     };
 
+    let (raw, redacted_count) = if ai_redaction_enabled(state) {
+        crate::redact::redact_ai_text_with_count(&raw)
+    } else {
+        (raw, 0)
+    };
+    if redacted_count > 0 {
+        sink.emit(
+            "ai_redacted",
+            &json!({ "requestId": request_id, "count": redacted_count }),
+        );
+    }
     let messages = vec![ChatMessage {
         role: "user".into(),
         content: format!(
@@ -1126,6 +1177,17 @@ pub async fn inspect_health_local(
         }
     };
 
+    let (raw, redacted_count) = if ai_redaction_enabled(state) {
+        crate::redact::redact_ai_text_with_count(&raw)
+    } else {
+        (raw, 0)
+    };
+    if redacted_count > 0 {
+        sink.emit(
+            "ai_redacted",
+            &json!({ "requestId": request_id, "count": redacted_count }),
+        );
+    }
     let messages = vec![ChatMessage {
         role: "user".into(),
         content: format!(
