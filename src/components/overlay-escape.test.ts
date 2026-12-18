@@ -73,7 +73,8 @@ async function upperDialog(): Promise<HTMLElement> {
   const button = document.querySelector<HTMLElement>(".upper-action")!;
   expect(button).not.toBeNull();
   button.focus();
-  return document.querySelector<HTMLElement>(".my-dialog")!;
+  // 用按钮反查，避免密码验证弹窗本身也是 .my-dialog 时取到文档里更早的那个。
+  return button.closest<HTMLElement>(".my-dialog")!;
 }
 
 describe("浮层 Escape 优先级", () => {
@@ -131,12 +132,10 @@ describe("浮层 Escape 优先级", () => {
     expect(upperDialogElement.contains(document.activeElement)).toBe(true);
   });
 
-  it("密码验证层处理 Escape 时阻止事件继续传播", async () => {
+  it("密码验证层处理 Escape 时关闭自身", async () => {
     const { closed } = await mountVerify();
-    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-    document.dispatchEvent(event);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     expect(closed).toHaveBeenCalledOnce();
-    expect(event.defaultPrevented).toBe(true);
   });
 
   it("上层对话框获得焦点时 Escape 不关闭密码验证层", async () => {

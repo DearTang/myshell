@@ -12414,3 +12414,22 @@ Tauri 事件 → 前端写 `sessions.taskBadges[connectionId]`，标签标题旁
 **验证**：`npx vitest run AiPanel/xresources/importers/quickCommand` 15 passed；`npm run test:ts` 通过；`cargo test --lib` 250 passed；`cargo check --bin myshell` 通过；`cargo test --bin myshell-mcp direct_command_tests` 1 passed。修前新增的 AiPanel/Xresources 断言均先挂。
 
 **五问重启检查**：审查范围覆盖当前未提交改动（76 文件，58 reviewable）；未做真实服务器/桌面视觉验证（导入与 Xresources 通过单测与类型/编译验证）；无数据格式迁移；风险点为 `read_import_text_file` 面向用户选择的导入文本文件（扩展名白名单 + 敏感路径拒绝），以及 ProxyCommand 主机/用户名字符收紧（含反斜杠 Windows 域名用户会被拒绝）。
+
+---
+
+### 阶段 312：修复「查看密码」验证弹窗点不到、关不掉
+
+**症状**：编辑连接 → 点密码框右侧眼睛图标 → 弹出「验证密码」框，但鼠标选不中输入框、点不了取消/确认，按 Escape 也关不掉；只能关掉整个编辑框。
+
+**根因**（两处，均在依赖源码里确认）：
+1. `ConnectionDialog` 用的是 myui `MyDialog` → reka `DialogContentModal`，打开时给 `<body>` 写 `style.pointer-events = "none"`（`reka-ui/dist/shared/bodyPointerEvents.js`），只把 `pointer-events: auto` 写回它自己的 `.my-dialog` 层（`DismissableLayer.js` 的 `isPointerEventsEnabled`）。`pointer-events` 是继承属性，`PasswordVerifyDialog` 原先是自绘 `.overlay` 挂在 `body` 上（`Teleport to="body"`），继承到 `none` —— 视觉可见但完全不可交互。
+2. 同一模态还挂了 `FocusScope trapped`，`focusPassword()` 的焦点被抢回 `.my-dialog`；因此 `isFocusInOverlayDialog()` 恒为 true，`onKey` 的 Escape 分支直接 `return`，弹窗无法关闭。
+
+**改法**：`PasswordVerifyDialog.vue` 改用 myui `MyDialog` 承载（内部即 reka Dialog，自带模态层栈 z-index 递增、上层自身 `pointer-events: auto`、焦点栈 pause 下层、Escape 由最高层处理）。删除自绘 overlay/panel、`onKey` Escape、Tab 圈定、`onFocusOut` 抢焦点、`previousFocus` 与整段 scoped 样式；错误改走 MyDialog 的 `error` prop（`role=alert`），footer 用默认取消/确认（`confirm-disabled` / `confirm-loading`）。文件从 226 行降到 100 行。
+
+**验证**：
+- 临时探针页（已删除）在 Edge 下真实挂载 `ConnectionDialog` 并点击眼睛图标：`body pointer-events=none`、验证弹窗 `pointer-events=auto`、z-index 2003 高于编辑框 2001；`document.elementFromPoint` 命中输入框与确认按钮本身；输入框自动聚焦、输入后确认按钮解禁；Escape 关闭且编辑框仍打开；取消按钮关闭；提交后编辑框密码框变为 `type=text` 且值为 stub 明文。截图确认弹窗居中、下层编辑框变暗。
+- `npx vitest run src/components/overlay-escape.test.ts` 5 passed（其中「密码验证层处理 Escape 时关闭自身」原断言 `defaultPrevented===true` 随 reka 语义改为只断言 `closed` 被调用一次；`upperDialog()` 改为从按钮反查最近的 `.my-dialog`，因为现在文档里有两个 `.my-dialog`）。
+- 全量 `npx vitest run` 30 文件 / 204 用例通过；`npx vue-tsc --noEmit` 零错误。
+
+**五问重启检查**：单组件实现替换 + 一条测试断言调整；回退即还原 `PasswordVerifyDialog.vue` 与 `overlay-escape.test.ts`；无数据格式或接口变更（`success`/`close` 事件与后端 `verify_password` 契约不变）；已在 Edge 真实渲染验证并截图；剩余风险为 Tauri WebView2 与 Chromium 的 `pointer-events` 继承行为一致（同为 Blink，探针已覆盖该机制），以及同类自绘浮层（`MultiWindowPicker`、`SessionDropdownPanel`）在 MyDialog 打开时仍会被 body 的 `pointer-events:none` 冻结——同一根因但触发场景不同，本次按计划未扩大范围。
